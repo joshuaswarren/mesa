@@ -8371,7 +8371,7 @@ struct hk_render_pack_run {
    const struct hk_cs *scissor, *zbias;
 };
 
-static void
+void
 hk_queue_rpack_free_packets(struct hk_queue *queue)
 {
    for (unsigned i = 0; i < queue->rpack.packets_cap; ++i) {
@@ -8501,7 +8501,7 @@ hk_render_pack_note_boundary(struct hk_device *dev,
  * tails are written for every submission, packed or not, so a command buffer
  * an earlier submission linked never runs into a stale neighbour. On true,
  * `effective` is the submission with the packets in place of their runs. */
-static bool
+bool
 hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                     const struct vk_queue_submit *submit,
                     struct vk_queue_submit *effective)
@@ -8860,9 +8860,14 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                const struct hk_cs *m_last =
                   list_entry(tail_vdm->node.prev, const struct hk_cs, node);
                struct hk_cmd_buffer *sl = &queue->rpack.slices[slice_idx++];
-               slice_cs_off += hk_render_pack_build_slice(
-                  sl, slice_cs_buf + slice_cs_off, shared, m_first, m_last,
-                  false, true, head_vdm, head_pre);
+               unsigned slice_cs = 0;
+               if (!hk_render_pack_build_slice(
+                      sl, slice_cs_buf + slice_cs_off, shared, m_first, m_last,
+                      false, true, head_vdm, head_pre, &slice_cs)) {
+                  run_count = 0;
+                  break;
+               }
+               slice_cs_off += slice_cs;
                commands[out++] = &sl->vk;
             }
          } else {
@@ -8871,9 +8876,14 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             const struct hk_cs *s_last = list_last_entry(
                &shared->control_streams, const struct hk_cs, node);
             struct hk_cmd_buffer *sl = &queue->rpack.slices[slice_idx++];
-            slice_cs_off += hk_render_pack_build_slice(
-               sl, slice_cs_buf + slice_cs_off, shared, s_first, s_last,
-               true, false, head_vdm, head_pre);
+            unsigned slice_cs = 0;
+            if (!hk_render_pack_build_slice(
+                   sl, slice_cs_buf + slice_cs_off, shared, s_first, s_last,
+                   true, false, head_vdm, head_pre, &slice_cs)) {
+               run_count = 0;
+               break;
+            }
+            slice_cs_off += slice_cs;
             commands[out++] = &sl->vk;
             pos++;
          }
@@ -8892,9 +8902,14 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          const struct hk_cs *p_last =
             list_entry(tail_vdm->node.prev, const struct hk_cs, node);
          struct hk_cmd_buffer *sl = &queue->rpack.slices[slice_idx++];
-         slice_cs_off += hk_render_pack_build_slice(
-            sl, slice_cs_buf + slice_cs_off, first_cb, p_first, p_last,
-            false, true, NULL, NULL);
+         unsigned slice_cs = 0;
+         if (!hk_render_pack_build_slice(
+                sl, slice_cs_buf + slice_cs_off, first_cb, p_first, p_last,
+                false, true, NULL, NULL, &slice_cs)) {
+            run_count = 0;
+            break;
+         }
+         slice_cs_off += slice_cs;
          commands[out++] = &sl->vk;
       }
 
@@ -9087,17 +9102,24 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          const struct hk_cs *s_last = list_last_entry(
             &shared->control_streams, const struct hk_cs, node);
          struct hk_cmd_buffer *sl = &queue->rpack.slices[slice_idx++];
-         slice_cs_off += hk_render_pack_build_slice(
-            sl, slice_cs_buf + slice_cs_off, shared, s_first, s_last,
-            true, false, head_vdm, head_pre);
-         commands[out++] = &sl->vk;
-         pos++;
+         unsigned slice_cs = 0;
+         if (!hk_render_pack_build_slice(
+                sl, slice_cs_buf + slice_cs_off, shared, s_first, s_last,
+                true, false, head_vdm, head_pre, &slice_cs)) {
+            run_count = 0;
+         } else {
+            slice_cs_off += slice_cs;
+            commands[out++] = &sl->vk;
+            pos++;
+         }
       }
-      while (pos < n)
-         commands[out++] = submit->command_buffers[pos++];
-      assert(out == total_commands);
-      assert(slice_idx == total_slices);
-      assert(slice_cs_off == total_slice_cs);
+      if (run_count) {
+         while (pos < n)
+            commands[out++] = submit->command_buffers[pos++];
+         assert(out == total_commands);
+         assert(slice_idx == total_slices);
+         assert(slice_cs_off == total_slice_cs);
+      }
    }
 
    /* The tails, for this submission. */

@@ -17,6 +17,21 @@
 
 static unsigned tests, failures;
 static void *test_context;
+static bool fail_dynarray_grow_slow;
+
+void *__real_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
+                                           unsigned growbytes);
+void *__wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
+                                           unsigned growbytes);
+
+void *
+__wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
+                                     unsigned growbytes)
+{
+   if (fail_dynarray_grow_slow)
+      return NULL;
+   return __real_util_dynarray_grow_bytes_slow(buf, growbytes);
+}
 
 static void *
 test_alloc(size_t size)
@@ -2261,10 +2276,11 @@ test_multi_stream_edges(bool exact)
 
    struct hk_cmd_buffer *prefix = new_cmd();
    struct hk_cs *prefix_cs = test_alloc(2 * sizeof(struct hk_cs));
-   unsigned n_pref = hk_render_pack_build_slice(
-      prefix, prefix_cs, cb0, cdm0, vdm0, false, true, NULL, NULL);
+   unsigned n_pref = 0;
    T(ME("prefix slice copies [cdm0, vdm0] and keeps only vdm0 footprint"),
-     n_pref == 2 &&
+     hk_render_pack_build_slice(prefix, prefix_cs, cb0, cdm0, vdm0, false, true,
+                                NULL, NULL, &n_pref) &&
+        n_pref == 2 &&
         util_dynarray_num_elements(&prefix->sync_pass_records,
                                    struct hk_sync_pass_record) == 1 &&
         util_dynarray_element(&prefix->sync_pass_records,
@@ -2333,10 +2349,11 @@ test_multi_stream_edges(bool exact)
 
    struct hk_cmd_buffer *suffix = new_cmd();
    struct hk_cs *suffix_cs = test_alloc(2 * sizeof(struct hk_cs));
-   unsigned n_suf = hk_render_pack_build_slice(
-      suffix, suffix_cs, cbb, cdm_b, vdm_b1, true, false, vdm_head, NULL);
+   unsigned n_suf = 0;
    T(ME("suffix slice copies [cdm_b, vdm_b1] and owns cbb tail req"),
-     n_suf == 2 &&
+     hk_render_pack_build_slice(suffix, suffix_cs, cbb, cdm_b, vdm_b1, true,
+                                false, vdm_head, NULL, &n_suf) &&
+        n_suf == 2 &&
         suffix->sync.req[util_logbase2(HK_SYNC_XFER)][HK_SYNC_VDM].cut ==
            &suffix_cs[1]);
 
@@ -2427,8 +2444,9 @@ test_multi_stream_edges(bool exact)
 
       struct hk_cmd_buffer *sl_pref = new_cmd();
       struct hk_cs *sl_pref_cs = test_alloc(sizeof(struct hk_cs));
-      hk_render_pack_build_slice(sl_pref, sl_pref_cs, cb_c0, c0_p, c0_p,
-                                 false, true, NULL, NULL);
+      T(ME("chained prefix slice builds"),
+        hk_render_pack_build_slice(sl_pref, sl_pref_cs, cb_c0, c0_p, c0_p,
+                                   false, true, NULL, NULL, NULL));
 
       struct hk_cmd_buffer *pktA = new_cmd();
       struct hk_cs *pcsA = test_alloc(sizeof(*pcsA));
@@ -2444,8 +2462,9 @@ test_multi_stream_edges(bool exact)
 
       struct hk_cmd_buffer *sl_mid = new_cmd();
       struct hk_cs *sl_mid_cs = test_alloc(sizeof(struct hk_cs));
-      hk_render_pack_build_slice(sl_mid, sl_mid_cs, cb_chain, ch_mid, ch_mid,
-                                 false, true, ch_h, NULL);
+      T(ME("chained middle slice builds"),
+        hk_render_pack_build_slice(sl_mid, sl_mid_cs, cb_chain, ch_mid, ch_mid,
+                                   false, true, ch_h, NULL, NULL));
 
       struct hk_cmd_buffer *pktB = new_cmd();
       struct hk_cs *pcsB = test_alloc(sizeof(*pcsB));
@@ -2461,8 +2480,9 @@ test_multi_stream_edges(bool exact)
 
       struct hk_cmd_buffer *sl_suf = new_cmd();
       struct hk_cs *sl_suf_cs = test_alloc(sizeof(struct hk_cs));
-      hk_render_pack_build_slice(sl_suf, sl_suf_cs, cb_c2, c2_s, c2_s,
-                                 true, false, c2_h, NULL);
+      T(ME("chained suffix slice builds"),
+        hk_render_pack_build_slice(sl_suf, sl_suf_cs, cb_c2, c2_s, c2_s,
+                                   true, false, c2_h, NULL, NULL));
 
       struct hk_cmd_buffer *sub_chain[] = {sl_pref, pktA, sl_mid, pktB, sl_suf};
       T(ME("chained multi->multi->multi submission resolves"),
@@ -2531,6 +2551,126 @@ test_multi_stream_edges(bool exact)
 #undef ME
 }
 
+static void
+test_slice_record_allocation_failure(void)
+{
+   /* Source CB with [v0, v1]: v0 has a matching pass record inside the slice
+    * [v0, v0], and v1 has a pass record outside that slice. */
+   struct hk_cmd_buffer *src = new_cmd();
+   struct hk_cs *v0 = add_stream(src, false);
+   init_vdm_split_cs(v0, 4);
+   struct hk_cs *v1 = add_stream(src, false);
+   init_vdm_split_cs(v1, 6);
+   struct hk_sync_pass_record rec0 = {.first = v0, .last = v0};
+   struct hk_sync_pass_record rec1 = {.first = v1, .last = v1};
+   util_dynarray_append(&src->sync_pass_records, rec0);
+   util_dynarray_append(&src->sync_pass_records, rec1);
+
+   /* 1. NULL argument guards and corrupt dynarray fail closed. */
+   struct hk_cmd_buffer *guard_sl = new_cmd();
+   struct hk_cs *guard_cs = test_alloc(sizeof(struct hk_cs));
+   unsigned count_out = 99;
+   T("slice oom: NULL arguments return false without touching count_out",
+     !hk_render_pack_build_slice(NULL, guard_cs, src, v0, v0, false, true, NULL,
+                                 NULL, &count_out) &&
+        !hk_render_pack_build_slice(guard_sl, NULL, src, v0, v0, false, true,
+                                    NULL, NULL, &count_out) &&
+        !hk_render_pack_build_slice(guard_sl, guard_cs, NULL, v0, v0, false,
+                                    true, NULL, NULL, &count_out) &&
+        !hk_render_pack_build_slice(guard_sl, guard_cs, src, NULL, v0, false,
+                                    true, NULL, NULL, &count_out) &&
+        !hk_render_pack_build_slice(guard_sl, guard_cs, src, v0, NULL, false,
+                                    true, NULL, NULL, &count_out) &&
+        count_out == 99);
+
+   struct hk_cmd_buffer *corrupt = new_cmd();
+   struct hk_cs *cv = add_stream(corrupt, false);
+   init_vdm_split_cs(cv, 2);
+   corrupt->sync_pass_records.data = NULL;
+   corrupt->sync_pass_records.size = sizeof(struct hk_sync_pass_record);
+   T("slice oom: corrupt source sync_pass_records fails closed",
+     !hk_render_pack_build_slice(guard_sl, guard_cs, corrupt, cv, cv, false,
+                                 true, NULL, NULL, &count_out) &&
+        count_out == 99);
+
+   /* 2. Fresh slice (capacity 0) with a matching pass record: growth failure
+    *    returns false cleanly instead of dereferencing NULL, leaving slice
+    *    untouched. */
+   struct hk_cmd_buffer *fresh = new_cmd();
+   fresh->sync.epoch = 42;
+   struct hk_cs *fresh_cs = test_alloc(sizeof(struct hk_cs));
+   count_out = 77;
+   fail_dynarray_grow_slow = true;
+   const bool fresh_ok = hk_render_pack_build_slice(
+      fresh, fresh_cs, src, v0, v0, false, true, NULL, NULL, &count_out);
+   fail_dynarray_grow_slow = false;
+   T("slice oom: fresh slice growth failure returns false without mutating slice",
+     !fresh_ok && fresh->sync_pass_records.data == NULL &&
+        fresh->sync_pass_records.size == 0 && fresh->sync.epoch == 42 &&
+        count_out == 77);
+
+   /* 3. Reused slice whose existing capacity is smaller than the needed record
+    *    array: growth failure returns false and restores prior record size. */
+   struct hk_cmd_buffer *reused = new_cmd();
+   reused->sync.epoch = 55;
+   struct hk_sync_pass_record prev_rec = {.first = v1, .last = v1};
+   util_dynarray_append(&reused->sync_pass_records, prev_rec);
+   const unsigned prev_size = reused->sync_pass_records.size;
+   /* Add enough matching records to exceed DYN_ARRAY_INITIAL_SIZE (64 B). */
+   struct hk_cmd_buffer *big_src = new_cmd();
+   struct hk_cs *bv = add_stream(big_src, false);
+   init_vdm_split_cs(bv, 3);
+   struct hk_sync_pass_record brec = {.first = bv, .last = bv};
+   for (unsigned i = 0; i < 8; ++i)
+      util_dynarray_append(&big_src->sync_pass_records, brec);
+   struct hk_cs *reused_cs = test_alloc(sizeof(struct hk_cs));
+   count_out = 88;
+   fail_dynarray_grow_slow = true;
+   const bool reused_ok = hk_render_pack_build_slice(
+      reused, reused_cs, big_src, bv, bv, false, true, NULL, NULL, &count_out);
+   fail_dynarray_grow_slow = false;
+   T("slice oom: reused slice growth failure preserves prior size and state",
+     !reused_ok && reused->sync_pass_records.size == prev_size &&
+        reused->sync.epoch == 55 && count_out == 88);
+   util_dynarray_fini(&reused->sync_pass_records);
+   util_dynarray_fini(&big_src->sync_pass_records);
+
+   /* 4. Fresh slice with no matching pass records inside the slice needs no
+    *    allocation and still succeeds under OOM. */
+   struct hk_cmd_buffer *no_match_src = new_cmd();
+   struct hk_cs *nm0 = add_stream(no_match_src, true);
+   nm0->stats.cmds = 1;
+   struct hk_cs *nm1 = add_stream(no_match_src, false);
+   init_vdm_split_cs(nm1, 5);
+   struct hk_sync_pass_record nm_rec = {.first = nm1, .last = nm1};
+   util_dynarray_append(&no_match_src->sync_pass_records, nm_rec);
+   struct hk_cmd_buffer *nm_sl = new_cmd();
+   struct hk_cs *nm_cs = test_alloc(sizeof(struct hk_cs));
+   count_out = 0;
+   fail_dynarray_grow_slow = true;
+   const bool nm_ok = hk_render_pack_build_slice(
+      nm_sl, nm_cs, no_match_src, nm0, nm0, false, true, NULL, NULL,
+      &count_out);
+   fail_dynarray_grow_slow = false;
+   T("slice oom: slice with zero matching records succeeds without allocation",
+     nm_ok && count_out == 1 && nm_sl->sync_pass_records.size == 0);
+   util_dynarray_fini(&no_match_src->sync_pass_records);
+
+   /* 5. Positive control: with growth allowed, the same fresh slice succeeds
+    *    and remaps the matching pass record onto fresh_cs. */
+   count_out = 0;
+   T("slice oom: fresh slice succeeds when growth succeeds",
+     hk_render_pack_build_slice(fresh, fresh_cs, src, v0, v0, false, true, NULL,
+                                NULL, &count_out) &&
+        count_out == 1 &&
+        util_dynarray_num_elements(&fresh->sync_pass_records,
+                                   struct hk_sync_pass_record) == 1 &&
+        util_dynarray_element(&fresh->sync_pass_records,
+                              struct hk_sync_pass_record, 0)->first == fresh_cs);
+   util_dynarray_fini(&fresh->sync_pass_records);
+   util_dynarray_fini(&src->sync_pass_records);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2547,6 +2687,8 @@ main(int argc, char **argv)
          test_empty_init_and_invalid_cdm_cut();
       } else if (!strcmp(argv[1], "--check-render-pack-transactional-and-nulls")) {
          test_transactional_add_and_null_guards();
+      } else if (!strcmp(argv[1], "--check-render-pack-slice-oom")) {
+         test_slice_record_allocation_failure();
       } else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          ralloc_free(test_context);
@@ -2584,6 +2726,7 @@ main(int argc, char **argv)
       test_shift_ub_and_mask_bounds();
       test_empty_init_and_invalid_cdm_cut();
       test_transactional_add_and_null_guards();
+      test_slice_record_allocation_failure();
       test_multi_stream_edges(false);
       test_multi_stream_edges(true);
    }

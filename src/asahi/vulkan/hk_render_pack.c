@@ -1795,7 +1795,7 @@ find_slice_copy(const struct hk_cs *orig, const struct hk_cs *first_orig,
    return NULL;
 }
 
-unsigned
+bool
 hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
                            struct hk_cs *cs_storage,
                            const struct hk_cmd_buffer *source,
@@ -1803,8 +1803,36 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
                            const struct hk_cs *last_orig,
                            bool carry_tail_req, bool carry_in_slice_req,
                            const struct hk_cs *head_vdm,
-                           const struct hk_cs *head_pre)
+                           const struct hk_cs *head_pre,
+                           unsigned *count_out)
 {
+   if (!slice || !cs_storage || !source || !first_orig || !last_orig)
+      return false;
+
+   unsigned rec_count = 0;
+   if (source->sync_pass_records.size) {
+      if (!source->sync_pass_records.data)
+         return false;
+      util_dynarray_foreach(&source->sync_pass_records,
+                            struct hk_sync_pass_record, rec) {
+         if (find_slice_copy(rec->first, first_orig, last_orig, cs_storage) &&
+             find_slice_copy(rec->last, first_orig, last_orig, cs_storage))
+            rec_count++;
+      }
+   }
+
+   const unsigned orig_rec_size = slice->sync_pass_records.size;
+   util_dynarray_clear(&slice->sync_pass_records);
+   struct hk_sync_pass_record *rec_dst = NULL;
+   if (rec_count) {
+      rec_dst = util_dynarray_grow(&slice->sync_pass_records,
+                                   struct hk_sync_pass_record, rec_count);
+      if (!rec_dst) {
+         slice->sync_pass_records.size = orig_rec_size;
+         return false;
+      }
+   }
+
    slice->vk.base.device = source->vk.base.device;
    slice->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
    slice->usage_flags = 0;
@@ -1815,7 +1843,6 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    if (carry_tail_req || carry_in_slice_req)
       slice->sync.cdm_img_bloom = source->sync.cdm_img_bloom;
    list_inithead(&slice->control_streams);
-   util_dynarray_clear(&slice->sync_pass_records);
 
    unsigned count = 0;
    for (const struct list_head *pos = &first_orig->node;; pos = pos->next) {
@@ -1888,23 +1915,28 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
       }
    }
 
-   util_dynarray_foreach(&source->sync_pass_records,
-                         struct hk_sync_pass_record, rec) {
-      struct hk_cs *first_copy =
-         find_slice_copy(rec->first, first_orig, last_orig, cs_storage);
-      struct hk_cs *last_copy =
-         find_slice_copy(rec->last, first_orig, last_orig, cs_storage);
-      if (!first_copy || !last_copy)
-         continue;
-      const struct hk_sync_pass_record copy = {
-         .fp = rec->fp,
-         .first = first_copy,
-         .last = last_copy,
-      };
-      util_dynarray_append(&slice->sync_pass_records, copy);
+   if (rec_dst) {
+      unsigned rec_idx = 0;
+      util_dynarray_foreach(&source->sync_pass_records,
+                            struct hk_sync_pass_record, rec) {
+         struct hk_cs *first_copy =
+            find_slice_copy(rec->first, first_orig, last_orig, cs_storage);
+         struct hk_cs *last_copy =
+            find_slice_copy(rec->last, first_orig, last_orig, cs_storage);
+         if (!first_copy || !last_copy)
+            continue;
+         rec_dst[rec_idx++] = (struct hk_sync_pass_record){
+            .fp = rec->fp,
+            .first = first_copy,
+            .last = last_copy,
+         };
+      }
+      assert(rec_idx == rec_count);
    }
 
-   return count;
+   if (count_out)
+      *count_out = count;
+   return true;
 }
 
 void

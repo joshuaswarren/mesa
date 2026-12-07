@@ -387,3 +387,9 @@ enum drm_asahi_priority hk_queue_resolve_drm_priority(
    uint32_t index_in_family);
 
 void hk_queue_share(struct hk_device *dev, struct hk_queue *queue);
+
+void hk_queue_rpack_free_packets(struct hk_queue *queue);
+
+bool hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
+                         const struct vk_queue_submit *submit,
+                         struct vk_queue_submit *effective);

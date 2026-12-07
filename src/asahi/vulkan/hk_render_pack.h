@@ -408,14 +408,15 @@ const char *hk_render_pack_edge_refusal(const struct hk_cmd_buffer *cmd,
  * `source->sync.req` cuts pointing into this slice must carry out before the
  * trailing packed run. `head_vdm`/`head_pre` name streams already emitted in a
  * preceding packet (if `source` also donated its head edge) so cuts to them
- * turn into `prior` kind waits. Returns the number of streams written into
- * `cs_storage`. */
-unsigned hk_render_pack_build_slice(
+ * turn into `prior` kind waits. Returns false without modifying `slice` or
+ * `cs_storage` on invalid arguments or allocation failure; otherwise writes
+ * the stream count to `*count_out` (if non-NULL) and returns true. */
+bool hk_render_pack_build_slice(
    struct hk_cmd_buffer *slice, struct hk_cs *cs_storage,
    const struct hk_cmd_buffer *source, const struct hk_cs *first_orig,
    const struct hk_cs *last_orig, bool carry_tail_req,
    bool carry_in_slice_req, const struct hk_cs *head_vdm,
-   const struct hk_cs *head_pre);
+   const struct hk_cs *head_pre, unsigned *count_out);
 
 /* The only stream of `cmd` if it may be a member of a packed run (a render
  * stream with draws and no query, start timestamp, event or in-buffer
