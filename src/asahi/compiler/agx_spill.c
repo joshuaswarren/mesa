@@ -2830,12 +2830,11 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
             continue;
 
          if (used && pass == 1) {
-            if (through + comps > room)
-               continue;
-
-            through += comps;
             if (pre_W && !ctx->remat[node] && !BITSET_TEST(pre_W, node) &&
                 !keep_in_registers(ctx, node))
+               continue;
+
+            if (through + comps > room)
                continue;
          }
 
@@ -2844,6 +2843,8 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
             continue;
 
          if ((ctx->nW + comps) <= ctx->k || keep_in_registers(ctx, node)) {
+            if (used && pass == 1)
+               through += comps;
             insert_W(ctx, node);
             sb->W_entry[sb->nW_entry++] = node;
          }

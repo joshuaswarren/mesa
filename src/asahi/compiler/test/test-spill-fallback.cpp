@@ -232,6 +232,80 @@ TEST(SpillLoopHeader, LiveThroughValueStaysSpilledAcrossLoop)
    ralloc_free(mem);
 }
 
+/* When a loop-header live-through value is skipped because it is not resident
+ * on forward entry (pre_W), it must not consume live-through room that a later
+ * forward-resident live-through value can still use. */
+TEST(SpillLoopHeader, SkippedSpilledLiveThroughDoesNotConsumeRoom)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *header = agx_test_block(b->shader);
+   agx_block *body = agx_test_block(b->shader);
+   agx_block *exit = agx_test_block(b->shader);
+   header->loop_header = true;
+   agx_block_add_successor(entry, header);
+   agx_block_add_successor(header, body);
+   agx_block_add_successor(header, exit);
+   agx_block_add_successor(body, header);
+
+   /* In entry, define spilled_through first, evict it with a pressure spike,
+    * then define resident_through so resident_through is in pre_W while
+    * spilled_through is already spilled and not in pre_W. */
+   b->cursor = agx_after_block(entry);
+   agx_index spilled_through = agx_rcp(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index spike[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
+      spike[i] = agx_rcp(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+   for (agx_index v : spike)
+      agx_unit_test(b, v);
+   agx_index resident_through = agx_rcp(b, agx_uniform(2, AGX_SIZE_32));
+
+   /* Seven 32-bit values in body leave 2 halves of live-through room (16 - 14). */
+   b->cursor = agx_after_block(body);
+   agx_index values[7];
+   for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
+      values[i] = agx_rcp(b, agx_uniform(24 + 2 * i, AGX_SIZE_32));
+   for (agx_index v : values)
+      agx_unit_test(b, v);
+
+   /* Use spilled_through BEFORE resident_through in exit so pass 1 visits
+    * spilled_through first (smaller next-use distance). */
+   b->cursor = agx_after_block(exit);
+   agx_unit_test(b, spilled_through);
+   agx_unit_test(b, resident_through);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 16 + 8, false);
+
+   unsigned in_loop = 0, stores = 0, fills = 0;
+   agx_foreach_block(b->shader, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op != AGX_OPCODE_MOV ||
+             !(I->dest[0].memory || I->src[0].memory))
+            continue;
+
+         in_loop += block == header || block == body;
+         stores += I->dest[0].memory;
+         fills += I->src[0].memory;
+      }
+   }
+
+   /* Only spilled_through should spill/fill; resident_through stays in GPR. */
+   EXPECT_EQ(in_loop, 0u);
+   EXPECT_EQ(stores, 1u);
+   EXPECT_EQ(fills, 1u);
+   ralloc_free(mem);
+}
+
 /* One lane of a split device load is evicted and every reload repeats the
  * load, so the spill store is dead after spilling and with it the only read
  * of that split destination. Partial DCE after spilling must null the lane,
