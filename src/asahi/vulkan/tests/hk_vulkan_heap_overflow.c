@@ -18,11 +18,15 @@
  * --tess runs the same check through the tessellator's per-patch reservations
  * (poly_heap_alloc_points(), the single-add path of poly_heap_try_alloc_offs()):
  * triangle patches at level 20 in point mode each reserve 331 domain points
- * (2648 bytes) but only 331 indices (1324 bytes). 341 patches fit; 65536
- * patches keep their indices and setup within a 128 MiB slot (about 95 MB)
- * while their points (about 174 MB) do not, so the points overflow it (about
- * 270 MB in all: a 512 MiB slot holds it); 1M patches (2.6 GiB of points)
- * exceed every cap.
+ * (2648 bytes) but only 331 indices (1324 bytes). 341 patches fit; 81920
+ * patches keep their indices and setup within a 128 MiB slot (about 119 MB)
+ * while their points (about 217 MB) do not, so the points overflow it (about
+ * 336 MB in all: clearly past a 256 MiB slot, well within 512 MiB); 1M
+ * patches (2.6 GiB of points) exceed every cap.
+ *
+ * --resubmit records overflowing draw [1] (geometry shader) once and submits
+ * it again and again: the recording keeps its slot, so after one report the
+ * device must be lost rather than drop the draw on every submission.
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -90,8 +94,8 @@ struct run_ctx {
    VkBuffer ind;
 };
 
-static VkResult
-run_draw(const struct run_ctx *c, unsigned i)
+static VkCommandBuffer
+record_draw(const struct run_ctx *c, unsigned i)
 {
    VkCommandBuffer cb;
    CK(vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){
@@ -137,6 +141,12 @@ run_draw(const struct run_ctx *c, unsigned i)
                            0, 1, &host, 0, NULL, 0, NULL);
    }
    CK(vkEndCommandBuffer(cb));
+   return cb;
+}
+
+static VkResult
+submit_draw(const struct run_ctx *c, VkCommandBuffer cb)
+{
    VkFence fence;
    CK(vkCreateFence(dev, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO},
                     NULL, &fence));
@@ -145,6 +155,14 @@ run_draw(const struct run_ctx *c, unsigned i)
       .pCommandBuffers = &cb}, fence);
    r = r == VK_SUCCESS ? vkWaitForFences(dev, 1, &fence, VK_TRUE, 10000000000ull) : r;
    vkDestroyFence(dev, fence, NULL);
+   return r;
+}
+
+static VkResult
+run_draw(const struct run_ctx *c, unsigned i)
+{
+   VkCommandBuffer cb = record_draw(c, i);
+   VkResult r = submit_draw(c, cb);
    /* Ends the command buffer's heap slot lease, so an idle slot can be
     * replaced at a grown size for the next one. */
    if (r == VK_SUCCESS)
@@ -157,8 +175,15 @@ main(int argc, char **argv)
 {
    bool fit_only = argc == 2 && !strcmp(argv[1], "--fit-only");
    bool tess = argc == 2 && !strcmp(argv[1], "--tess");
-   if (argc != 1 && !fit_only && !tess)
+   /* Submit one recording of overflowing draw [1] again and again: it keeps
+    * its slot, so after one report it must lose the device rather than drop
+    * its draws on every submission. */
+   bool resubmit = argc == 2 && !strcmp(argv[1], "--resubmit");
+   if (argc != 1 && !fit_only && !tess && !resubmit) {
+      fprintf(stderr, "usage: %s [--fit-only | --tess | --resubmit]\n",
+              argv[0]);
       return 2;
+   }
    VkInstance inst;
    CK(vkCreateInstance(&(VkInstanceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -204,7 +229,7 @@ main(int argc, char **argv)
       .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}, NULL, &view));
 
    /* Indirect commands: [0] 1024 points or 341 patches, [1] 32M points or
-    * 65536 patches, [2] 160M points or 1M patches; then the pixel. */
+    * 81920 patches, [2] 160M points or 1M patches; then the pixel. */
    VkBuffer ind;
    CK(vkCreateBuffer(dev, &(VkBufferCreateInfo){
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -218,7 +243,7 @@ main(int argc, char **argv)
    CK(vkMapMemory(dev, ind_mem, 0, VK_WHOLE_SIZE, 0, (void **)&cmds));
    cmds[0] = (VkDrawIndirectCommand){.vertexCount = tess ? 341 * 3 : 1024,
                                      .instanceCount = 1, .firstVertex = 1};
-   cmds[1] = (VkDrawIndirectCommand){.vertexCount = tess ? 65536 * 3 : 32u << 20,
+   cmds[1] = (VkDrawIndirectCommand){.vertexCount = tess ? 81920 * 3 : 32u << 20,
                                      .instanceCount = 1};
    cmds[2] = (VkDrawIndirectCommand){.vertexCount = tess ? (1u << 20) * 3 : 160u << 20,
                                      .instanceCount = 1};
@@ -312,7 +337,7 @@ main(int argc, char **argv)
       p2 *= 2;
    cap = cap ? p2 : 0;
    cap = cap < (128ull << 20) ? (128ull << 20) : cap > (2048ull << 20) ? (2048ull << 20) : cap;
-   /* Draw [1] needs more than 512 MiB (GS) or about 270 MB (tess). */
+   /* Draw [1] needs more than 512 MiB (GS) or about 336 MB (tess). */
    const bool grows = tess ? cap >= (512ull << 20) : cap >= (1024ull << 20);
 
    /* Each growth step doubles the slot and drops at most one submission, so
@@ -321,6 +346,33 @@ main(int argc, char **argv)
    unsigned steps = 0;
    for (uint64_t s = 128ull << 20; s < cap; s *= 2)
       steps++;
+
+   if (resubmit) {
+      VkCommandBuffer cb = record_draw(&ctx, 1);
+      VkResult r = VK_SUCCESS;
+      unsigned dropped = 0;
+      for (unsigned n = 1; n <= 4; ++n) {
+         *pixel = 0;
+         r = submit_draw(&ctx, cb);
+         if (r != VK_SUCCESS || *pixel == UINT32_MAX)
+            break;
+         dropped++;
+      }
+      /* The first submission grows the slots if it can (one drop); the
+       * second overflows the same, smaller slot again. */
+      const unsigned max_dropped = steps ? 1 : 0;
+      const bool ok = r == VK_ERROR_DEVICE_LOST && dropped <= max_dropped;
+      printf("resubmitted overflowing draw 1 (%u points): %s after %u dropped "
+             "submission(s), expected device lost after at most %u\n",
+             cmds[1].vertexCount,
+             r == VK_ERROR_DEVICE_LOST    ? "device lost"
+             : r != VK_SUCCESS            ? "neither"
+             : *pixel == UINT32_MAX       ? "rendered"
+                                          : "still dropping",
+             dropped, max_dropped);
+      printf("hk_vulkan_heap_overflow: %s\n", ok ? "OK" : "FAIL");
+      return !ok;
+   }
 
    bool ok = true;
    unsigned total_dropped = 0;
