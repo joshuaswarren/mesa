@@ -244,11 +244,12 @@ struct drm_asahi_params_global {
 	/**
 	 * @max_mesh_workgroups: Upper bound on the mesh shader workgroups the
 	 * GPU runs at once, across all its cores, whatever their shape.
-	 * Userspace may size per-workgroup storage from it; a workgroup that
-	 * finds no free slot still makes progress once another one finishes,
-	 * so the bound decides speed, not correctness. Zero means unknown.
-	 * Older kernels leave it untouched, so userspace must zero-initialize
-	 * the reply buffer.
+	 * Userspace sizes per-workgroup storage from it and relies on it: a
+	 * workgroup may hold its storage while it waits on other workgroups,
+	 * so fewer slots than running workgroups can deadlock. It must never
+	 * be lower than the real concurrency. Zero means unknown. Older
+	 * kernels leave it untouched, so userspace must zero-initialize the
+	 * reply buffer.
 	 */
 	__u32 max_mesh_workgroups;
 
