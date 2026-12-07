@@ -2447,9 +2447,11 @@ compute_w_entry(struct spill_ctx *ctx)
    struct candidate *candidates = ctx->candidates;
    unsigned j = 0;
 
-   /* Variables that are in all predecessors are assumed in W_entry. Phis and
-    * variables in some predecessors are scored by next-use. W_entry lists
-    * them all, so the coupling code knows every register live into the block.
+   /* Variables that are in all predecessors are assumed in W_entry unless they
+    * are not read in this block and can be dropped at zero spill cost (source-
+    * free rematerializable values, or values already spilled on every
+    * predecessor): demoting those into candidate order prevents them from
+    * unconditionally crowding out merge-block phis and closer-use candidates.
     *
     * A partially-resident non-remat value that is already spilled on every
     * predecessor and not read in this block stays spilled instead of forcing
@@ -2457,8 +2459,16 @@ compute_w_entry(struct spill_ctx *ctx)
     */
    foreach_next_use(&sb->next_use_in, i, dist) {
       if (freq[i] == n_preds) {
-         insert_W(ctx, i);
-         sb->W_entry[sb->nW_entry++] = i;
+         if (dist >= sb->cycles &&
+             (ctx->remat[i] || (sfreq && sfreq[i] == n_preds))) {
+            candidates[j++] = (struct candidate){
+               .node = i,
+               .dist = dist,
+            };
+         } else {
+            insert_W(ctx, i);
+            sb->W_entry[sb->nW_entry++] = i;
+         }
       } else if (freq[i]) {
          if (sfreq && !ctx->remat[i] && sfreq[i] == n_preds &&
              dist >= sb->cycles)

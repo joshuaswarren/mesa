@@ -542,6 +542,51 @@ TEST_F(SpillPhiSources, MergeBlockSkipsAlreadySpilledUnusedValue)
    EXPECT_EQ(fills(tail), 1u);
 }
 
+/* An all-predecessor live-in that is rematerializable (or already spilled on
+ * every predecessor) and not read in the merge block costs zero edge spills if
+ * dropped from W_entry. It must compete in candidate order instead of
+ * unconditionally crowding out a merge-block phi read in this block. */
+TEST_F(SpillPhiSources, MergeBlockDemotesUnusedRematForNearPhi)
+{
+   b->cursor = agx_after_block(entry);
+   agx_index a[7];
+   for (unsigned i = 0; i < ARRAY_SIZE(a); ++i)
+      a[i] = leaf(1 + i);
+   agx_index k = agx_mov_imm(b, 32, 0x3f800000u);
+
+   /* Both `then` and `els` keep a[0..6] (14h) and remat `k` (2h) resident in
+    * W_exit (16h total, matching the 24h - 8h spill budget). */
+   b->cursor = agx_after_block(then);
+   agx_unit_test(b, k);
+   b->cursor = agx_after_block(els);
+   agx_unit_test(b, k);
+
+   /* `merge` reads phi(a[0], a[1]) immediately while `k` is only read later in
+    * `tail`. */
+   b->cursor = agx_after_block(merge);
+   agx_index p = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi = agx_phi_to(b, p, 2);
+   phi->src[0] = a[0];
+   phi->src[1] = a[1];
+   agx_unit_test(b, p);
+
+   b->cursor = agx_after_block(tail);
+   for (unsigned i = 0; i < ARRAY_SIZE(a); ++i)
+      agx_unit_test(b, a[i]);
+   agx_unit_test(b, k);
+
+   spill();
+   agx_compute_liveness(b->shader);
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_FALSE(phi->dest[0].memory);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
+   EXPECT_EQ(memory_writes(then), 0u);
+   EXPECT_EQ(memory_writes(els), 0u);
+   EXPECT_EQ(fills(merge), 0u);
+}
+
 /* A value live into a loop header that is evicted before every backedge must
  * not be kept in W_entry(header), otherwise the backedge reloads it on every
  * iteration even when its in-loop use sits on a cold path. */
