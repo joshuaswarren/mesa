@@ -3439,16 +3439,19 @@ hk_pack_attachment_limit(const struct hk_device *dev)
  * property of the G16 kernel, the only one for G16G, which no uAPI feature
  * reports yet; the chip stands for it until one does
  * (hk_pack_atomics_choice()). */
+DEBUG_GET_ONCE_OPTION(brl_pack_atomics_opt, "BRL_PACK_ATOMICS", NULL)
+/* LEGACY-ASAHI(2027-02-28): keep legacy env var fallbacks. */
 DEBUG_GET_ONCE_OPTION(hk_pack_atomics_opt, "HK_PACK_ATOMICS", NULL)
 DEBUG_GET_ONCE_OPTION(aurora_m5_pack_atomics_opt, "AURORA_M5_PACK_ATOMICS", NULL)
-/* LEGACY-ASAHI(2027-02-28): keep legacy env var fallback. */
 DEBUG_GET_ONCE_OPTION(m5_pack_atomics_opt, "ASAHI_M5_PACK_ATOMICS", NULL)
 
 static bool
 hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
                                struct hk_queue_done_cache *done_cache)
 {
-   const char *opt = debug_get_option_hk_pack_atomics_opt();
+   const char *opt = debug_get_option_brl_pack_atomics_opt();
+   if (!opt)
+      opt = debug_get_option_hk_pack_atomics_opt();
    if (!opt)
       opt = debug_get_option_aurora_m5_pack_atomics_opt();
    if (!opt)

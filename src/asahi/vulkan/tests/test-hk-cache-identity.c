@@ -5,6 +5,7 @@
 #include "hk_physical_device.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* pipelineCacheUUID and the disk cache are keyed on everything that changes
@@ -106,6 +107,33 @@ main(void)
    chip.params.gpu_generation = 14;
    CHECK(both_differ(base, identity(&chip)));
    CHECK(!layout_same(&dev, &chip));
+
+   /* AURORA_* and BRL_* codegen-affecting env vars must perturb the cache key,
+    * while runtime-only BRL_FRAME_ANATOMY must not. */
+   unsetenv("AURORA_MESA_DEBUG");
+   unsetenv("BRL_PERFTEST");
+   unsetenv("BRL_FRAME_ANATOMY");
+   unsetenv("BRL_FRAME_ANATOMY_DUMP");
+   const uint64_t env_base = hk_codegen_env_hash();
+
+   setenv("AURORA_MESA_DEBUG", "nocompress", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("AURORA_MESA_DEBUG");
+   CHECK(hk_codegen_env_hash() == env_base);
+
+   setenv("BRL_PERFTEST", "noborder", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("BRL_PERFTEST");
+   CHECK(hk_codegen_env_hash() == env_base);
+
+   setenv("BRL_FRAME_ANATOMY", "/tmp/fa.log", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   unsetenv("BRL_FRAME_ANATOMY");
+
+   setenv("BRL_FRAME_ANATOMY_DUMP", "/tmp/fa-dump", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("BRL_FRAME_ANATOMY_DUMP");
+   CHECK(hk_codegen_env_hash() == env_base);
 
    printf("hk_cache_identity: OK\n");
    return 0;

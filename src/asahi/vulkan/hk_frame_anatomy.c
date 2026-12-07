@@ -350,12 +350,21 @@ hk_fa_alloc_slot(struct hk_frame_anatomy *fa, uint32_t *slot)
    return true;
 }
 
+/* Prefer BRL_FRAME_ANATOMY* env vars; fall back to legacy HK_FRAME_ANATOMY*
+ * when unset (LEGACY-ASAHI(2027-02-28)). */
+static const char *
+brl_frame_anatomy_env(const char *brl_name, const char *hk_name)
+{
+   return os_get_option(brl_name) != NULL ? brl_name : hk_name;
+}
+
 void
 hk_frame_anatomy_init(struct hk_device *dev)
 {
    dev->frame_anatomy = NULL;
 
-   const char *path = os_get_option("HK_FRAME_ANATOMY");
+   const char *path =
+      os_get_option(brl_frame_anatomy_env("BRL_FRAME_ANATOMY", "HK_FRAME_ANATOMY"));
    if (!path || !*path)
       return;
 
@@ -363,29 +372,38 @@ hk_frame_anatomy_init(struct hk_device *dev)
    if (!fa)
       return;
 
-   int64_t every = debug_get_num_option("HK_FRAME_ANATOMY_EVERY", 200);
+   int64_t every = debug_get_num_option(
+      brl_frame_anatomy_env("BRL_FRAME_ANATOMY_EVERY", "HK_FRAME_ANATOMY_EVERY"),
+      200);
    fa->every = every > 0 ? (uint64_t)every : 1;
-   int64_t notes = debug_get_num_option("HK_FRAME_ANATOMY_NOTES",
-                                        HK_FA_NOTE_LIMIT);
+   int64_t notes = debug_get_num_option(
+      brl_frame_anatomy_env("BRL_FRAME_ANATOMY_NOTES", "HK_FRAME_ANATOMY_NOTES"),
+      HK_FA_NOTE_LIMIT);
    fa->note_limit = notes > 0 ? (uint32_t)MIN2(notes, INT32_MAX) : 0;
 
-   fa->merge_notes = debug_get_bool_option("HK_FRAME_ANATOMY_MERGE_NOTES", false);
+   fa->merge_notes = debug_get_bool_option(
+      brl_frame_anatomy_env("BRL_FRAME_ANATOMY_MERGE_NOTES",
+                            "HK_FRAME_ANATOMY_MERGE_NOTES"),
+      false);
    fa->render_end_copies =
       dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES;
    fa->compute_end_copies =
       dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES;
-   fa->dump_dir = os_get_option("HK_FRAME_ANATOMY_DUMP");
+   fa->dump_dir = os_get_option(
+      brl_frame_anatomy_env("BRL_FRAME_ANATOMY_DUMP", "HK_FRAME_ANATOMY_DUMP"));
    if (fa->dump_dir && !*fa->dump_dir)
       fa->dump_dir = NULL;
 
-   const char *ts = os_get_option("HK_FRAME_ANATOMY_TS");
+   const char *ts_var =
+      brl_frame_anatomy_env("BRL_FRAME_ANATOMY_TS", "HK_FRAME_ANATOMY_TS");
+   const char *ts = os_get_option(ts_var);
    fa->ts_mode = HK_FA_TS_ALL;
    if (ts && !strcmp(ts, "edges"))
       fa->ts_mode = HK_FA_TS_EDGES;
    else if (ts && !strcmp(ts, "none"))
       fa->ts_mode = HK_FA_TS_NONE;
    else if (ts && *ts && strcmp(ts, "all"))
-      mesa_logw("HK_FRAME_ANATOMY_TS=%s unknown; using all", ts);
+      mesa_logw("%s=%s unknown; using all", ts_var, ts);
 
    if (!strcmp(path, "-") || !strcmp(path, "stderr")) {
       fa->file = stderr;
