@@ -907,7 +907,7 @@ target_is_cube(enum pipe_texture_target target)
 static void NORETURN
 agx_native_descriptor_rejected(struct agx_device *dev, const char *operation)
 {
-   mesa_loge("asahi: %s has no proven native descriptor encoding on %s",
+   mesa_loge("aurora: %s has no proven native descriptor encoding on %s",
              operation, agx_chip_name(dev->chip));
    /* Never submit a zero or partially initialized native descriptor. */
    abort();
@@ -932,7 +932,7 @@ agx_native_descriptor_rejected(struct agx_device *dev, const char *operation)
 static void
 agx_native_descriptor_unsupported(struct agx_device *dev, const char *operation)
 {
-   mesa_loge("asahi: %s has no proven native descriptor encoding on %s",
+   mesa_loge("aurora: %s has no proven native descriptor encoding on %s",
              operation, agx_chip_name(dev->chip));
    assert(!agx_chip_driver_supported(dev->chip));
    UNREACHABLE("native descriptor encoding rejected");
@@ -951,7 +951,7 @@ agx_native_descriptor_reject_batch(struct agx_batch *batch,
    struct agx_device *dev = agx_device(batch->ctx->base.screen);
 
    if (!batch->native_rejected)
-      mesa_loge("asahi: %s has no proven native descriptor encoding on %s",
+      mesa_loge("aurora: %s has no proven native descriptor encoding on %s",
                 operation, agx_chip_name(dev->chip));
    batch->native_rejected = true;
 }
@@ -1037,7 +1037,7 @@ agx_g18g_reencode_refused(const struct agx_device *dev,
                           const struct agx3_g17p_graphics_program *program,
                           const char *why, unsigned at)
 {
-   mesa_loge("asahi: G18G Ioto program not re-encoded: %s at +0x%x", why, at);
+   mesa_loge("aurora: G18G Ioto program not re-encoded: %s at +0x%x", why, at);
    if (dev->debug & AGX_DBG_FAULTTRACE) {
       fprintf(stderr, "G18G_IOTO_REFUSED length=%u data=", program->length);
       for (unsigned i = 0; i < program->length; ++i)
@@ -1077,7 +1077,7 @@ agx_g18g_reencode_program(const struct agx_device *dev,
       if (verify && (!agx3_reencode_program(&agx3c, &ioto, &why, &at) ||
                      agx3c.length != program->length ||
                      memcmp(agx3c.bytes, program->bytes, program->length)))
-         mesa_loge("asahi: G18G re-encoding cache hit differs from "
+         mesa_loge("aurora: G18G re-encoding cache hit differs from "
                    "a full re-encoding (length %u)", length);
       return true;
    case AGX3_REENCODE_MISS:
@@ -1331,7 +1331,7 @@ agx_pack_texture(enum agx_descriptor_generation descriptor_generation,
        (agx_device(rsrc->base.b.screen)->debug &
         (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE))) {
       fprintf(stderr,
-              "asahi: Gen9 texture %s %ux%u levels=%u..%u mipmapped=%u "
+              "aurora: Gen9 texture %s %ux%u levels=%u..%u mipmapped=%u "
               "address=0x%" PRIx64 " secondary=0x%" PRIx64
               " size=0x%" PRIx64 " layer-stride=0x%" PRIx64
               " page-aligned=%u extended=%u compressed=%u words:",
@@ -3351,7 +3351,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
                  op == nir_intrinsic_load_local_pixel_agx) &&
                 !nir_block_dominates(block, nir_impl_last_block(impl))) {
                key.g17p_emrt = false;
-               mesa_loge("asahi: G17P eMRT has conditional resident tile access");
+               mesa_loge("aurora: G17P eMRT has conditional resident tile access");
             }
          }
       }
@@ -3435,7 +3435,7 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
       /* A geometry shader is lowered into several programs that all report
        * this stage, so name the shader too: which one refused decides where
        * the gap is. */
-      mesa_loge("asahi: the AGX backend cannot encode this %s shader (%s) for "
+      mesa_loge("aurora: the AGX backend cannot encode this %s shader (%s) for "
                 "%s; draws and dispatches using it will be skipped: %s "
                 "(AGX_MESA_DEBUG=shaders names the instruction)",
                 _mesa_shader_stage_to_abbrev(stage),
@@ -3996,7 +3996,7 @@ agx_compile_variant(struct agx_device *dev,
                                        epilog_key.colour_comps, true);
          }
          if (agx_g17p_sample_exports_end(&layout, key->nr_samples) > limit) {
-            mesa_loge("asahi: G18 per-sample colour exports exceed %u halves",
+            mesa_loge("aurora: G18 per-sample colour exports exceed %u halves",
                       limit);
             ralloc_free(nir);
             struct agx_compiled_shader *failed =
@@ -4042,7 +4042,7 @@ agx_compile_variant(struct agx_device *dev,
             NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred);
          if (!agx_nir_lower_g17p_sample_shading(nir, &epilog_key,
                                                 key->nr_samples)) {
-            mesa_loge("asahi: G17P per-sample colour exports exceed the register file");
+            mesa_loge("aurora: G17P per-sample colour exports exceed the register file");
             struct agx_compiled_shader *failed = CALLOC_STRUCT(agx_compiled_shader);
             failed->stage = so->type;
             failed->so = so;
@@ -4331,7 +4331,7 @@ agx_precompile_variant(struct agx_device *dev, struct pipe_context *pctx,
 
    char message[192];
    snprintf(message, sizeof(message),
-            "asahi: the AGX backend cannot encode the default %s shader "
+            "aurora: the AGX backend cannot encode the default %s shader "
             "variant for %s",
             _mesa_shader_stage_to_string(so->type), agx_chip_name(dev->chip));
    ((struct pipe_shader_state *)cso)->error_message = strdup(message);
@@ -5564,7 +5564,7 @@ agx_drop_for_unusable_program(struct agx_context *ctx,
       if (cs != NULL)
          cs->refusal_reported = true;
 
-      mesa_loge("asahi: dropping work: the %s program is unusable (%s). This "
+      mesa_loge("aurora: dropping work: the %s program is unusable (%s). This "
                 "is a driver gap unless out of memory; run with "
                 "AGX_MESA_DEBUG=shaders to see the instruction the backend "
                 "refused.",
@@ -5610,12 +5610,12 @@ agx_drop_for_null_g17p_program(struct agx_context *ctx,
 
       if (why) {
          /* G18G names the refusal (agx_build_agx3_graphics_program()). */
-         mesa_loge("asahi: dropping work: no G17P %s program could be built "
+         mesa_loge("aurora: dropping work: no G17P %s program could be built "
                    "for this draw: %s. This is a driver gap; submitting a "
                    "null program address faults the GPU.",
                    stage, why);
       } else {
-         mesa_loge("asahi: dropping work: no G17P %s program could be built for "
+         mesa_loge("aurora: dropping work: no G17P %s program could be built for "
                    "this draw. This is a driver gap; submitting a null program "
                    "address faults the GPU.",
                    stage);
@@ -6697,7 +6697,7 @@ agx_update_fs(struct agx_batch *batch)
        !agx_g17p_fragment_blend_constant_base(
           g18g ? AGX_CHIP_G17P : dev->chip, ctx->fs,
           &link_key.epilog.fs.blend_constant_base)) {
-      mesa_loge("asahi: fragment blend constants exceed the native "
+      mesa_loge("aurora: fragment blend constants exceed the native "
                 "uniform file");
       ctx->linked.fs = NULL;
       return true;
@@ -6709,7 +6709,7 @@ agx_update_fs(struct agx_batch *batch)
       uint16_t base;
       if (!agx_g17p_fragment_blend_constant_base(dev->chip, ctx->fs, &base) ||
           ALIGN_POT(base, 4) > 512 - 12) {
-         mesa_loge("asahi: G17P spill table exceeds the native uniform file");
+         mesa_loge("aurora: G17P spill table exceeds the native uniform file");
          ctx->linked.fs = NULL;
          return true;
       }
@@ -7529,7 +7529,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          if (!agx_pack_texture(descriptor_generation, &fresh, rsrc,
                                tex->format, &tex->base) ||
              memcmp(&fresh, &tex->desc, descriptor_size) != 0) {
-            mesa_loge("asahi: cached texture descriptor differs from fresh "
+            mesa_loge("aurora: cached texture descriptor differs from fresh "
                       "pack (gen=%" PRIu64 ", rsrc=%p)",
                       rsrc_gen, rsrc);
             assert(!"cached texture descriptor mismatch");
@@ -7953,7 +7953,7 @@ agx_verify_native_sampler_entries(struct agx_context *ctx,
    u_foreach_bit(i, fresh.native_packed)
       match &= memcmp(&fresh.native[i], &sampler->native[i], entry_size) == 0;
    if (!match) {
-      mesa_loge("asahi: cached sampler differs from fresh pack on %s", agx_chip_name(chip));
+      mesa_loge("aurora: cached sampler differs from fresh pack on %s", agx_chip_name(chip));
       assert(!"cached native sampler mismatch");
    }
 }
@@ -10037,7 +10037,7 @@ agx_build_pipeline(struct agx_batch *batch, struct agx_compiled_shader *cs,
 static bool
 agx_g17p_compute_failed(const char *step)
 {
-   mesa_loge("asahi: G17P compute dispatch failed at: %s", step);
+   mesa_loge("aurora: G17P compute dispatch failed at: %s", step);
    return false;
 }
 
@@ -10297,7 +10297,7 @@ agx_g17p_compute_program_emit_cached(
                fresh->length == tpl->length &&
                memcmp(fresh->bytes, program.cpu, tpl->length) == 0;
             if (!ok) {
-               mesa_loge("asahi: G17P compute template mismatch (ranges=%zu)",
+               mesa_loge("aurora: G17P compute template mismatch (ranges=%zu)",
                          desc->uniform_range_count);
             }
             free(fresh);
@@ -10395,7 +10395,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
           (linked && (!linked->bo || !linked->bo->va || !linked->size ||
                       !linked->nr_gprs || !linked->g17p_compiler_d_valid))) {
          if (info) {
-            mesa_loge("asahi: rejected G17P compute metadata: grid=%u "
+            mesa_loge("aurora: rejected G17P compute metadata: grid=%u "
                       "preamble=%u scratch=%u/%u main=%u+%u/%u "
                       "gprs=%u staging_known=%u workgroup=%ux%ux%u",
                       (unsigned)grid.mode, (unsigned)info->has_preamble,
@@ -10657,7 +10657,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
        (linked && (!linked->bo || !linked->bo->va || !linked->size ||
                    !linked->nr_gprs || !linked->g17p_compiler_d_valid))) {
       if (info) {
-         mesa_loge("asahi: rejected G17P compute metadata: grid=%u "
+         mesa_loge("aurora: rejected G17P compute metadata: grid=%u "
                    "preamble=%u scratch=%u/%u main=%u+%u/%u "
                    "gprs=%u staging_known=%u workgroup=%ux%ux%u",
                    (unsigned)grid.mode, (unsigned)info->has_preamble,
@@ -10938,7 +10938,7 @@ agx_g18_append_compute(struct agx_batch *batch,
                    !linked->nr_gprs || !linked->g17p_compiler_d_valid ||
                    (g18 && (linked->g17p_compiler_d & 1))))) {
       if (info) {
-         mesa_loge("asahi: rejected G17P compute metadata: grid=%u "
+         mesa_loge("aurora: rejected G17P compute metadata: grid=%u "
                    "preamble=%u scratch=%u/%u main=%u+%u/%u "
                    "gprs=%u staging_known=%u workgroup=%ux%ux%u",
                    (unsigned)grid.mode, (unsigned)info->has_preamble,
@@ -11789,7 +11789,7 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
           (agx_is_indirect(grid) &&
            (grid.mode != AGX_CDM_MODE_INDIRECT_LOCAL || !grid.ptr ||
             grid.ptr >= (UINT64_C(1) << 48) || (grid.ptr & 3)))) {
-         mesa_loge("asahi: refusing precompiled program %u on G17P: "
+         mesa_loge("aurora: refusing precompiled program %u on G17P: "
                    "grid=%u preamble_gprs=%u rodata=%u/%u printf=%u "
                    "staging_known=%u args=%zu",
                    (unsigned)program, (unsigned)grid.mode,
@@ -12104,7 +12104,7 @@ agx_build_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key,
    if (!shader || !shader->bo || !shader->bo->va || !shader->ptr ||
        !shader->info.binary_size || shader->info.has_preamble ||
        shader->info.rodata.size_16 || !shader->info.agx3_staging_known) {
-      mesa_loge("asahi: native tile shader refused: op=%u format=%s "
+      mesa_loge("aurora: native tile shader refused: op=%u format=%s "
                 "(%s%s%s%s)",
                 op, util_format_name(surf->format),
                 !shader || !shader->info.binary_size ? "no binary " : "",
@@ -12422,7 +12422,7 @@ agx_g17p_build_mixed_bg_eot(struct agx_batch *batch,
        !shader->info.nr_gprs ||
        (!store && (shader->info.push_count != key.reserved_preamble ||
                    shader->info.uses_txf != (reloads > 0)))) {
-      mesa_loge("asahi: G17P mixed MRT %s shader is unproven: push=%u "
+      mesa_loge("aurora: G17P mixed MRT %s shader is unproven: push=%u "
                 "want=%u txf=%u count=%u reloads=%u samples=%u",
                 store ? "end-of-tile" : "background",
                 shader ? shader->info.push_count : 0, key.reserved_preamble,
@@ -12890,7 +12890,7 @@ agx_build_native_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key
    if (!shader || !shader->bo || !shader->bo->va || !shader->ptr ||
        !shader->info.binary_size || shader->info.has_preamble ||
        shader->info.rodata.size_16 || !shader->info.agx3_staging_known) {
-      mesa_loge("asahi: native tile shader refused: op=%u format=%s "
+      mesa_loge("aurora: native tile shader refused: op=%u format=%s "
                 "(%s%s%s%s)",
                 op, util_format_name(surf->format),
                 !shader || !shader->info.binary_size ? "no binary " : "",
@@ -13149,13 +13149,13 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
        * program and argument layout. */
       if (!agx_gallium_g17p_tile_layout_supported(&key.tib)) {
          const struct agx_tilebuffer_layout *tib = &batch->tilebuffer_layout;
-         mesa_loge("asahi: G17P tile layout is unproven: %u samples, "
+         mesa_loge("aurora: G17P tile layout is unproven: %u samples, "
                    "%u B/sample, %u px tile, layered=%u",
                    tib->nr_samples, tib->sample_size_B, tib->tile_size,
                    tib->layered);
          for (unsigned rt = 0; rt < ARRAY_SIZE(tib->logical_format); ++rt) {
             if (tib->logical_format[rt] != PIPE_FORMAT_NONE)
-               mesa_loge("asahi:   target %u is %s at byte %u%s", rt,
+               mesa_loge("aurora:   target %u is %s at byte %u%s", rt,
                          util_format_short_name(tib->logical_format[rt]),
                          tib->_offset_B[rt],
                          tib->spilled[rt] ? " (spilled)" : "");
@@ -13249,7 +13249,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
                                       : AGX3_G17P_RT0_BG_RELOAD,
                    shader->info.push_count, shader->info.uses_txf)));
       if (!shader_supported || !resources_match) {
-         mesa_loge("asahi: G17P background shader is unproven: op %u, "
+         mesa_loge("aurora: G17P background shader is unproven: op %u, "
                    "%u pushed halves, txf=%u, preamble=%u, rodata=%u, "
                    "gprs=%u, %u samples, binary %u B (bound %u), main %u@%u",
                    op, shader ? shader->info.push_count : 0,
@@ -16379,7 +16379,7 @@ agx_g17p_emit_draw_body(enum agx_chip chip, uint8_t *out,
       const bool valid = agx_vdm_hal200_direct_draw_pack(
          chip, &fields, &packed);
       if (!valid) {
-         mesa_loge("asahi: invalid G17P direct draw: primitive=%u vertices=%u "
+         mesa_loge("aurora: invalid G17P direct draw: primitive=%u vertices=%u "
                    "instances=%u start=%u state_offset=0x%x",
                    fields.primitive, fields.vertex_count, fields.instance_count,
                    fields.vertex_start, fields.draw_state_context_offset);
@@ -19744,7 +19744,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       if (!draws->count || !info->instance_count)
          return;
       if (draws->count > UINT32_MAX / sizeof(uint16_t)) {
-         mesa_loge("asahi: U8 index expansion exceeds buffer size limit");
+         mesa_loge("aurora: U8 index expansion exceeds buffer size limit");
          return;
       }
 
@@ -19799,7 +19799,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          static bool reported;
          if (!reported) {
             reported = true;
-            mesa_loge("asahi: dropping a tessellated draw that could exceed "
+            mesa_loge("aurora: dropping a tessellated draw that could exceed "
                       "the M5 primitive budget of one render");
          }
          return;
@@ -20244,7 +20244,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (indirect && agx_device(ctx->base.screen)->chip == AGX_CHIP_G18G &&
        !agx_vdm_index_list_indexed_or_indirect_supported_inline(
           agx_device(ctx->base.screen)->chip)) {
-      mesa_loge("asahi: dropping an internal indirect draw: %s has no "
+      mesa_loge("aurora: dropping an internal indirect draw: %s has no "
                 "witnessed indirect Index List",
                 agx_chip_name(agx_device(ctx->base.screen)->chip));
       return;
@@ -20324,7 +20324,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       if (dev->chip == AGX_CHIP_G18G) {
          if (ctx->skipped_no_program == skipped_before)
             ctx->skipped_no_program++;
-         mesa_loge("asahi: dropping work: G18 draw state encoding refused");
+         mesa_loge("aurora: dropping work: G18 draw state encoding refused");
       }
       return;
    }
@@ -20596,7 +20596,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
          if (!table || (push->uniform & 1) || (push->length & 1) ||
              !push->length || range_count == ARRAY_SIZE(ranges))
             {
-               mesa_loge("asahi: compute uniform range fields: index=%u "
+               mesa_loge("aurora: compute uniform range fields: index=%u "
                          "table=%u address=0x%llx uniform=%u length=%u "
                          "offset=%u ranges=%zu capacity=%zu",
                          i, push->table, (unsigned long long)table,
