@@ -3964,3 +3964,37 @@ TEST_F(Optimizer, Agx3Bf16DoesNotInlineRawImmediate)
       EXPECT_TRUE(found_mul) << enc;
    }
 }
+
+TEST_F(Optimizer, Agx3F2bfStrictConsumerDoesNotFuse)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   b->shader->key = &key;
+
+   agx_index a = agx_preload(b, wx);
+   agx_index y = agx_preload(b, wy);
+   agx_index prod = agx_temp(b->shader, AGX_SIZE_32);
+   agx_fadd_to(b, prod, a, y);
+
+   agx_index bf = agx_temp(b->shader, AGX_SIZE_16);
+   agx_f2bf_agx3_to(b, bf, prod)->no_contraction = true;
+   agx_unit_test(b, bf);
+
+   agx_optimize_and_dce(b->shader);
+
+   bool found_fadd = false;
+   bool found_f2bf = false;
+   bool found_fused = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_FADD)
+         found_fadd = true;
+      if (I->op == AGX_OPCODE_F2BF_AGX3)
+         found_f2bf = true;
+      if (I->op == AGX_OPCODE_FADD_BF16_AGX3)
+         found_fused = true;
+   }
+   EXPECT_TRUE(found_fadd);
+   EXPECT_TRUE(found_f2bf);
+   EXPECT_FALSE(found_fused);
+}

@@ -141,6 +141,8 @@ instrs_equal(const void *_i1, const void *_i2)
       return false;
    if (i1->no_signed_zero != i2->no_signed_zero)
       return false;
+   if (i1->no_contraction != i2->no_contraction)
+      return false;
    if (i1->fcmpsel_minifloat_select != i2->fcmpsel_minifloat_select)
       return false;
    if (i1->memory_byte_offset != i2->memory_byte_offset)

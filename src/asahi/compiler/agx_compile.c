@@ -10019,9 +10019,13 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       UNOP(f2f16, fmov);
       UNOP(f2f16_rtne, fmov);
       UNOP(f2f32, fmov);
-   case nir_op_f2bf:
+   case nir_op_f2bf: {
       assert(src_sz == 32 && sz == 16);
-      return agx_f2bf_agx3_to(b, dst, s0);
+      agx_instr *I = agx_f2bf_agx3_to(b, dst, s0);
+      I->no_contraction =
+         nir_alu_instr_no_contract(instr) || nir_alu_instr_is_exact(instr);
+      return I;
+   }
       UNOP(fround_even, roundeven);
       UNOP(ftrunc, trunc);
       UNOP(ffloor, floor);
@@ -22926,15 +22930,15 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       if (key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
           key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
          if (agx3_native_f2bf(nir, key)) {
-            /* AGX3B and non-G18G AGX3C execute f32 -> bf16 directly via
-             * f32add with dest_type = 4 (bf16) and src1 = -0.0. Keep f2bf
-             * native for agx_emit_alu() and optimizer fusion; lower only bf2f
-             * (zero-pad low half). */
+            /* Non-G18G AGX3C executes f32 -> bf16 directly via f32add with
+             * dest_type = 4 (bf16) and src1 = -0.0. Keep f2bf native for
+             * agx_emit_alu() and optimizer fusion; lower only bf2f (zero-pad
+             * low half). */
             NIR_PASS(_, nir, agx_nir_lower_bf2f);
             agx3_options.lower_bfloat16_conversions = false;
          } else {
-            /* G18G or FP32 DenormPreserve: f2bf rounds to nearest even in
-             * software; the shared lowering handles exact bf2f widening. */
+            /* AGX3B, G18G, or FP32 DenormPreserve: f2bf rounds to nearest even
+             * in software; the shared lowering handles exact bf2f widening. */
             if (!pre_preamble_optimized)
                NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
             agx3_options.lower_bfloat16_conversions = true;

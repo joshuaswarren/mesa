@@ -1266,8 +1266,8 @@ agx_optimizer_f2bf_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
 
    if (use->nr_dests != 1 || use->nr_srcs != 1 ||
        use->dest[0].size != AGX_SIZE_16 || agx_channels(use->dest[0]) != 1 ||
-       use->saturate || use->src[0].abs || use->src[0].neg ||
-       use->src[0].memory)
+       use->saturate || use->no_contraction || use->src[0].abs ||
+       use->src[0].neg || use->src[0].memory)
       return false;
 
    agx_foreach_src(I, s) {
