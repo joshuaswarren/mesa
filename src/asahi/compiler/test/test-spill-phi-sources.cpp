@@ -713,3 +713,56 @@ TEST_F(SpillPhiSources, PrefersCleanEvictionOverNearbyDirtyValue)
    EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
    EXPECT_EQ(memory_writes(entry), 1u);
 }
+
+/* A rematerializable SSA source (e.g. a mov_imm evicted in a predecessor) is
+ * never spilled to scratch: materializing it into the phi's register along its
+ * edge costs zero memory traffic. When all other sources stay resident and the
+ * merge block has room in W_entry, the phi must remain in registers even if it
+ * is only read in a later block. */
+TEST_F(SpillPhiSources, PhiWithEvictedRematSourceStaysInRegisters)
+{
+   b->cursor = agx_after_block(entry);
+   agx_index x = leaf(1);
+   agx_index k = agx_mov_imm(b, 32, 0x3f800000u);
+
+   /* Pressure spike in `then` evicts rematerializable `k` from then->W_exit
+    * (without spilling `x`, which is only read on the `els` edge). */
+   b->cursor = agx_after_block(then);
+   agx_index t[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      t[i] = leaf(10 + i);
+   for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
+      agx_unit_test(b, t[i]);
+
+   /* `els` has no pressure spike, so `x` stays resident in els->W_exit. */
+   b->cursor = agx_after_block(merge);
+   agx_index p = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi = agx_phi_to(b, p, 2);
+   phi->src[0] = k;
+   phi->src[1] = x;
+
+   /* Do not read `p` in `merge`; keep `merge` within budget so `p` fits in
+    * W_entry. */
+   agx_index m[4];
+   for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
+      m[i] = leaf(30 + i);
+   for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
+      agx_unit_test(b, m[i]);
+
+   b->cursor = agx_after_block(tail);
+   agx_unit_test(b, p);
+
+   spill();
+   agx_compute_liveness(b->shader);
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_FALSE(phi->dest[0].memory);
+   EXPECT_FALSE(phi->src[0].memory);
+   EXPECT_FALSE(phi->src[1].memory);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
+   EXPECT_EQ(memory_writes(entry), 0u);
+   EXPECT_EQ(memory_writes(then), 0u);
+   EXPECT_EQ(memory_writes(els), 0u);
+   EXPECT_EQ(fills(tail), 0u);
+}
