@@ -8859,6 +8859,14 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
 
    cmd->sync.kind_override = 0;
    if (cmd->current_cs.cs) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      const bool alias_scope = hk_cmd_alias_scope(cmd);
+      if (hk_cdm_visibility_flush_needed(dev, cmd->current_cs.cs,
+                                         alias_scope)) {
+         hk_ensure_cs_has_space(cmd, cmd->current_cs.cs,
+                                AGX3_CDM_BARRIER_SIZE);
+         hk_cdm_visibility_flush(dev, cmd->current_cs.cs, alias_scope);
+      }
       hk_sync_replace_render(cmd, cs, before_fills);
       hk_cmd_buffer_end_compute(cmd);
    }
@@ -9138,6 +9146,13 @@ hk_flush_deferred_clears_impl(struct hk_cmd_buffer *cmd, const char *why,
          cmd->sync.kind_override = HK_SYNC_GFX;
          hk_clear_image(cmd, e->image, PIPE_FORMAT_NONE, colour, &range, true);
          if (cmd->current_cs.cs) {
+            const bool alias_scope = hk_cmd_alias_scope(cmd);
+            if (hk_cdm_visibility_flush_needed(dev, cmd->current_cs.cs,
+                                               alias_scope)) {
+               hk_ensure_cs_has_space(cmd, cmd->current_cs.cs,
+                                      AGX3_CDM_BARRIER_SIZE);
+               hk_cdm_visibility_flush(dev, cmd->current_cs.cs, alias_scope);
+            }
             hk_sync_apply_dep(cmd, cmd->current_cs.cs, e->gfx_dep);
             /* The saved dependencies are those of a render: they hold no
              * wait on an earlier complete write of the image, which a

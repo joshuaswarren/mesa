@@ -63,6 +63,11 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
       last_plane = 0;
    }
 
+   const enum agx_barrier barrier =
+      agx_chip_elide_app_dispatch_barrier(hk_cmd_buffer_device(cmd)->dev.chip)
+         ? AGX_BARRIER_OVERLAP
+         : AGX_BARRIER_ALL;
+
    for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
       struct ail_layout *layout = &image->planes[plane].layout;
       if (compressed_only && !layout->compressed)
@@ -202,7 +207,7 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                      ? (uint32_t)meta_layer_stride_tl_64
                      : 0;
                struct agx_grid grid = agx_3d(meta_w, meta_h, layer_count);
-               libagx_fast_clear(cmd, grid, AGX_BARRIER_ALL, meta_addr, address,
+               libagx_fast_clear(cmd, grid, barrier, meta_addr, address,
                                  meta_w, meta_h, tilesize.width_el,
                                  tilesize.height_el, meta_layer_stride_tl,
                                  layer_stride_uint4, meta_tile_h_log2,
@@ -216,7 +221,7 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                   const uint64_t layer_addr =
                      address + (uint64_t)layer * layout->layer_stride_B;
                   struct agx_grid grid = agx_3d(meta_w, meta_h, 1);
-                  libagx_fast_clear(cmd, grid, AGX_BARRIER_ALL, layer_meta_addr,
+                  libagx_fast_clear(cmd, grid, barrier, layer_meta_addr,
                                     layer_addr, meta_w, meta_h,
                                     tilesize.width_el, tilesize.height_el, 0, 0,
                                     meta_tile_h_log2, blocksize_log2,
@@ -231,7 +236,7 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                   ? (uint32_t)layer_stride_uint4_64
                   : 0;
             libagx_fill_uint4(cmd, agx_2d((uint32_t)size_uint4, layer_count),
-                              AGX_BARRIER_ALL, address, layer_stride_uint4,
+                              barrier, address, layer_stride_uint4,
                               c[0], c[1], c[2], c[3]);
          } else {
             for (uint32_t layer = 0; layer < layer_count; ++layer) {
@@ -241,7 +246,7 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                while (remaining > 0) {
                   const uint32_t chunk =
                      (uint32_t)MIN2(remaining, (uint64_t)UINT32_MAX);
-                  libagx_fill_uint4(cmd, agx_2d(chunk, 1), AGX_BARRIER_ALL,
+                  libagx_fill_uint4(cmd, agx_2d(chunk, 1), barrier,
                                     chunk_addr, 0, c[0], c[1], c[2], c[3]);
                   chunk_addr += (uint64_t)chunk * 16;
                   remaining -= chunk;
