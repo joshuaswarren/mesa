@@ -1103,3 +1103,42 @@ TEST_F(SpillRepeatPair, MultiRematAndNestedCollectNotPromoted)
       EXPECT_EQ(vec_spills, 0u);
    }
 }
+
+/* Outside loops, a repeatable ALU instruction may reload a missing operand by
+ * repeating a reorderable non-packed device_load (including rematerializing a
+ * single missing address/index leaf), avoiding a scratch spill and fill. */
+TEST_F(SpillRepeatPair, RepeatsAluOverReorderableDeviceLoad)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index idx = agx_mov_imm(b, 32, 0x100);
+   agx_index loaded = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, loaded, agx_uniform(0, AGX_SIZE_64),
+                                      idx, AGX_FORMAT_I32, 0x1, 0, false);
+   ld->memory_can_reorder = true;
+
+   agx_index v = agx_fadd(b, loaded, c);
+   agx_index q[4];
+   for (unsigned i = 0; i < 4; ++i)
+      q[i] = leaf(4 + i);
+
+   /* Keep original load live before the peak so repeating v must rematerialize
+    * idx (plan->leaf) and emit a second device_load after the peak. */
+   agx_unit_test(b, loaded);
+   use_after_peak(v, s, c, q, 4);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   EXPECT_TRUE(b->shader->spilled_by_load);
+
+   unsigned mov_imm_100 = 0, loads = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x100)
+         mov_imm_100++;
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         loads++;
+   }
+   EXPECT_EQ(mov_imm_100, 2u);
+   EXPECT_EQ(loads, 2u);
+}
