@@ -38,6 +38,7 @@
 #define DIST_INFINITY (UINT32_MAX)
 typedef uint32_t dist_t;
 #define AGX_SPILL_LOOP_EXIT_PENALTY 10000u
+#define AGX_SPILL_CLEAN_EVICT_BIAS 32u
 
 static inline dist_t
 dist_sum(dist_t A, dist_t B)
@@ -1552,11 +1553,28 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
    BITSET_FOREACH_SET(i, ctx->W, ctx->n) {
       assert(j < ctx->nW);
 
-      const dist_t dist = ctx->next_uses[i] - ctx->ip;
+      const dist_t raw_dist = ctx->next_uses[i] - ctx->ip;
+      const uint8_t tier = candidate_eviction_tier(ctx, i, raw_dist, false);
+      dist_t dist = raw_dist;
+
+      /* Evicting a value that is already in S is a clean eviction (no stack
+       * store and no new spill slot), whereas evicting a non-S value emits a
+       * spill store now. Within tier 0 (ordinary spillable values), add a
+       * modest distance bias to already-spilled live values so a nearby
+       * unspilled value is kept over an already-spilled value whose next use
+       * is only slightly closer. Cap below DIST_INFINITY so live values never
+       * appear dead to the eviction loop below.
+       */
+      if (!ctx->remat_only && tier == 0 && BITSET_TEST(ctx->S, i) &&
+          raw_dist > 0 && raw_dist < DIST_INFINITY) {
+         dist = MIN2(dist_sum(raw_dist, AGX_SPILL_CLEAN_EVICT_BIAS),
+                     DIST_INFINITY - 1);
+      }
+
       candidates[j++] = (struct candidate){
          .node = i,
          .dist = dist,
-         .tier = candidate_eviction_tier(ctx, i, dist, false),
+         .tier = tier,
       };
    }
 
