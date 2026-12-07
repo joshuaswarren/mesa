@@ -1341,27 +1341,33 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
    packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-      cs->sync.dep[sq].prior |= item->sync.dep[sq].prior;
-      cs->sync.dep_ta[sq].prior |= item->sync.dep_ta[sq].prior;
+      hk_sync_dep_merge_prior(&cs->sync.dep[sq], item->sync.dep[sq].prior,
+                              item->sync.dep[sq].rpack_vdm_img_bloom);
+      hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], item->sync.dep_ta[sq].prior,
+                              item->sync.dep_ta[sq].rpack_vdm_img_bloom);
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
-         packet->sync.req[k][sq].prior |= req->prior;
+         hk_sync_dep_merge_prior(&packet->sync.req[k][sq], req->prior,
+                                 req->rpack_vdm_img_bloom);
          if (sq == HK_SYNC_VDM &&
              (req->cut || (req->prior & *preceding_kinds)))
             packet->sync.req[k][sq].cut = cs;
          if (!last && (carry & BITFIELD_BIT(k)))
-            cs->sync.dep[sq].prior |= req->prior;
+            hk_sync_dep_merge_prior(&cs->sync.dep[sq], req->prior,
+                                    req->rpack_vdm_img_bloom);
          if (!last && (ta_carry & BITFIELD_BIT(k))) {
             if (exact_bloom && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG) {
                if (sq == HK_SYNC_VDM)
                   cs->sync.dep_ta_img_prior |= req->prior;
                else if (source->sync.cdm_img_bloom == UINT64_MAX ||
                         (source->sync.cdm_img_bloom & cs->sync.vtx_img_bloom))
-                  cs->sync.dep_ta[sq].prior |= req->prior;
+                  hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req->prior,
+                                          req->rpack_vdm_img_bloom);
                else
                   cs->sync.dep_ta_cdm_img_prior |= req->prior;
             } else {
-               cs->sync.dep_ta[sq].prior |= req->prior;
+               hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req->prior,
+                                       req->rpack_vdm_img_bloom);
             }
          }
       }

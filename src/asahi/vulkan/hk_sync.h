@@ -188,6 +188,17 @@ struct hk_sync_dep {
    uint64_t rpack_vdm_img_bloom;
 };
 
+static inline void
+hk_sync_dep_merge_prior(struct hk_sync_dep *dst, uint8_t prior, uint64_t bloom)
+{
+   if (prior & HK_SYNC_GFX) {
+      if ((dst->prior & HK_SYNC_GFX) && !dst->rpack_vdm_img_bloom)
+         dst->rpack_vdm_img_bloom = UINT64_MAX;
+      dst->rpack_vdm_img_bloom |= bloom ?: UINT64_MAX;
+   }
+   dst->prior |= prior;
+}
+
 /*
  * Represents a firmware timestamp request.  Handle is a kernel timestamp object
  * handle, not a GEM handle.

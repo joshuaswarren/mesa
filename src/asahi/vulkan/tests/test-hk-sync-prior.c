@@ -5476,6 +5476,62 @@ main(void)
       struct hk_cs *rx2 = add(cbx, false);
       T("TRANSFER image barrier never skips a layout-transition CDM stream",
         rx2->sync.dep[HK_SYNC_CDM].cut == x_trans);
+
+      /* hk_sync_after_stream() on CDM marks cdm_img_bloom = UINT64_MAX so a
+       * following vertex-image render TA does not drop its CDM wait, both
+       * within a CB and across submissions. */
+      struct hk_cmd_buffer *cb_after = new_cmd();
+      struct hk_cs *c_after = add(cb_after, true);
+      hk_sync_after_stream(cb_after, c_after, HK_SYNC_GFX_IMG);
+      T("hk_sync_after_stream sets cdm_img_bloom to UINT64_MAX",
+        cb_after->sync.cdm_img_bloom == UINT64_MAX);
+      struct hk_cs *r_after = add(cb_after, false);
+      hk_sync_vertex_images_bloom(cb_after, r_after, hk_image_att_bloom(&img_a.vk));
+      T("hk_sync_after_stream keeps CDM TA cut for vertex-image render",
+        r_after->sync.dep_ta[HK_SYNC_CDM].cut == c_after);
+
+      struct hk_queue *qa = new_queue(true);
+      struct hk_cmd_buffer *cb_prod = new_cmd();
+      struct hk_cs *c_prod = add(cb_prod, true);
+      hk_sync_after_stream(cb_prod, c_prod, HK_SYNC_GFX_IMG);
+      T("hk_sync_after_stream cross-submit prod resolve",
+        hk_sync_resolve_submit(qa, &cb_prod, 1, false, false, 0, NULL));
+      T("hk_sync_after_stream cross-submit sets tail_cdm_img_bloom",
+        qa->sync.tail_cdm_img_bloom == UINT64_MAX);
+      struct hk_cmd_buffer *cb_cons = new_cmd();
+      struct hk_cs *r_cons = add(cb_cons, false);
+      hk_sync_vertex_images_bloom(cb_cons, r_cons, hk_image_att_bloom(&img_a.vk));
+      T("hk_sync_after_stream cross-submit cons resolve",
+        hk_sync_resolve_submit(qa, &cb_cons, 1, false, false, 0, NULL));
+      T("hk_sync_after_stream cross-submit preserves CDM TA prior wait",
+        r_cons->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+
+      /* Merging narrowed and unnarrowed VDM priors widens rpack_vdm_img_bloom
+       * to UINT64_MAX rather than keeping only the narrowed bloom. */
+      struct hk_sync_dep d_narrow = {
+         .prior = HK_SYNC_GFX,
+         .rpack_vdm_img_bloom = hk_image_att_bloom(&img_a.vk),
+      };
+      hk_sync_dep_merge_prior(&d_narrow, HK_SYNC_GFX, 0);
+      T("narrowed + unnarrowed VDM prior widens bloom to UINT64_MAX",
+        d_narrow.rpack_vdm_img_bloom == UINT64_MAX);
+
+      struct hk_sync_dep d_wide = {
+         .prior = HK_SYNC_GFX,
+         .rpack_vdm_img_bloom = 0,
+      };
+      hk_sync_dep_merge_prior(&d_wide, HK_SYNC_GFX, hk_image_att_bloom(&img_a.vk));
+      T("unnarrowed + narrowed VDM prior widens bloom to UINT64_MAX",
+        d_wide.rpack_vdm_img_bloom == UINT64_MAX);
+
+      struct hk_sync_dep d_two = {
+         .prior = HK_SYNC_GFX,
+         .rpack_vdm_img_bloom = hk_image_att_bloom(&img_a.vk),
+      };
+      hk_sync_dep_merge_prior(&d_two, HK_SYNC_GFX, hk_image_att_bloom(&img_b.vk));
+      T("two narrowed VDM priors union their blooms",
+        d_two.rpack_vdm_img_bloom ==
+           (hk_image_att_bloom(&img_a.vk) | hk_image_att_bloom(&img_b.vk)));
    }
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
