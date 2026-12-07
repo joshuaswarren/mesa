@@ -48,7 +48,9 @@ libagx_copy_query_g17p_result(GLOBAL volatile uint32_t *availability,
    uint32_t query = first_query + invocation;
    uint32_t index = oq_index ? oq_index[query] : query;
    GLOBAL volatile uint64_t *report =
-      results + (uint64_t)index * reports_per_query;
+      (oq_index && index == LIBAGX_QUERY_INDEX_UNUSED)
+         ? 0
+         : results + (uint64_t)index * reports_per_query;
    uint64_t dst = dst_addr + (uint64_t)invocation * dst_stride;
 
    bool available;
@@ -56,12 +58,12 @@ libagx_copy_query_g17p_result(GLOBAL volatile uint32_t *availability,
       available = availability
                      ? libagx_query_available(availability,
                                               availability_shift, query)
-                     : report[0] != UINT64_MAX;
+                     : (report != 0 && report[0] != UINT64_MAX);
    } while (!available && (flags & VK_QUERY_RESULT_WAIT_BIT));
 
    if (available || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
       for (unsigned i = 0; i < reports_per_query; ++i) {
-         uint64_t value = report[i];
+         uint64_t value = report ? report[i] : 0;
          if (flags & VK_QUERY_RESULT_64_BIT)
             ((GLOBAL uint64_t *)dst)[i] = value;
          else
