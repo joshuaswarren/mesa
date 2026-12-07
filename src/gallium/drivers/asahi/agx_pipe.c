@@ -2851,7 +2851,8 @@ agx_destroy_context(struct pipe_context *pctx)
    agx_scratch_fini(&ctx->scratch_fs);
    agx_scratch_fini(&ctx->scratch_cs);
 
-   agx_destroy_command_queue(dev, ctx->queue_id);
+   if (ctx->queue_id != UINT32_MAX)
+      agx_destroy_command_queue(dev, ctx->queue_id);
    for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i) {
       if (ctx->sib.id[i] != UINT32_MAX)
          agx_destroy_command_queue(dev, ctx->sib.id[i]);
@@ -3065,25 +3066,33 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    else if (flags & (PIPE_CONTEXT_HIGH_PRIORITY | PIPE_CONTEXT_REALTIME_PRIORITY))
       priority = DRM_ASAHI_PRIORITY_HIGH;
 
-   ctx->queue_id = agx_create_async_command_queue(agx_device(screen), priority,
-                                                  &ctx->async_submit);
-
-   /* HIGH requires backend support and CAP_SYS_NICE or DRM master;
-    * otherwise fall back to MEDIUM.
+   /* Kernel queues come from a device-wide pool shared by every client, and
+    * many contexts never submit (share-group roots, probes). Create the
+    * queue at the first submission (agx_batch_submit), as Borealis does.
+    * HIGH needs backend support and CAP_SYS_NICE or DRM master, which only
+    * creating a queue tells; settle it now so the reported priority is the
+    * one the context gets, falling back to MEDIUM. The debug shared queue
+    * keeps its creator's priority, so it is created here too.
     */
-   if (ctx->queue_id == UINT32_MAX && priority == DRM_ASAHI_PRIORITY_HIGH) {
-      priority = DRM_ASAHI_PRIORITY_MEDIUM;
+   ctx->queue_id = UINT32_MAX;
+   if (priority == DRM_ASAHI_PRIORITY_HIGH ||
+       (agx_device(screen)->debug & AGX_DBG_1QUEUE)) {
       ctx->queue_id = agx_create_async_command_queue(
          agx_device(screen), priority, &ctx->async_submit);
-   }
-   if (ctx->queue_id == UINT32_MAX) {
-      if (ctx->timestamps) {
-         dev->ops.bo_unbind_object(dev, ctx->timestamp_handle);
-         agx_bo_unreference(dev, ctx->timestamps);
+      if (ctx->queue_id == UINT32_MAX && priority == DRM_ASAHI_PRIORITY_HIGH) {
+         priority = DRM_ASAHI_PRIORITY_MEDIUM;
+         ctx->queue_id = agx_create_async_command_queue(
+            agx_device(screen), priority, &ctx->async_submit);
       }
-      u_upload_destroy(pctx->stream_uploader);
-      ralloc_free(ctx);
-      return NULL;
+      if (ctx->queue_id == UINT32_MAX) {
+         if (ctx->timestamps) {
+            dev->ops.bo_unbind_object(dev, ctx->timestamp_handle);
+            agx_bo_unreference(dev, ctx->timestamps);
+         }
+         u_upload_destroy(pctx->stream_uploader);
+         ralloc_free(ctx);
+         return NULL;
+      }
    }
    if (agx_device(screen)->debug & AGX_DBG_1QUEUE)
       priority = agx_device(screen)->queue_priority;
@@ -3097,8 +3106,9 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    /* Sibling kernel queues are created on first use (agx_batch.c). Without
     * the private cumulative anchor that keeps completion ordered across
-    * them, the context keeps to its own queue. A kernel that overlaps
-    * independent compute on the context's own queue needs the anchor alone. */
+    * them, the context keeps to its own queue. Sibling 0 is the context's
+    * own queue: UINT32_MAX until the first submission creates it, unless
+    * created above. */
    ctx->sib.id[0] = ctx->queue_id;
    for (unsigned i = 1; i < ARRAY_SIZE(ctx->sib.id); ++i)
       ctx->sib.id[i] = UINT32_MAX;
