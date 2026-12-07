@@ -110,7 +110,7 @@ static const struct debug_named_value hk_perf_options[] = {
  *
  * TODO: This is small, don't waste a whole BO.
  */
-static VkResult
+VkResult
 hk_upload_rodata(struct hk_device *dev)
 {
    const unsigned sampler_size =
@@ -184,23 +184,28 @@ hk_upload_rodata(struct hk_device *dev)
     * allocator then atomically bumps poly_heap::bottom from the GPU on every
     * such draw (src/poly/geometry.h poly_heap_alloc_offs). Keep it in its
     * own buffer object so the sampler table next to the texel-fetch sampler
-    * never changes after device creation.
+    * never changes after device creation. Map it write-back so CPU atomics on
+    * the per-slot overflow words (p_atomic_cmpxchg() in
+    * hk_device_grow_geometry_heap()) do not fault on non-cacheable memory on
+    * AArch64.
     */
    const size_t heap_descs_B = HK_HEAP_SLOTS * sizeof(struct poly_heap);
+   const size_t heap_overflow_B = HK_HEAP_SLOTS * sizeof(uint32_t);
    dev->rodata.heap_bo = agx_bo_create(&dev->dev,
-                                       heap_descs_B + sizeof(uint32_t),
-                                       0, 0, "Geometry heap descriptor");
+                                       heap_descs_B + heap_overflow_B,
+                                       0, AGX_BO_WRITEBACK,
+                                       "Geometry heap descriptor");
    if (!dev->rodata.heap_bo)
       goto fail;
 
    void *heap_map = agx_bo_map(dev->rodata.heap_bo);
    if (!heap_map)
       goto fail;
-   memset(heap_map, 0, heap_descs_B + sizeof(uint32_t));
+   memset(heap_map, 0, heap_descs_B + heap_overflow_B);
    dev->rodata.heap = dev->rodata.heap_bo->va->addr;
    dev->rodata.heap_overflow_addr = dev->rodata.heap + heap_descs_B;
    dev->rodata.heap_overflow =
-      (const uint32_t *)((const uint8_t *)heap_map + heap_descs_B);
+      (uint32_t *)((uint8_t *)heap_map + heap_descs_B);
 
    return VK_SUCCESS;
 
@@ -632,19 +637,21 @@ hk_check_status(struct vk_device *device)
 {
    struct hk_device *dev = container_of(device, struct hk_device, vk);
    /* A geometry, tessellation or index pass needed more of the geometry heap
-    * than its slot holds: the pass dropped draws or ran on unwritten
-    * parameters (LIBAGX_IMM_WRITE_HEAP_RESET). The allocator's own message,
-    * if it printed one, comes first. Checked first: running on unwritten
-    * parameters may also have failed the VM, but this is the cause. */
-   if (dev->rodata.heap_overflow &&
-       p_atomic_read((uint32_t *)dev->rodata.heap_overflow)) {
+    * than its slot holds (LIBAGX_IMM_WRITE_HEAP_RESET; the slot's word holds
+    * its size in MiB): the pass dropped draws or ran on unwritten parameters.
+    * The allocator's own message, if it printed one, comes first. Grow the
+    * slots so later recordings fit; if that cannot help, the device is lost
+    * (hk_device_grow_geometry_heap() says why on stderr: vk_device_set_lost()
+    * logs only to debug messengers in release builds). Checked first: running
+    * on unwritten parameters may also have failed the VM, but this is the
+    * cause; a VM that did fail is still reported below. */
+   bool heap_overflow = false;
+   for (unsigned s = 0; dev->rodata.heap_overflow && s < HK_HEAP_SLOTS; ++s)
+      heap_overflow |= p_atomic_read(&dev->rodata.heap_overflow[s]) != 0;
+   if (heap_overflow) {
       u_printf_with_ctx(dev->vk.debug_output, &dev->dev.printf);
-      /* vk_device_set_lost() logs only to debug messengers in release
-       * builds; this line always reaches stderr, once. */
-      mesa_loge("geometry heap overflow: a geometry, tessellation or index "
-                "pass needed more than its %u MiB heap slot; device lost",
-                (unsigned)(HK_GEOMETRY_HEAP_SIZE_B >> 20));
-      return vk_device_set_lost(&dev->vk, "geometry heap overflow");
+      if (!hk_device_grow_geometry_heap(dev))
+         return vk_device_set_lost(&dev->vk, "geometry heap overflow");
    }
    if (dev->vm_status_mirror.word) {
       /* Acquire: the kernel stored the error before signalling the fence
@@ -1343,6 +1350,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
+   dev->heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   dev->heap_slot_max_B = hk_geometry_heap_max_size_B(pdev->mem_heaps[0].size);
 
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,

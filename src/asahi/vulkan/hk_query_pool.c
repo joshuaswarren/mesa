@@ -466,8 +466,9 @@ hk_record_stamp_copies(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 }
 
 /* Free the geometry heap whose descriptor is at heap_addr after this pass,
- * recording in dev->rodata.heap_overflow whether an allocation of the pass ran
- * past it (LIBAGX_IMM_WRITE_HEAP_RESET; hk_check_status() reports it). */
+ * recording in the slot's dev->rodata.heap_overflow word whether an allocation
+ * of the pass ran past it (LIBAGX_IMM_WRITE_HEAP_RESET; hk_check_status()
+ * handles it). */
 void
 hk_queue_reset_heap(struct hk_cmd_buffer *cmd, uint64_t heap_addr)
 {
@@ -477,9 +478,15 @@ hk_queue_reset_heap(struct hk_cmd_buffer *cmd, uint64_t heap_addr)
    if (!cs)
       return;
 
+   /* Each slot reports into its own word, so the driver knows which slot
+    * overflowed (hk_device_grow_geometry_heap()). */
+   const uint64_t slot =
+      (heap_addr - dev->rodata.heap) / sizeof(struct poly_heap);
+   assert(heap_addr >= dev->rodata.heap && slot < HK_HEAP_SLOTS);
    const struct libagx_imm_write imm = {
       .address = heap_addr,
-      .value = (uint32_t)(dev->rodata.heap_overflow_addr - heap_addr),
+      .value = (uint32_t)(dev->rodata.heap_overflow_addr +
+                          slot * sizeof(uint32_t) - heap_addr),
       .kind = LIBAGX_IMM_WRITE_HEAP_RESET,
    };
    if (!cs->imm_writes.data)

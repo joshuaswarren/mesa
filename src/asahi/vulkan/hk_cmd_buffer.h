@@ -3508,6 +3508,9 @@ struct hk_cmd_buffer {
    /* Geometry heap ring slots this recording leases, one bit per slot,
     * returned by hk_cmd_release_heap_slots() on reset or free. */
    uint8_t heap_leased;
+   /* Set by the first submission of this recording that leases heap slots
+    * (hk_submit_count_heap_slots()); cleared on reset or free. */
+   uint32_t heap_submitted;
 
    /* The push descriptor sets hk_meta_begin() saves, each only as long as
     * its layout, stacked in the order nested meta operations begin. */
