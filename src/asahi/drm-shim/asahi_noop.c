@@ -1272,7 +1272,8 @@ dump_submit_file(void)
    /* Order-independent over the selected variables. */
    uint64_t env_sum = 0;
    for (char **e = environ; e && *e; ++e) {
-      if (strncmp(*e, "ASAHI_", 6) && strncmp(*e, "HK_", 3) &&
+      if (strncmp(*e, "AURORA_", 7) && strncmp(*e, "BRL_", 4) &&
+          strncmp(*e, "ASAHI_", 6) && strncmp(*e, "HK_", 3) &&
           strncmp(*e, "AGX_", 4) && strncmp(*e, "MESA_", 5) &&
           strncmp(*e, "BENCH_", 6))
          continue;
