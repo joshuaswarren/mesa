@@ -22396,8 +22396,9 @@ agx3_native_f2bf(const nir_shader *nir, const struct agx_shader_key *key)
 {
    if (key->dev.emit_agx3d)
       return false;
-   if (key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
-       key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
+   /* Verified on AGX3C (M5) silicon; keep AGX3B (M4) on software RTNE until
+    * verified on M4 hardware. */
+   if (key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
       return false;
    /* Hardware f32 -> bf16 flushes FP32 subnormal inputs to signed zero; keep
     * software RTNE when the shader asks for FP32 denorm preservation. */
