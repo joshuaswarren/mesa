@@ -723,9 +723,9 @@ agx_pack_g18_native_pbe(struct agx_native_pbe_descriptor *out,
    return true;
 }
 
-bool
-agx_set_null_native_pbe(enum agx_descriptor_generation generation,
-                        struct agx_native_pbe_descriptor *out)
+static bool
+agx_pack_null_native_pbe(enum agx_descriptor_generation generation,
+                         struct agx_native_pbe_descriptor *out)
 {
    /* AGX_PBE_header already supplies the 1s for width, height, levels,
     * layers, depth_linear and the two software tile dimensions.
@@ -749,6 +749,46 @@ agx_set_null_native_pbe(enum agx_descriptor_generation generation,
       semantic.dimension = AGX_TEXTURE_DIMENSION_2D;
 
    return agx_pack_native_pbe(generation, out, &semantic);
+}
+
+struct agx_native_pbe_descriptor
+   agx_null_native_pbe_packed[AGX_NULL_NATIVE_TEXTURE_GENERATIONS];
+uint32_t agx_null_native_pbe_state[AGX_NULL_NATIVE_TEXTURE_GENERATIONS];
+
+bool
+agx_set_null_native_pbe_slow(enum agx_descriptor_generation generation,
+                             struct agx_native_pbe_descriptor *out)
+{
+   const unsigned size = agx_pbe_descriptor_size(generation);
+
+   if (!out || !size)
+      return false;
+
+   if ((unsigned)generation < AGX_NULL_NATIVE_TEXTURE_GENERATIONS &&
+       __atomic_load_n(&agx_null_native_pbe_state[generation],
+                       __ATOMIC_ACQUIRE) == 2) {
+      memcpy(out, &agx_null_native_pbe_packed[generation], size);
+      return true;
+   }
+
+   struct agx_native_pbe_descriptor tmp = {0};
+   if (!agx_pack_null_native_pbe(generation, &tmp)) {
+      memset(out, 0, size);
+      return false;
+   }
+
+   uint32_t expected = 0;
+   if ((unsigned)generation < AGX_NULL_NATIVE_TEXTURE_GENERATIONS &&
+       __atomic_compare_exchange_n(&agx_null_native_pbe_state[generation],
+                                   &expected, 1, false, __ATOMIC_ACQ_REL,
+                                   __ATOMIC_RELAXED)) {
+      agx_null_native_pbe_packed[generation] = tmp;
+      __atomic_store_n(&agx_null_native_pbe_state[generation], 2,
+                       __ATOMIC_RELEASE);
+   }
+
+   memcpy(out, &tmp, size);
+   return true;
 }
 
 bool

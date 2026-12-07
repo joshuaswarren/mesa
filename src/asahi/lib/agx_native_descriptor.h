@@ -222,11 +222,33 @@ bool agx_pack_native_pbe(enum agx_descriptor_generation generation,
 bool agx_pack_g18_native_pbe(struct agx_native_pbe_descriptor *out,
                              const struct AGX_PBE *semantic);
 
-/* Construct the generation-native robust null PBE descriptor. Writes exactly
+/* Construct the generation-native robust null PBE descriptor. It is a pure
+ * function of the generation, so it is packed once per generation via an
+ * atomic-once table and copied inline afterwards. Writes exactly
  * agx_pbe_descriptor_size(generation) bytes.
  */
-bool agx_set_null_native_pbe(enum agx_descriptor_generation generation,
-                             struct agx_native_pbe_descriptor *out);
+extern struct agx_native_pbe_descriptor
+   agx_null_native_pbe_packed[AGX_NULL_NATIVE_TEXTURE_GENERATIONS];
+/* 0: not packed yet, 1: being published, 2: packed valid. */
+extern uint32_t agx_null_native_pbe_state[AGX_NULL_NATIVE_TEXTURE_GENERATIONS];
+
+bool agx_set_null_native_pbe_slow(enum agx_descriptor_generation generation,
+                                  struct agx_native_pbe_descriptor *out);
+
+static inline bool
+agx_set_null_native_pbe(enum agx_descriptor_generation generation,
+                        struct agx_native_pbe_descriptor *out)
+{
+   const unsigned size = agx_pbe_descriptor_size(generation);
+   if (likely(out && size &&
+              (unsigned)generation < AGX_NULL_NATIVE_TEXTURE_GENERATIONS &&
+              __atomic_load_n(&agx_null_native_pbe_state[generation],
+                              __ATOMIC_ACQUIRE) == 2)) {
+      memcpy(out, &agx_null_native_pbe_packed[generation], size);
+      return true;
+   }
+   return agx_set_null_native_pbe_slow(generation, out);
+}
 
 enum agx_native_sampler_reduction_mode {
    AGX_NATIVE_SAMPLER_REDUCTION_WEIGHTED_AVERAGE = 0,

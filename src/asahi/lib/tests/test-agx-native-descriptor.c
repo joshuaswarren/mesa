@@ -290,6 +290,15 @@ test_pbe_reconciled_profiles(void)
                     sizeof(expected_agx2_null_pbe)) == 0);
       assert(((const uint8_t *)&packed)[0] == 0x10);
       assert(packed.opaque[6] == 0xa5a5a5a5 && packed.opaque[7] == 0xa5a5a5a5);
+
+      /* Second call hits the atomic-once cached fast path and still preserves
+       * bytes 24..31 on AGX2.
+       */
+      struct agx_native_pbe_descriptor cached;
+      memset(&cached, 0x5a, sizeof(cached));
+      assert(agx_set_null_native_pbe(agx2_gens[i], &cached));
+      assert(memcmp(&packed, &cached, AGX_NATIVE_DESCRIPTOR_AGX2_SIZE) == 0);
+      assert(cached.opaque[6] == 0x5a5a5a5a && cached.opaque[7] == 0x5a5a5a5a);
    }
 
    const enum agx_descriptor_generation agx3_gens[] = {
@@ -301,7 +310,14 @@ test_pbe_reconciled_profiles(void)
       assert(agx_set_null_native_pbe(agx3_gens[i], &packed));
       assert((((const uint8_t *)&packed)[0] & 0xf) == AGX_TEXTURE_DIMENSION_2D);
       assert(packed.opaque[6] == 0 && packed.opaque[7] == 0);
+
+      struct agx_native_pbe_descriptor cached;
+      memset(&cached, 0x5a, sizeof(cached));
+      assert(agx_set_null_native_pbe(agx3_gens[i], &cached));
+      assert(memcmp(&packed, &cached, sizeof(packed)) == 0);
+      assert(cached.opaque[6] == 0 && cached.opaque[7] == 0);
    }
+   assert(!agx_set_null_native_pbe(AGX_DESCRIPTOR_GENERATION_UNKNOWN, &packed));
 }
 
 static void
