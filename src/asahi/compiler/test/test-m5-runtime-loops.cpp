@@ -2902,3 +2902,140 @@ TEST(AGX3RuntimeLoops, CooperativeTileLoopRefusals)
       ralloc_free(s);
    }
 }
+
+TEST(M5RuntimeLoops, Agx3bUnrollTiePrefersNarrowerPolicy)
+{
+   auto make = [](unsigned ra_ops, unsigned inner_ops, unsigned ra_bytes) {
+      struct agx_shader_info info = {};
+      info.nr_gprs = AGX3B_NUM_REGS;
+      info.ra_spill_ops = ra_ops;
+      info.innermost_loop_ra_spill_ops = inner_ops;
+      info.ra_spill_bytes = ra_bytes;
+      return info;
+   };
+
+   /* Neither spills: keep the wider unroll. */
+   {
+      auto base = make(0, 0, 0), cand = make(0, 0, 0);
+      EXPECT_FALSE(agx_unroll_tie_prefers_narrower(&base, &cand));
+   }
+
+   /* Cold / outer spills only while both compiles still spill (e.g.
+    * libagx_tess_quad_1): keep the spill-free unrolled inner loops. */
+   {
+      auto base = make(19, 0, 20), cand = make(5, 0, 8);
+      EXPECT_FALSE(agx_unroll_tie_prefers_narrower(&base, &cand));
+   }
+
+   /* Eliminating RA spilling completely avoids TPS setup and all stack ops. */
+   {
+      auto base = make(12, 0, 16), cand = make(0, 0, 0);
+      EXPECT_TRUE(agx_unroll_tie_prefers_narrower(&base, &cand));
+   }
+
+   /* Eliminating innermost-loop spills wins even when outer spills remain. */
+   {
+      auto base = make(20, 12, 24), cand = make(6, 0, 12);
+      EXPECT_TRUE(agx_unroll_tie_prefers_narrower(&base, &cand));
+   }
+
+   /* Heavy innermost-loop spilling with a larger spill frame picks narrower. */
+   {
+      auto base = make(80, 64, 96), cand = make(16, 12, 24);
+      EXPECT_TRUE(agx_unroll_tie_prefers_narrower(&base, &cand));
+   }
+
+   /* Merely duplicating an existing loop-body spill across unrolled iterations
+    * without growing the spill frame must not defeat unrolling. */
+   {
+      auto base = make(18, 18, 4), cand = make(2, 2, 4);
+      EXPECT_FALSE(agx_unroll_tie_prefers_narrower(&base, &cand));
+   }
+
+   /* Never accept a candidate that increases spill ops or spill frame size. */
+   {
+      auto base = make(20, 16, 16), cand_more_bytes = make(12, 8, 20);
+      auto cand_more_ops = make(24, 8, 8);
+      EXPECT_FALSE(agx_unroll_tie_prefers_narrower(&base, &cand_more_bytes));
+      EXPECT_FALSE(agx_unroll_tie_prefers_narrower(&base, &cand_more_ops));
+   }
+}
+
+/* End-to-end AGX3B unroll-choice regression test: when outer values live across
+ * a runtime-counted innermost loop force both factor 8 and factor 1 to saturate
+ * AGX3B's 192-half file and spill outside the loop, keeping the spill-free
+ * unrolled inner loop must win over falling back to compact factor 1. */
+TEST(M5RuntimeLoops, Agx3bOuterSpillsKeepUnrolledInnerLoop)
+{
+   nir_builder b = compute_shader("agx3b_outer_spill_unroll");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *in_ptr = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+
+   /* Load enough distinct per-thread 32-bit values live across the loop that
+    * both unrolled and compact compiles exceed AGX3B's 192-half file and spill
+    * outer values around the loop while keeping the inner loop spill-free. */
+   constexpr unsigned nr_outer = 104;
+   nir_def *outer[nr_outer];
+   for (unsigned k = 0; k < nr_outer; ++k) {
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, gid, 9), 4 * k);
+      outer[k] = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, in_ptr, nir_u2u64(&b, off)), .align_mul = 4);
+   }
+
+   /* Runtime-counted innermost loop storing computed values (modeling
+    * libagx_tess_quad's inner vertex/index emission loops) so the outer loads
+    * cannot be sunk past it and the loop stays spill-free when unrolled. */
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc =
+      nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_u2f32(&b, gid), 1);
+   nir_def *scale = nir_load_preamble(&b, 1, 32, .base = 10);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge(&b, i, n));
+
+      nir_def *a =
+         nir_ffma(&b, nir_u2f32(&b, i), scale, nir_load_var(&b, acc));
+      nir_def *off = nir_ishl_imm(&b, i, 2);
+      nir_store_global(&b, a, nir_iadd(&b, out_ptr, nir_u2u64(&b, off)),
+                       .align_mul = 4);
+      nir_store_var(&b, acc, a, 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *sum = nir_f2u32(&b, nir_load_var(&b, acc));
+   for (unsigned k = 0; k < nr_outer; ++k)
+      sum = nir_ixor(&b, sum, outer[k]);
+
+   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G17P);
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17P;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.has_scratch = true;
+   key.reserved_preamble = 24;
+   key.no_preamble = true;
+
+   struct agx_shader_part out = {};
+   nir_shader *post_opt = NULL;
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(b.shader, &key, &out, NULL,
+                                                 &post_opt));
+   ASSERT_NE(post_opt, nullptr);
+   EXPECT_EQ(out.info.nr_gprs, (unsigned)AGX3B_NUM_REGS);
+   EXPECT_GT(out.info.ra_spill_ops, 0u);
+   EXPECT_EQ(out.info.innermost_loop_ra_spill_ops, 0u);
+   /* Runtime loop unrolling keeps multiple ffma iterations in the loop body;
+    * falling back to compact factor 1 would leave only 1. */
+   EXPECT_GE(count_alu_in_loops(post_opt, nir_op_ffma), 4u);
+   ralloc_free(post_opt);
+   free(out.binary);
+   ralloc_free(b.shader);
+}
