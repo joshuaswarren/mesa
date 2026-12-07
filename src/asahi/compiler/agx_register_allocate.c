@@ -2310,6 +2310,12 @@ pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
    unsigned reg = ~0u;
 
    agx_foreach_ssa_src(I, s) {
+      /* Direct GPR sources on a spilled phi cannot coalesce with any scratch
+       * slot (like immediates/uniforms); ignore them so agreeing memory
+       * sources can still claim their slot in the pre-pass. */
+      if (cls == RA_MEM && ra_class_for_index(I->src[s]) != RA_MEM)
+         continue;
+
       if (!I->src[s].has_reg || ra_class_for_index(I->src[s]) != cls ||
           (reg != ~0u && I->src[s].reg != reg))
          return false;
