@@ -8938,14 +8938,21 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             dst->sync.heap_slot = pre->sync.heap_slot;
             dst->sync.vtx_images = pre->sync.vtx_images;
             dst->sync.depth_only_pre_gfx = pre->sync.depth_only_pre_gfx;
+            dst->sync.xfer_img_bloom = pre->sync.xfer_img_bloom;
             const uint8_t pre_carry = hk_sync_stream_carry(&dst->sync,
                                                            dst->sync.kind);
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                dst->sync.dep[sq].prior = pre->sync.dep[sq].prior;
+               dst->sync.dep[sq].rpack_vdm_img_bloom =
+                  pre->sync.dep[sq].rpack_vdm_img_bloom;
                dst->sync.dep_ta[sq].prior = pre->sync.dep_ta[sq].prior;
+               dst->sync.dep_ta[sq].rpack_vdm_img_bloom =
+                  pre->sync.dep_ta[sq].rpack_vdm_img_bloom;
                u_foreach_bit(k, pre_carry) {
-                  dst->sync.dep[sq].prior |= carried_req[k][sq];
-                  dst->sync.dep_ta[sq].prior |= carried_req[k][sq];
+                  hk_sync_dep_merge_prior(&dst->sync.dep[sq],
+                                          carried_req[k][sq], UINT64_MAX);
+                  hk_sync_dep_merge_prior(&dst->sync.dep_ta[sq],
+                                          carried_req[k][sq], UINT64_MAX);
                }
             }
             struct hk_cs *cut =
@@ -8969,17 +8976,24 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             memset(&dst->sync, 0, sizeof(dst->sync));
             dst->sync.kind = post->sync.kind;
             dst->sync.heap_slot = post->sync.heap_slot;
+            dst->sync.xfer_img_bloom = post->sync.xfer_img_bloom;
             for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
                dst->sync.dep[sq].prior = post->sync.dep[sq].prior;
+               dst->sync.dep[sq].rpack_vdm_img_bloom =
+                  post->sync.dep[sq].rpack_vdm_img_bloom;
                dst->sync.dep_ta[sq].prior = post->sync.dep_ta[sq].prior;
+               dst->sync.dep_ta[sq].rpack_vdm_img_bloom =
+                  post->sync.dep_ta[sq].rpack_vdm_img_bloom;
                if (m == 0 && item_multi) {
                   if (post->sync.dep[sq].cut && post->sync.dep[sq].cut != item)
-                     dst->sync.dep[sq].prior |=
-                        post->sync.dep[sq].cut->sync.kind;
+                     hk_sync_dep_merge_prior(&dst->sync.dep[sq],
+                                             post->sync.dep[sq].cut->sync.kind,
+                                             UINT64_MAX);
                   if (post->sync.dep_ta[sq].cut &&
                       post->sync.dep_ta[sq].cut != item)
-                     dst->sync.dep_ta[sq].prior |=
-                        post->sync.dep_ta[sq].cut->sync.kind;
+                     hk_sync_dep_merge_prior(
+                        &dst->sync.dep_ta[sq],
+                        post->sync.dep_ta[sq].cut->sync.kind, UINT64_MAX);
                }
             }
             /* Reserve space for all hoisted pre streams and the render.
@@ -9006,7 +9020,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                       (req->cut == shared_head_vdm ||
                        req->cut == shared_head_pre)) {
                      carried_req[k][sq] |= req->cut->sync.kind;
-                     p->cmd.sync.req[k][sq].prior |= req->cut->sync.kind;
+                     hk_sync_dep_merge_prior(&p->cmd.sync.req[k][sq],
+                                             req->cut->sync.kind, UINT64_MAX);
                   }
                }
             }

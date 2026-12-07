@@ -22672,7 +22672,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                             : out->uses_ray_traversal)
                       : !agx_effective_scratch_B(out))) {
          const unsigned next = agx_max_registers_for_occupancy(threads + 1);
-         if (gprs > next && gprs - next <= 16)
+         /* Match agx_remat_high_pressure_chains()'s 24-half step window so
+          * shaders in the 184-half (576-thread) tier can also retry for the
+          * 160-half (640-thread) tier, which is 24 halves below 184. */
+         if (gprs > next && gprs - next <= 24)
             remat_cap = next;
       }
 

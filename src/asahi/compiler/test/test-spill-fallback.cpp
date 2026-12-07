@@ -932,3 +932,79 @@ TEST(SpillPhi, PureMergePhiUsesSpareEntryRoom)
    }
    ralloc_free(mem);
 }
+
+/* Inside a loop, a non-header merge block whose phi is consumed inside the
+ * loop (even when the merge block itself has body instructions) can claim
+ * leftover entry registers at tier 4 when incoming spill stores >= missing
+ * fills, while a post-loop-only phi stays spilled so the loop does not pay
+ * per-iteration edge fills for an exit-only value. */
+TEST(SpillPhi, InLoopMergePhiUsesSpareEntryRoom)
+{
+   for (bool use_inside_loop : {true, false}) {
+      SCOPED_TRACE(use_inside_loop);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.has_scratch = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *hdr = agx_test_block(b->shader);
+      agx_block *left = agx_test_block(b->shader);
+      agx_block *right = agx_test_block(b->shader);
+      agx_block *join = agx_test_block(b->shader);
+      agx_block *latch = agx_test_block(b->shader);
+      agx_block *exit_blk = agx_test_block(b->shader);
+      hdr->loop_header = true;
+      agx_block_add_successor(entry, hdr);
+      agx_block_add_successor(hdr, left);
+      agx_block_add_successor(hdr, right);
+      agx_block_add_successor(left, join);
+      agx_block_add_successor(right, join);
+      agx_block_add_successor(join, latch);
+      agx_block_add_successor(latch, hdr);
+      agx_block_add_successor(latch, exit_blk);
+
+      b->cursor = agx_after_block(entry);
+      agx_index v = agx_rcp(b, agx_uniform(0, AGX_SIZE_32));
+
+      /* left evicts v under pressure so v is missing from W_exit(left). */
+      b->cursor = agx_after_block(left);
+      agx_index spike[8];
+      for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
+         spike[i] = agx_rcp(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+      for (agx_index s : spike)
+         agx_unit_test(b, s);
+
+      /* join has a body instruction (unrelated to phi_dst) so dist >= cycles,
+       * defined locally so agx_repair_ssa() adds no extra phi in join. */
+      b->cursor = agx_before_block(join);
+      agx_index phi_dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *phi = agx_phi_to(b, phi_dst, 2);
+      phi->src[agx_predecessor_index(join, left)] = v;
+      phi->src[agx_predecessor_index(join, right)] = agx_immediate(0);
+      b->cursor = agx_after_block(join);
+      agx_index local_body = agx_rcp(b, agx_uniform(2, AGX_SIZE_32));
+      agx_unit_test(b, local_body);
+
+      if (use_inside_loop) {
+         b->cursor = agx_after_block(latch);
+         agx_unit_test(b, phi_dst);
+      } else {
+         b->cursor = agx_after_block(exit_blk);
+         agx_unit_test(b, phi_dst);
+      }
+
+      agx_compute_liveness(b->shader);
+      agx_spill(b->shader, 16 + 8, false);
+
+      agx_foreach_phi_in_block(join, I) {
+         EXPECT_EQ(I->dest[0].memory, !use_inside_loop);
+      }
+      ralloc_free(mem);
+   }
+}

@@ -2044,12 +2044,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
           (pDependencyInfo->dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT) &&
           !hk_classify_pass_barrier(cmd, pDependencyInfo, &local_read) &&
           local_read) {
-         uint8_t src, dst;
-         hk_sync_dependency_kinds(pDependencyInfo, hk_sync_image_class(cmd),
-                                  &src, &dst);
          cmd->state.gfx.render.kept_local_read_barrier = true;
          cmd->state.barrier_stats.kept++;
-         hk_sync_pass_barrier(cmd, src, dst);
+         hk_sync_pass_pipeline_barrier(cmd, pDependencyInfo,
+                                       hk_sync_image_class(cmd));
          return;
       }
 
@@ -2133,7 +2131,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       }
       /* Ending an empty render can replace its clear with a CDM job. Capture
        * the first scope only after that replacement has its physical stream. */
-      hk_sync_pass_barrier(cmd, src_kinds, dst_kinds);
+      hk_sync_pass_pipeline_barrier(cmd, pDependencyInfo,
+                                    hk_sync_image_class(cmd));
       return;
    }
 
@@ -2219,7 +2218,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_cdm_note_alias_site(cmd, cs);
    }
 
-   hk_sync_barrier(cmd, src_kinds, dst_kinds);
+   hk_sync_pipeline_barrier_info(cmd, pDependencyInfo,
+                                 hk_sync_image_class(cmd));
 
    if (init)
       brl_discard_init_record(cmd, pDependencyInfo, init_dst);

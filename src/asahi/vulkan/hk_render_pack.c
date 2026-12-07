@@ -1638,34 +1638,52 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    const uint8_t ta_carry =
       cs->sync.kind | (cs->sync.vtx_images ? HK_SYNC_GFX_IMG : 0);
    cs->sync.dep_ta_img_prior |= item->sync.dep_ta_img_prior;
+   cs->sync.dep_ta_cdm_img_prior |= item->sync.dep_ta_cdm_img_prior;
+   packet->sync.cdm_img_bloom |= source->sync.cdm_img_bloom;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-      cs->sync.dep[sq].prior |= item->sync.dep[sq].prior;
-      cs->sync.dep_ta[sq].prior |= item->sync.dep_ta[sq].prior;
+      hk_sync_dep_merge_prior(&cs->sync.dep[sq], item->sync.dep[sq].prior,
+                              item->sync.dep[sq].rpack_vdm_img_bloom);
+      hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], item->sync.dep_ta[sq].prior,
+                              item->sync.dep_ta[sq].rpack_vdm_img_bloom);
       /* For a multi-stream tail edge (first member with prefix streams emitted
        * before this packet), in-buffer cuts into the prefix become prior waits
        * against the prefix slice. */
       if (first && has_prefix) {
          if (item->sync.dep[sq].cut)
-            cs->sync.dep[sq].prior |= item->sync.dep[sq].cut->sync.kind;
+            hk_sync_dep_merge_prior(&cs->sync.dep[sq],
+                                    item->sync.dep[sq].cut->sync.kind,
+                                    UINT64_MAX);
          if (item->sync.dep_ta[sq].cut)
-            cs->sync.dep_ta[sq].prior |= item->sync.dep_ta[sq].cut->sync.kind;
+            hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq],
+                                    item->sync.dep_ta[sq].cut->sync.kind,
+                                    UINT64_MAX);
       }
       if (has_suffix)
          continue;
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
-         packet->sync.req[k][sq].prior |= req->prior;
+         hk_sync_dep_merge_prior(&packet->sync.req[k][sq], req->prior,
+                                 req->rpack_vdm_img_bloom);
          if (sq == HK_SYNC_VDM &&
              (req->cut == item || (req->prior & *preceding_kinds)))
             packet->sync.req[k][sq].cut = cs;
          if (!last && (carry & BITFIELD_BIT(k)))
-            cs->sync.dep[sq].prior |= req->prior;
+            hk_sync_dep_merge_prior(&cs->sync.dep[sq], req->prior,
+                                    req->rpack_vdm_img_bloom);
          if (!last && (ta_carry & BITFIELD_BIT(k))) {
-            if (sq == HK_SYNC_VDM && exact_bloom &&
-                BITFIELD_BIT(k) == HK_SYNC_GFX_IMG)
-               cs->sync.dep_ta_img_prior |= req->prior;
-            else
-               cs->sync.dep_ta[sq].prior |= req->prior;
+            if (exact_bloom && BITFIELD_BIT(k) == HK_SYNC_GFX_IMG) {
+               if (sq == HK_SYNC_VDM)
+                  cs->sync.dep_ta_img_prior |= req->prior;
+               else if (source->sync.cdm_img_bloom == UINT64_MAX ||
+                        (source->sync.cdm_img_bloom & cs->sync.vtx_img_bloom))
+                  hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req->prior,
+                                          req->rpack_vdm_img_bloom);
+               else
+                  cs->sync.dep_ta_cdm_img_prior |= req->prior;
+            } else {
+               hk_sync_dep_merge_prior(&cs->sync.dep_ta[sq], req->prior,
+                                       req->rpack_vdm_img_bloom);
+            }
          }
       }
    }
@@ -1794,6 +1812,8 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    slice->sync.epoch = source->sync.epoch;
    slice->sync.has_alias_image_render = source->sync.has_alias_image_render;
    slice->sync.buffer_alias_mem_gen = source->sync.buffer_alias_mem_gen;
+   if (carry_tail_req || carry_in_slice_req)
+      slice->sync.cdm_img_bloom = source->sync.cdm_img_bloom;
    list_inithead(&slice->control_streams);
    util_dynarray_clear(&slice->sync_pass_records);
 
@@ -1814,7 +1834,9 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
             if (mapped) {
                dst->sync.dep[sq].cut = mapped;
             } else {
-               dst->sync.dep[sq].prior |= dst->sync.dep[sq].cut->sync.kind;
+               hk_sync_dep_merge_prior(&dst->sync.dep[sq],
+                                       dst->sync.dep[sq].cut->sync.kind,
+                                       UINT64_MAX);
                dst->sync.dep[sq].cut = NULL;
             }
          }
@@ -1824,8 +1846,9 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
             if (mapped) {
                dst->sync.dep_ta[sq].cut = mapped;
             } else {
-               dst->sync.dep_ta[sq].prior |=
-                  dst->sync.dep_ta[sq].cut->sync.kind;
+               hk_sync_dep_merge_prior(&dst->sync.dep_ta[sq],
+                                       dst->sync.dep_ta[sq].cut->sync.kind,
+                                       UINT64_MAX);
                dst->sync.dep_ta[sq].cut = NULL;
             }
          }
@@ -1845,14 +1868,16 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
          if (carry_tail_req) {
-            slice->sync.req[k][sq].prior |= req->prior;
+            hk_sync_dep_merge_prior(&slice->sync.req[k][sq], req->prior,
+                                    req->rpack_vdm_img_bloom);
             if (req->cut) {
                struct hk_cs *mapped =
                   find_slice_copy(req->cut, first_orig, last_orig, cs_storage);
                if (mapped)
                   slice->sync.req[k][sq].cut = mapped;
                else if (req->cut == head_vdm || req->cut == head_pre)
-                  slice->sync.req[k][sq].prior |= req->cut->sync.kind;
+                  hk_sync_dep_merge_prior(&slice->sync.req[k][sq],
+                                          req->cut->sync.kind, UINT64_MAX);
             }
          } else if (carry_in_slice_req && req->cut) {
             struct hk_cs *mapped =

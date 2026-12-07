@@ -2463,8 +2463,10 @@ min_algorithm(struct spill_ctx *ctx)
 
                /* 2. If a repeatable reload fails only for temporary room,
                 * evict farthest-next-use rematerializable values first, then
-                * far-next-use values already in S (zero spill-store cost), not
-                * needed by I or the candidate DAG. */
+                * far-next-use values already in S (zero spill-store cost),
+                * then unused source-free repeatable values (whose temporary
+                * spill store DCE removes once reloaded by repeat), not needed
+                * by I or the candidate DAG. */
                for (unsigned i = 0; i < nR; ++i) {
                   if (scheduled[i] || ctx->remat[R[i]] || !ctx->repeat[R[i]])
                      continue;
@@ -2498,7 +2500,7 @@ min_algorithm(struct spill_ctx *ctx)
                      }
                   }
                   unsigned evict_cand[16];
-                  bool evict_remat[16];
+                  uint8_t evict_prio[16];
                   dist_t evict_dist[16];
                   unsigned n_cand = 0;
                   int w;
@@ -2507,9 +2509,17 @@ min_algorithm(struct spill_ctx *ctx)
                      const dist_t wd =
                         ctx->next_uses[w] >= ctx->ip ? ctx->next_uses[w] - ctx->ip
                                                      : 0;
-                     if (!is_rem &&
-                         (ctx->remat_only || !BITSET_TEST(ctx->S, w) ||
-                          wd < 16 || keep_in_registers(ctx, w)))
+                     uint8_t prio = 0;
+                     if (is_rem) {
+                        prio = 3;
+                     } else if (!ctx->remat_only && !keep_in_registers(ctx, w)) {
+                        if (BITSET_TEST(ctx->S, w) && wd >= 16)
+                           prio = 2;
+                        else if (!BITSET_TEST(ctx->S, w) &&
+                                 is_source_free_repeat_load(ctx, w, wd) == 1)
+                           prio = 1;
+                     }
+                     if (!prio)
                         continue;
                      bool used_by_I = false;
                      agx_foreach_ssa_src(I, s_i) {
@@ -2523,8 +2533,8 @@ min_algorithm(struct spill_ctx *ctx)
                      dist_t d = ctx->next_uses[w];
                      unsigned pos = n_cand;
                      if (pos == ARRAY_SIZE(evict_cand)) {
-                        if (is_rem < evict_remat[pos - 1] ||
-                            (is_rem == evict_remat[pos - 1] &&
+                        if (prio < evict_prio[pos - 1] ||
+                            (prio == evict_prio[pos - 1] &&
                              d <= evict_dist[pos - 1]))
                            continue;
                         pos--;
@@ -2532,16 +2542,16 @@ min_algorithm(struct spill_ctx *ctx)
                         n_cand++;
                      }
                      while (pos > 0 &&
-                            (is_rem > evict_remat[pos - 1] ||
-                             (is_rem == evict_remat[pos - 1] &&
+                            (prio > evict_prio[pos - 1] ||
+                             (prio == evict_prio[pos - 1] &&
                               d > evict_dist[pos - 1]))) {
                         evict_cand[pos] = evict_cand[pos - 1];
-                        evict_remat[pos] = evict_remat[pos - 1];
+                        evict_prio[pos] = evict_prio[pos - 1];
                         evict_dist[pos] = evict_dist[pos - 1];
                         pos--;
                      }
                      evict_cand[pos] = w;
-                     evict_remat[pos] = is_rem;
+                     evict_prio[pos] = prio;
                      evict_dist[pos] = d;
                   }
                   unsigned freed = 0, take = 0;
@@ -2549,11 +2559,20 @@ min_algorithm(struct spill_ctx *ctx)
                      freed += node_size(ctx, evict_cand[take++]);
                   if (room + freed >= needed) {
                      for (unsigned e = 0; e < take; ++e) {
-                        assert(evict_remat[e] ||
-                               BITSET_TEST(ctx->S, evict_cand[e]));
-                        if (evict_remat[e])
-                           BITSET_SET(ctx->S, evict_cand[e]);
-                        remove_W(ctx, evict_cand[e]);
+                        unsigned ew = evict_cand[e];
+                        if (evict_prio[e] == 3) {
+                           BITSET_SET(ctx->S, ew);
+                        } else if (evict_prio[e] == 1 &&
+                                   !BITSET_TEST(ctx->S, ew)) {
+                           agx_builder sb = agx_init_builder(
+                              ctx->shader,
+                              agx_before_instr_logical(ctx->shader, ctx->block,
+                                                       I));
+                           insert_spill(&sb, ctx, ew);
+                           BITSET_SET(ctx->S, ew);
+                        }
+                        assert(BITSET_TEST(ctx->S, ew));
+                        remove_W(ctx, ew);
                      }
                      const unsigned new_room =
                         ctx->nW + rsz < ctx->k ? ctx->k - (ctx->nW + rsz) : 0;
@@ -3067,14 +3086,19 @@ compute_w_entry(struct spill_ctx *ctx)
        * next-use order below, like any other candidate.
        *
        * Likewise, on a non-loop pure merge block (no body instructions that
-       * can evict values), a phi whose incoming edges would require at least
-       * as many spill stores as missing fills can safely claim leftover entry
-       * registers (tier 4, strictly after resident live-ins and normal phis),
-       * breaking spilled-phi cascades across nested if/switch merge ladders.
+       * can evict values), or an in-loop non-header merge block whose phi is
+       * consumed before exiting the loop (dist < AGX_SPILL_LOOP_EXIT_PENALTY),
+       * a phi whose incoming edges would require at least as many spill stores
+       * as missing fills can safely claim leftover entry registers (tier 4,
+       * strictly after resident live-ins and normal phis), breaking
+       * spilled-phi cascades across nested if/switch ladders without
+       * displacing any resident live-in.
        */
       const bool spare_merge_phi =
          !all_found && !ctx->remat_only && dist >= sb->cycles &&
-         !has_body_instr && !sb->in_loop && n_needs_store >= n_missing;
+         ((!has_body_instr && !sb->in_loop) ||
+          (sb->in_loop && dist < AGX_SPILL_LOOP_EXIT_PENALTY)) &&
+         n_needs_store >= n_missing;
       if (!all_found && !ctx->remat_only && dist >= sb->cycles &&
           !spare_merge_phi)
          continue;
