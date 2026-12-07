@@ -41,9 +41,20 @@ struct analysis_query {
    uint32_t result_index;
 };
 
+/* The defs one phi/bcsel walk (search_phi_bcsel()) has visited, by def index.
+ * A walk can cover a large part of a shader's phi webs; marking defs in a
+ * bitset kept for the whole analysis, and clearing only the marked bits,
+ * replaces a pointer set created, grown and destroyed for every walk. */
+struct phi_walk {
+   BITSET_WORD *visited;
+   unsigned size;
+   struct util_dynarray marked;
+};
+
 struct analysis_state {
    nir_shader *shader;
    void *range_ht;
+   struct phi_walk walk;
 
    struct util_dynarray query_stack;
    struct util_dynarray result_stack;
@@ -112,6 +123,8 @@ perform_analysis(struct analysis_state *state)
    uint32_t res = util_dynarray_top(&state->result_stack, uint32_t);
    util_dynarray_fini(&state->query_stack);
    util_dynarray_fini(&state->result_stack);
+   free(state->walk.visited);
+   util_dynarray_fini(&state->walk.marked);
 
    return res;
 }
@@ -1485,7 +1498,7 @@ nir_analyze_fp_class_slow(nir_fp_analysis_state *fp_state, const nir_def *def)
    struct fp_query query_alloc[64];
    uint32_t result_alloc[64];
 
-   struct analysis_state state;
+   struct analysis_state state = {0};
    state.range_ht = fp_state;
    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
@@ -1600,13 +1613,46 @@ mul_clamp(uint32_t a, uint32_t b)
       return a * b;
 }
 
+/* Mark def visited by this walk; return whether it already was. */
+static bool
+phi_walk_visit(struct phi_walk *walk, const nir_def *def)
+{
+   /* Only defs inserted in an impl, which have an index, are analyzed. */
+   assert(def->index != UINT_MAX);
+   if (def->index >= walk->size) {
+      const unsigned words = BITSET_WORDS(walk->size);
+      const unsigned size = MAX2(def->index + 1, walk->size * 2);
+      BITSET_WORD *visited =
+         realloc(walk->visited, BITSET_WORDS(size) * sizeof(BITSET_WORD));
+      if (!visited)
+         abort();
+      memset(visited + words, 0, (BITSET_WORDS(size) - words) * sizeof(BITSET_WORD));
+      walk->visited = visited;
+      walk->size = size;
+   }
+
+   if (BITSET_TEST(walk->visited, def->index))
+      return true;
+
+   BITSET_SET(walk->visited, def->index);
+   util_dynarray_append_typed(&walk->marked, unsigned, def->index);
+   return false;
+}
+
+static void
+phi_walk_reset(struct phi_walk *walk)
+{
+   util_dynarray_foreach(&walk->marked, unsigned, index)
+      BITSET_CLEAR(walk->visited, *index);
+   util_dynarray_clear(&walk->marked);
+}
+
 /* recursively gather at most "buf_size" phi/bcsel sources */
 static unsigned
-search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct set *visited)
+search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct phi_walk *visited)
 {
-   if (_mesa_set_search(visited, scalar.def))
+   if (phi_walk_visit(visited, scalar.def))
       return 0;
-   _mesa_set_add(visited, scalar.def);
 
    if (nir_def_instr_type(scalar.def) == nir_instr_type_phi) {
       nir_phi_instr *phi = nir_def_as_phi(scalar.def);
@@ -1742,10 +1788,9 @@ get_phi_query(struct analysis_state *state, struct scalar_query q, uint32_t *res
       /* Resolve cycles by inserting safe_value into range_ht. */
       scalar_insert(state->range_ht, get_scalar_key(&q.head), safe_value);
 
-      struct set *visited = _mesa_pointer_set_create(NULL);
       nir_scalar *defs = alloca(sizeof(nir_scalar) * 64);
-      unsigned def_count = search_phi_bcsel(q.scalar, defs, 64, visited);
-      _mesa_set_destroy(visited, NULL);
+      unsigned def_count = search_phi_bcsel(q.scalar, defs, 64, &state->walk);
+      phi_walk_reset(&state->walk);
 
       for (unsigned i = 0; i < def_count; i++)
          push_scalar_query(state, defs[i]);
@@ -2332,7 +2377,7 @@ nir_unsigned_upper_bound(nir_shader *shader, struct hash_table *range_ht,
    struct scalar_query query_alloc[16];
    uint32_t result_alloc[16];
 
-   struct analysis_state state;
+   struct analysis_state state = {0};
    state.shader = shader;
    state.range_ht = range_ht;
    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
@@ -2858,7 +2903,7 @@ nir_def_num_lsb_zero(struct hash_table *numlsb_ht, nir_scalar def)
    struct scalar_query query_alloc[16];
    uint32_t result_alloc[16];
 
-   struct analysis_state state;
+   struct analysis_state state = {0};
    state.shader = NULL;
    state.range_ht = numlsb_ht;
    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
