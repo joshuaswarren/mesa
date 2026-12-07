@@ -29,10 +29,11 @@
  */
 
 struct field {
-   nir_def *masked; /* x & mask, if it exists already */
-   nir_scalar x;    /* 32-bit, or 16-bit to be zero-extended */
+   nir_def *masked;     /* x & mask, if it exists already */
+   nir_scalar x;        /* 32-bit, or 16-bit to be zero-extended */
    uint32_t mask;
    unsigned shift;
+   bool native_u8_byte; /* agx_emit_alu() handles directly via U8_TO_F / half shift */
 };
 
 static bool
@@ -67,15 +68,22 @@ match_field(nir_shader *shader, struct hash_table *ranges, nir_scalar v,
       /* ubitfield_extract reads both as signed and gives poison when negative
        * or past the bit size; ubfe takes both modulo 32, and a width of zero
        * reads zero. Either way take only a nonzero field below bit 23. */
-      unsigned offset = nir_scalar_as_uint(src1);
-      unsigned width = nir_scalar_as_uint(bits);
+      const unsigned raw_offset = nir_scalar_as_uint(src1);
+      const unsigned raw_width = nir_scalar_as_uint(bits);
+      unsigned offset = raw_offset;
+      unsigned width = raw_width;
       if (op == nir_op_ubfe) {
          offset &= 31;
          width &= 31;
       }
       if (width == 0 || width > 23 || offset > 23 - width)
          return false;
-      *f = (struct field){NULL, src0, BITFIELD_MASK(width) << offset, offset};
+      /* Match agx_emit_alu()'s native byte selector, which checks raw
+       * constants (width == 8, offset < 32, byte-aligned). */
+      const bool native_u8 = raw_width == 8 && raw_offset < 32 &&
+                             (raw_offset & 7) == 0;
+      *f = (struct field){NULL, src0, BITFIELD_MASK(width) << offset, offset,
+                          native_u8};
       return true;
    }
 
@@ -84,11 +92,13 @@ match_field(nir_shader *shader, struct hash_table *ranges, nir_scalar v,
           (!narrow &&
            nir_unsigned_upper_bound(shader, ranges, src0) >= (1u << 23)))
          return false;
-      unsigned shift = nir_scalar_as_uint(src1) & (narrow ? 15 : 31);
+      const unsigned raw_shift = nir_scalar_as_uint(src1);
+      unsigned shift = raw_shift & (narrow ? 15 : 31);
       if (shift >= 23)
          return false;
       const uint32_t top = narrow ? BITFIELD_MASK(16) : BITFIELD_MASK(23);
-      *f = (struct field){NULL, src0, top & ~BITFIELD_MASK(shift), shift};
+      *f = (struct field){NULL, src0, top & ~BITFIELD_MASK(shift), shift,
+                          narrow && raw_shift == 8};
       return true;
    }
 
@@ -103,8 +113,9 @@ match_field(nir_shader *shader, struct hash_table *ranges, nir_scalar v,
           nir_scalar_as_uint(src1) >= (1u << 23) || v.comp != 0 ||
           v.def->num_components != 1)
          return false;
-      *f = (struct field){narrow ? NULL : v.def, src0,
-                          nir_scalar_as_uint(src1), 0};
+      const uint32_t mask = nir_scalar_as_uint(src1);
+      *f = (struct field){narrow ? NULL : v.def, src0, mask, 0,
+                          mask == 0xffu};
       return true;
    }
 
@@ -139,9 +150,15 @@ only_constant_add(nir_def *def, unsigned *src)
    return nir_scalar_is_const(c) ? add : NULL;
 }
 
+struct bitfield_u2f_ctx {
+   struct hash_table *ranges;
+   bool keep_u8_bytes;
+};
+
 static bool
 lower(nir_builder *b, nir_instr *instr, void *data)
 {
+   struct bitfield_u2f_ctx *ctx = data;
    if (instr->type != nir_instr_type_alu)
       return false;
 
@@ -150,9 +167,19 @@ lower(nir_builder *b, nir_instr *instr, void *data)
       return false;
 
    struct field f;
-   if (!match_field(b->shader, data, nir_get_scalar(alu->src[0].src.ssa,
-                                                    alu->src[0].swizzle[0]),
+   if (!match_field(b->shader, ctx->ranges,
+                    nir_get_scalar(alu->src[0].src.ssa,
+                                   alu->src[0].swizzle[0]),
                     &f))
+      return false;
+
+   /* On AGX3C (non-G18G), agx_emit_alu() converts byte-aligned unsigned bytes
+    * directly from half registers via native U8_TO_F (and pairs adjacent bytes
+    * in agx_opt_agx3_normflt_byte_pairs). Lowering those bytes into a
+    * mask/or/fadd mantissa sequence starves that path and adds instructions
+    * and constant-register pressure; keep them intact while still lowering
+    * sub-byte (e.g. Q4 nibble) and non-byte-aligned fields. */
+   if (ctx->keep_u8_bytes && f.native_u8_byte)
       return false;
 
    const float bias = (float)(1u << (23 - f.shift));
@@ -192,17 +219,20 @@ lower(nir_builder *b, nir_instr *instr, void *data)
 }
 
 bool
-agx_nir_lower_bitfield_u2f(nir_shader *shader)
+agx_nir_lower_bitfield_u2f(nir_shader *shader, bool keep_u8_bytes)
 {
    /* nir_unsigned_upper_bound() caches by SSA index, which every
     * implementation numbers from zero, so each gets a table of its own.
     */
    bool progress = false;
    nir_foreach_function_impl(impl, shader) {
-      struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
+      struct bitfield_u2f_ctx ctx = {
+         .ranges = _mesa_pointer_hash_table_create(NULL),
+         .keep_u8_bytes = keep_u8_bytes,
+      };
       progress |= nir_function_instructions_pass(
-         impl, lower, nir_metadata_control_flow, ranges);
-      _mesa_hash_table_destroy(ranges, NULL);
+         impl, lower, nir_metadata_control_flow, &ctx);
+      _mesa_hash_table_destroy(ctx.ranges, NULL);
    }
    return progress;
 }

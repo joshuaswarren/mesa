@@ -14744,9 +14744,11 @@ pre_preamble:
 
    /* After fusion has formed the bitfield extracts. Exact, and built from
     * and/or/fadd that every generation has: see agx_nir_lower_bitfield_u2f.c
-    * for what it was measured on.
+    * for what it was measured on. On AGX3C (non-G18G), keep byte-aligned
+    * 8-bit fields for agx_emit_alu()'s direct half-register U8_TO_F path.
     */
-   NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f);
+   const bool keep_u8_bytes = m5 && !g18_scans;
+   NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f, keep_u8_bytes);
 
    /* Before optimizing bounds checks, we need to clean up and index defs so
     * optimize_bounds does the right thing.
