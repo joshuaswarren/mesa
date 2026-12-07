@@ -9608,15 +9608,15 @@ hk_queue_resolve_drm_priority(enum agx_chip chip,
                     : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
    enum drm_asahi_priority drm_priority = translate_priority(priority);
 
-   /* On G16G, G17P and M5, quantize relative priorities to the two
-    * unprivileged classes; these backends map LOW, MEDIUM and HIGH to
-    * distinct firmware scheduling policies. Vulkan queues of one class past
-    * the device's budget share kernel queues (hk_queue_share()), and the class
-    * is then the only scheduling distinction left between them. Elsewhere
+   /* On native AGX3 (G15, G16G, G17P) and M5, quantize relative priorities to
+    * the two unprivileged classes; these backends map LOW, MEDIUM and HIGH to
+    * distinct scheduling policies. Vulkan queues of one class past the
+    * device's budget share kernel queues (hk_queue_share()), and the class is
+    * then the only scheduling distinction left between them. Elsewhere
     * relative priorities stay a hint, as the spec allows. An explicit global
     * class takes precedence. No scheduling work is needed during submission.
     */
-   if ((agx_chip_g17p_or_m5(chip) || chip == AGX_CHIP_G16G) && !priority_info &&
+   if (agx_chip_native_or_m5(chip) && !priority_info &&
        pCreateInfo->pQueuePriorities &&
        pCreateInfo->pQueuePriorities[index_in_family] < 0.5f)
       drm_priority = DRM_ASAHI_PRIORITY_LOW;
