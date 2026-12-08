@@ -18603,10 +18603,21 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * (cndst f4: 1e00002e on G17G, 0f155401 on G16S). UVSTs issued
              * before that completion lost the exports of alternate mesh
              * workgroups on M5 (workgroups 2, 4, 6 of 8) and the later
-             * vertices of some workgroups on G16S. Retire any older slot-1
-             * generation before the allocation claims the slot, then wait
+             * vertices of some workgroups on G16S.
+             *
+             * On G17P (agx_chip_gen1_mesh), allocate_uvb also signals
+             * scoreboard slot 5 (0x10) when per-primitive storage is enabled
+             * (VDM raw_prefix[1] bit 0x80). Waiting on slot 1 alone lets
+             * multi-workgroup UVSTs race and corrupt other workgroups' UVS
+             * records across 4-word uvs_words bands even with zero runtime
+             * per-primitive stores; ALU NOP padding does not hide it, waiting
+             * slot 5 before allocate_uvb or after all UVSTs still fails, and
+             * waiting slots 1 and 5 immediately after allocate_uvb cures it
+             * without adding any instruction. Retire any older generation on
+             * alloc_mask before the allocation claims those slots, then wait
              * for the allocation itself. */
             const bool alloc_slot = I->op == AGX_OPCODE_ALLOCATE_UVB_M5;
+            const uint16_t alloc_mask = gen1_mesh ? (1u | 0x10u) : 1u;
             if (gen1_mesh) {
                if (alloc_slot) {
                   if (mesh_allocated)
@@ -18619,14 +18630,15 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   mesh_exports_pending = true;
                }
             }
-            const uint16_t pre_wait = alloc_slot ? (wait | (outstanding_here & 1u)) : wait;
+            const uint16_t pre_wait =
+               alloc_slot ? (wait | (outstanding_here & alloc_mask)) : wait;
             if (!encoded || (pre_wait && !agx3_retire_slots_noop(emission, enc, pre_wait)) ||
                 !agx3_append(emission, bytes, length))
                AGX3_REFUSE(I);
             if (alloc_slot) {
-               if (!agx3_retire_slots_noop(emission, enc, 1u))
+               if (!agx3_retire_slots_noop(emission, enc, alloc_mask))
                   AGX3_REFUSE(I);
-               outstanding &= (uint16_t)~1u;
+               outstanding &= (uint16_t)~alloc_mask;
             }
             continue;
          }
