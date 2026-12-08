@@ -1627,6 +1627,15 @@ if with_tests
   )
 
   executable(
+    'vulkan-emulation-pipeline-cache',
+    files('tests/vulkan_emulation_pipeline_cache.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  executable(
     'vulkan-uab-emulation',
     files('tests/vulkan_uab_emulation.c'),
     include_directories : [inc_include],
