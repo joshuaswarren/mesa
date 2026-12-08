@@ -13366,13 +13366,21 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        hk_uniform_colour(nir)) ||
       (sw_stage == MESA_SHADER_FRAGMENT &&
        shader->info.fs.m5_inline_sample_shading);
+   const bool g17p_early_z_mono_candidate =
+      agx_chip_native_agx3(dev->dev.chip) &&
+      shader->info.fs.epilog_key.write_z &&
+      !shader->info.fs.epilog_key.write_s &&
+      !nir->info.fs.uses_discard &&
+      !nir->info.fs.early_fragment_tests &&
+      !nir->info.fs.uses_sample_shading &&
+      !(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
    const bool capture_g17p_preopt_mono =
       keep_mono && !preserve_raw_mono && agx_chip_native_or_m5(dev->dev.chip) &&
       (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND) &&
       sw_stage == MESA_SHADER_FRAGMENT &&
       nir->info.stage == MESA_SHADER_FRAGMENT &&
       !nir->info.fs.uses_sample_shading &&
-      !(key && key->fs.output_interface_later);
+      (!(key && key->fs.output_interface_later) || g17p_early_z_mono_candidate);
 
    if (preserve_raw_mono) {
       struct blob blob;
@@ -13699,6 +13707,7 @@ hk_static_tests_variant_matches(const struct hk_shader *main,
           main->b.info.writes_sample_mask && variant->b.info.writes_sample_mask &&
           !variant->info.fs.epilog_key.write_z &&
           !variant->info.fs.epilog_key.write_s &&
+          variant->b.info.depth_layout == FRAG_DEPTH_LAYOUT_UNCHANGED &&
           !variant->info.fs.epilog_key.loc_written &&
           !main->info.fs.has_input_attachments &&
           hk_shader_root_size(variant) <= hk_shader_root_size(main);
