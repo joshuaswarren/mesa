@@ -389,8 +389,8 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
    *run = (struct hk_render_pack_run_state){
       .ordered = cs->m5_ordered,
       .non_local_src = cs->m5_non_local_src,
-      .att_available = cs->m5_ordered || cs->m5_att_available,
-      .att_visible = cs->m5_ordered,
+      .att_available = cs->m5_att_available,
+      .att_visible = cs->m5_ordered && cs->m5_att_available,
       .writes_memory = cs->m5_shader_writes_memory,
       .unsafe = cs->render_pack_unsafe,
       .pushed_attachment =
@@ -432,8 +432,7 @@ run_att_available(const struct hk_render_pack_run_state *run,
                   const struct hk_cs *bs)
 {
    return run->att_available || a->render_pack.tail_att_available ||
-          b->render_pack.head_att_available || bs->m5_ordered ||
-          bs->m5_att_available;
+          b->render_pack.head_att_available || bs->m5_att_available;
 }
 
 static bool
@@ -449,7 +448,8 @@ run_att_visible(const struct hk_render_pack_run_state *run,
       !b->render_pack.head_att_not_visible;
    const bool chained =
       run_ordered(run, a, b, bs) && run_att_available(run, a, b, bs);
-   return run->att_visible || tail_vis || head_vis || chained || bs->m5_ordered;
+   return run->att_visible || tail_vis || head_vis || chained ||
+          (bs->m5_ordered && bs->m5_att_available);
 }
 const char *
 hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
@@ -1734,7 +1734,7 @@ hk_render_pack_pre_cdm_cut(const struct hk_cmd_buffer *packet,
                          pre->sync.dep_ta[HK_SYNC_CDM].prior;
    u_foreach_bit(k, prior)
       cut = later_cdm_cut(cut, last[k]);
-   u_foreach_bit(k, hk_sync_full_kinds(pre->sync.kind))
+   u_foreach_bit(k, hk_sync_stream_carry(&pre->sync, pre->sync.kind))
       cut = later_cdm_cut(cut, packet->sync.req[k][HK_SYNC_CDM].cut);
    return cut;
 }

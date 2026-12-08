@@ -124,8 +124,10 @@ libagx_build_indirect_vdm_coalesce(
    barrier(CLK_LOCAL_MEM_FENCE);
 
    uint32_t is_start = 0u, is_end = 0u;
-   libagx_indirect_vdm_coalesce_chunk_classify(sh_cmd, lid, num_nonempty,
-                                               &is_start, &is_end);
+   const bool allow_merge =
+      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE) != 0u;
+   libagx_indirect_vdm_coalesce_chunk_classify(
+      sh_cmd, lid, num_nonempty, allow_merge, &is_start, &is_end);
    uint32_t num_runs = 0u;
    const uint32_t run_id =
       libagx_wg_scan_exclusive_u32(is_start, sh_sg_sums, &sh_total, &num_runs);

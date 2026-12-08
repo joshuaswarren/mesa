@@ -2317,10 +2317,27 @@ static void
 stamp_carrier_launch_cs(struct hk_cmd_buffer *cmd, struct hk_cs **slot)
 {
    struct hk_cs *cs = *slot;
-   if (!agx_chip_native_or_g18g(hk_cmd_buffer_device(cmd)->dev.chip) || !cs ||
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!agx_chip_native_or_g18g(dev->dev.chip) || !cs ||
        (!cs->timestamp.start.handle && !cs->timestamp.end.handle) ||
        cs->stats.cmds || cs->stats.flushes || cs->imm_writes.size)
       return;
+
+   /* On native AGX3 (G17P), a strong CDM barrier (flags=0x5) followed by
+    * stream terminate (emitted at command buffer end) is a valid executable
+    * timestamp carrier (matching queue->ts_carrier_bo), avoiding a 64-thread
+    * meta-fill shader dispatch and scratch pool allocation per stamp. */
+   if (agx_chip_native_agx3(dev->dev.chip) && cs->current && cs->end &&
+       (size_t)(cs->end - cs->current) >= AGX3_CDM_BARRIER_SIZE) {
+      const struct agx3_cdm_barrier_info barrier = {
+         .chip = dev->dev.chip,
+         .flags = 0x5,
+      };
+      if (agx3_cdm_barrier_pack(&barrier, cs->current)) {
+         cs->current += AGX3_CDM_BARRIER_SIZE;
+         return;
+      }
+   }
 
    struct agx_ptr scratch = hk_pool_alloc(cmd, 16, 16);
    if (!scratch.gpu)
@@ -3708,6 +3725,10 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
    if (!tail && !start_stamps_ordered(cmd)) {
       st->lead_ts = req;
       st->lead_scope = src_kinds ? scope : HK_SYNC_QRESET;
+      if (cmd->render_pack.head_open &&
+          cmd->render_pack.head_epoch + 1 == cmd->sync.epoch) {
+         cmd->render_pack.head_epoch = cmd->sync.epoch;
+      }
       return;
    }
 

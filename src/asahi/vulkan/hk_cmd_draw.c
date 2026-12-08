@@ -5171,7 +5171,8 @@ hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd,
                       const struct hk_pass_merge_pass_desc *prev_desc,
                       const struct hk_pass_merge_pass_desc *next_desc,
                       const struct hk_rendering_state *prev,
-                      const struct hk_cs *cs, bool *layout_proof_out)
+                      const struct hk_cs *cs, bool att_available,
+                      bool *layout_proof_out)
 {
    const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
 
@@ -5192,12 +5193,12 @@ hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd,
 
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    const char *why = hk_pass_merge_ordered_subset_refusal(
-      chip, prev_desc, next_desc, set_bound, desc->buffer_active != 0,
-      layout_proof_out);
+      chip, prev_desc, next_desc, att_available, set_bound,
+      desc->buffer_active != 0, layout_proof_out);
    if (why)
       return why;
 
-   if (cmd->m5_pushed_images) {
+   if (att_available && cmd->m5_pushed_images) {
       set_foreach(cmd->m5_pushed_images, entry) {
          if (hk_m5_image_is_attachment(prev, entry->key))
             return "attachment pushed as a descriptor";
@@ -5367,7 +5368,7 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
       why = any_resolve
                ? "resolve"
                : hk_m5_ordered_refusal(cmd, &prev_desc, &next_desc, prev, cs,
-                                       &layout_proof);
+                                       att_available, &layout_proof);
       if (why) {
          hk_frame_anatomy_note(dev, "pass-merge end: ordered, %s", why);
          return false;
@@ -6229,8 +6230,8 @@ hk_render_pack_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    e->tail_dep = cs->m5_ordered ? HK_M5_MERGE_DEP_ORDERED
                                 : HK_M5_MERGE_DEP_LOCAL;
    e->tail_non_local_src = cs->m5_non_local_src;
-   e->tail_att_available = cs->m5_ordered || cs->m5_att_available;
-   e->tail_att_not_visible = false;
+   e->tail_att_available = cs->m5_att_available;
+   e->tail_att_not_visible = cs->m5_ordered && !cs->m5_att_available;
    e->tail_stream = cs;
    e->tail_seq = cs->sync.seq;
    e->tail_current = cs->current;
@@ -23001,20 +23002,36 @@ hk_agx3_close_dangling_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 #define HK_INDIRECT_VDM_MAX_IOTO_BYTES            (16u * 1024u * 1024u)
 #define HK_INDIRECT_VDM_COALESCE_MIN_DIRECT_DRAWS 16u
 
-static bool
+static void
 hk_agx3_indirect_coalesce_precheck(struct hk_cmd_buffer *cmd,
-                                   uint32_t max_draw_count)
+                                   uint32_t max_draw_count,
+                                   bool *can_compact_empty_out,
+                                   bool *can_merge_runs_out)
 {
+   *can_compact_empty_out = false;
+   *can_merge_runs_out = false;
+
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
    if (max_draw_count < 2u ||
        max_draw_count > LIBAGX_INDIRECT_VDM_COALESCE_MAX_DRAWS)
-      return false;
+      return;
 
-   if (gfx->generate_primitive_id || gfx->xfb_enabled)
-      return false;
+   if (gfx->xfb_enabled)
+      return;
+
+   struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+   struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
+   if (!hw_vs || hw_vs != sw_vs || sw_vs->b.info.uses_draw_id ||
+       hw_vs->info.writes_external_memory)
+      return;
+
+   *can_compact_empty_out = true;
+
+   if (gfx->generate_primitive_id || !sw_vs->info.vs.instance_index_only)
+      return;
 
    switch (dyn->ia.primitive_topology) {
    case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
@@ -23022,25 +23039,18 @@ hk_agx3_indirect_coalesce_precheck(struct hk_cmd_buffer *cmd,
    case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
       break;
    default:
-      return false;
+      return;
    }
-
-   struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
-   struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
-   if (!hw_vs || hw_vs != sw_vs || sw_vs->b.info.uses_draw_id ||
-       !sw_vs->info.vs.instance_index_only ||
-       hw_vs->info.writes_external_memory)
-      return false;
 
    const struct vk_vertex_input_state *vi = dyn->vi;
    if (vi) {
       u_foreach_bit(b, vi->bindings_valid) {
          if (vi->bindings[b].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE)
-            return false;
+            return;
       }
    }
 
-   return true;
+   *can_merge_runs_out = true;
 }
 
 static bool
@@ -23089,9 +23099,11 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
        (dyn->ms.rasterization_samples && !gfx->render.tilebuffer.nr_samples))
       return false;
 
-   const bool coalesce_precheck =
-      hk_agx3_indirect_coalesce_precheck(cmd, max_draw_count);
-   if (require_coalesce && !coalesce_precheck)
+   bool can_compact_empty = false;
+   bool can_merge_runs = false;
+   hk_agx3_indirect_coalesce_precheck(cmd, max_draw_count, &can_compact_empty,
+                                      &can_merge_runs);
+   if (require_coalesce && !can_compact_empty)
       return false;
 
    /* Avoid emitting a bind tail via hk_flush_gfx_state() only to fall back
@@ -23154,8 +23166,9 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
    const bool uses_draw_id = republishes && sw_vs->b.info.uses_draw_id;
    const bool coalesce =
-      coalesce_precheck && linked_vs && !linked_vs->sw_indexing &&
+      can_compact_empty && linked_vs && !linked_vs->sw_indexing &&
       !uses_draw_id;
+   const bool allow_merge = coalesce && can_merge_runs;
    const uint32_t param_offset_B =
       indexed ? offsetof(VkDrawIndexedIndirectCommand, vertexOffset)
               : offsetof(VkDrawIndirectCommand, firstVertex);
@@ -23473,7 +23486,9 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
          .coalesced_cmds_out = coalesced_cmds_gpu,
          .sub_vdm_compact = sub_vdm_compact,
          .chunk_vdm_stride_B = chunk_vdm_stride_B,
-         .indexed = indexed ? 1u : 0u,
+         .indexed =
+            (indexed ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED : 0u) |
+            (allow_merge ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE : 0u),
       };
       desc_gpu = hk_pool_upload(cmd, &cdesc, sizeof(cdesc), 8);
    } else {
@@ -24626,16 +24641,22 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
    const bool built_on_gpu =
       hk_agx3_draw_indirect_gpu(cmd, in, count_addr, maxDrawCount, stride,
                                indexed, false);
-   gfx->g17p_hoist_preamble_requested = saved_hoist;
-   gfx->g17p_hoisted_preamble_va = saved_preamble;
-   if (built_on_gpu)
+   if (built_on_gpu) {
+      gfx->g17p_hoist_preamble_requested = saved_hoist;
+      gfx->g17p_hoisted_preamble_va = saved_preamble;
       return;
+   }
 
    /* Draws the GPU builder does not take, and every chip it does not cover,
     * stop the VDM at the runtime count instead of predicating all
-    * maxDrawCount records. */
-   if (hk_draw_indirect_count_vdm_truncate(cmd, in, in_size_B, count_addr,
-                                           maxDrawCount, stride, indexed))
+    * maxDrawCount records. Keep g17p_hoist_preamble_requested active across
+    * the truncate fallback before restoring saved state. */
+   gfx->g17p_hoisted_preamble_va = saved_preamble;
+   const bool truncated = hk_draw_indirect_count_vdm_truncate(
+      cmd, in, in_size_B, count_addr, maxDrawCount, stride, indexed);
+   gfx->g17p_hoist_preamble_requested = saved_hoist;
+   gfx->g17p_hoisted_preamble_va = saved_preamble;
+   if (truncated)
       return;
 
    uint64_t patched = hk_pool_alloc(cmd, out_stride * maxDrawCount, 4).gpu;

@@ -211,36 +211,52 @@ main(void)
       CHECK(hk_pass_merge_eval_subset(chip, &gbuf, &p_drop, &res) == NULL);
       CHECK(res.is_subset && res.color_eot_changed && !res.zls_changed);
 
+      /* Case 5b: LOAD_OP_DONT_CARE continuation is allowed when store_op is
+       * compatible (and still refuses DONT_CARE -> STORE mismatch). */
+      struct hk_pass_merge_pass_desc p_dc = p2;
+      p_dc.color[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      CHECK(hk_pass_merge_eval_subset(chip, &gbuf, &p_dc, &res) == NULL);
+      struct hk_pass_merge_pass_desc gbuf_dc_store = gbuf;
+      gbuf_dc_store.color[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      CHECK(hk_pass_merge_eval_subset(chip, &gbuf_dc_store, &p_dc, &res) != NULL);
+
       /* Case 6: ordered barrier with ALL resident attachments in attachment-only
        * layouts -> ALLOWED even when descriptor sets are bound! */
       bool lp = false;
-      CHECK(hk_pass_merge_ordered_subset_refusal(chip, &gbuf, &p2, true, false,
-                                                 &lp) == NULL);
+      CHECK(hk_pass_merge_ordered_subset_refusal(chip, &gbuf, &p2, true, true,
+                                                 false, &lp) == NULL);
       CHECK(lp);
 
       /* Negative 1: ordered barrier where an INACTIVE resident RT (RT4) is in
-       * GENERAL layout + descriptor set bound -> MUST REFUSE! */
+       * GENERAL layout + descriptor set bound -> MUST REFUSE when att_available,
+       * ALLOWED when !att_available! */
       struct hk_pass_merge_pass_desc gbuf_gen = gbuf;
       gbuf_gen.color[4].layout = VK_IMAGE_LAYOUT_GENERAL;
       lp = true;
       CHECK(hk_pass_merge_ordered_subset_refusal(chip, &gbuf_gen, &p2, true,
-                                                 false, &lp) != NULL);
+                                                 true, false, &lp) != NULL);
       CHECK(!lp);
+      CHECK(hk_pass_merge_ordered_subset_refusal(chip, &gbuf_gen, &p2, false,
+                                                 true, false, &lp) == NULL);
 
       /* Negative 2: ordered barrier where an INACTIVE resident stencil is
-       * aliasable -> MUST REFUSE even with no descriptor sets bound! */
+       * aliasable -> MUST REFUSE when att_available, ALLOWED when !att_available! */
       struct hk_pass_merge_pass_desc gbuf_alias = gbuf;
       gbuf_alias.stencil.aliasable = true;
+      CHECK(hk_pass_merge_ordered_subset_refusal(chip, &gbuf_alias, &p2, true,
+                                                 false, false, &lp) != NULL);
       CHECK(hk_pass_merge_ordered_subset_refusal(chip, &gbuf_alias, &p2, false,
-                                                 false, &lp) != NULL);
+                                                 false, false, &lp) == NULL);
 
       /* Negative 3: ordered barrier where an INACTIVE resident RT has feedback
-       * loop flag -> MUST REFUSE! */
+       * loop flag -> MUST REFUSE unconditionally (even when !att_available)! */
       struct hk_pass_merge_pass_desc gbuf_fb = gbuf;
       gbuf_fb.color[4].flags =
          VK_RENDERING_ATTACHMENT_INPUT_ATTACHMENT_FEEDBACK_BIT_KHR;
+      CHECK(hk_pass_merge_ordered_subset_refusal(chip, &gbuf_fb, &p2, true,
+                                                 false, false, &lp) != NULL);
       CHECK(hk_pass_merge_ordered_subset_refusal(chip, &gbuf_fb, &p2, false,
-                                                 false, &lp) != NULL);
+                                                 false, false, &lp) != NULL);
 
       /* Negative 4: adding a new attachment not resident in Pass 1 -> MUST REFUSE! */
       struct hk_pass_merge_pass_desc p_add = gbuf;

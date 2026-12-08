@@ -1521,6 +1521,9 @@ libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
 #define LIBAGX_LOCAL
 #endif
 
+#define LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED     (1u << 0)
+#define LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE (1u << 1)
+
 struct libagx_indirect_vdm_coalesce_desc {
    struct libagx_indirect_vdm_desc base;
    /* Dense output buffer for coalesced VkDrawIndirectCommand (16B) or
@@ -1530,6 +1533,7 @@ struct libagx_indirect_vdm_coalesce_desc {
    uint64_t sub_vdm_compact;
    /* Byte stride between consecutive 256-draw chunk slices inside base.sub_vdm. */
    uint32_t chunk_vdm_stride_B;
+   /* Bitmask of LIBAGX_INDIRECT_VDM_COALESCE_FLAG_*. */
    uint32_t indexed;
 };
 static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 320,
@@ -1635,7 +1639,8 @@ libagx_indirect_vdm_coalesce_chunk_load(
    if (idx >= count)
       return 0u;
    *cmd_out = libagx_indirect_cmd_load(
-      desc->base.in_buffer, desc->base.in_stride_B, idx, desc->indexed != 0u);
+      desc->base.in_buffer, desc->base.in_stride_B, idx,
+      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED) != 0u);
    return libagx_indirect_cmd_nonempty(*cmd_out) ? 1u : 0u;
 }
 
@@ -1647,11 +1652,17 @@ libagx_indirect_vdm_coalesce_chunk_load(
 static inline void
 libagx_indirect_vdm_coalesce_chunk_classify(
    LIBAGX_LOCAL const struct libagx_indirect_cmd_u32 *sh_cmd, uint32_t lid,
-   uint32_t num_nonempty, uint32_t *is_start_out, uint32_t *is_end_out)
+   uint32_t num_nonempty, bool allow_merge, uint32_t *is_start_out,
+   uint32_t *is_end_out)
 {
    if (lid >= num_nonempty) {
       *is_start_out = 0u;
       *is_end_out = 0u;
+      return;
+   }
+   if (!allow_merge) {
+      *is_start_out = 1u;
+      *is_end_out = 1u;
       return;
    }
    const struct libagx_indirect_cmd_u32 c = sh_cmd[lid];
@@ -1678,7 +1689,8 @@ libagx_indirect_vdm_coalesce_chunk_emit(
    LIBAGX_LOCAL const uint16_t *sh_run_start,
    LIBAGX_LOCAL const uint16_t *sh_run_end)
 {
-   const bool indexed = desc->indexed != 0u;
+   const bool indexed =
+      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED) != 0u;
    const uint32_t cmd_stride_B = indexed ? 20u : 16u;
    const uint32_t wg_start = wg * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE;
 
