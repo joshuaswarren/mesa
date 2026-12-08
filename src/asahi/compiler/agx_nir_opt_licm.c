@@ -1769,6 +1769,9 @@ sink_instr_is_pure(const nir_instr *instr)
       }
    }
    case nir_instr_type_intrinsic: {
+      /* Strict pure allowlist: rejects derivatives (ddx/ddy), discard/demote,
+       * tilebuffer/fbfetch/interlock, interpolated loads, and all memory or
+       * subgroup ops so sinking is safe on both compute and fragment stages. */
       const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       switch (intr->intrinsic) {
       case nir_intrinsic_load_local_invocation_id:

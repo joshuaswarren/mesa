@@ -23361,12 +23361,18 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          }
          regs -= 16;
 
-         /* On AGX3B graphics stages, cap NIR LICM at the 1024-thread tier so
-          * backend varying/sample register expansion cannot push
-          * medium-pressure fragment/vertex shaders into spills or lower thread
-          * counts. Compute shaders keep the full Dynamic Caching budget (176
-          * halves, or 96 when sampling cube arrays). */
-         if (!mesa_shader_stage_is_compute(nir->info.stage))
+         /* On AGX3B non-fragment graphics stages, cap NIR LICM at the
+          * 1024-thread tier so backend varying/sample register expansion
+          * cannot push medium-pressure vertex/geometry shaders into spills or
+          * lower thread counts. Fragment shaders keep the full Dynamic Caching
+          * budget (176 halves, 168 when sampling own-scratch cube/cube-array
+          * maps, or 96 when sampling cube bias+min_lod): agx_nir_opt_licm()'s
+          * demand_fits() already caps baseline <= 104 fragments at 104 halves
+          * (preserving 1024-thread occupancy) while allowing already-heavy
+          * fragments (> 104 halves) to hoist within their existing occupancy
+          * step ceiling. */
+         if (!mesa_shader_stage_is_compute(nir->info.stage) &&
+             nir->info.stage != MESA_SHADER_FRAGMENT)
             regs = MIN2(regs, agx_max_registers_for_occupancy(1024));
       } else {
          regs = key->dev.emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS;
@@ -23411,10 +23417,12 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       if (is_agx3) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_reassociate_loop_invariant_eq);
-         /* Gate loop sinking to AGX3B compute shaders: on AGX3C
+         /* Gate loop sinking to AGX3B compute and fragment shaders: on AGX3C
           * already-spilling matmul loops it can increase spill/fill traffic
           * without improving occupancy. */
-         if (is_agx3b && mesa_shader_stage_is_compute(nir->info.stage)) {
+         if (is_agx3b &&
+             (mesa_shader_stage_is_compute(nir->info.stage) ||
+              nir->info.stage == MESA_SHADER_FRAGMENT)) {
             bool sunk = false;
             NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops);
             if (sunk) {
