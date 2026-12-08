@@ -360,6 +360,7 @@ struct hk_shader {
 
    const void *code_ptr;
    uint32_t code_size;
+   bool code_is_bo_mapped;
 
    const void *data_ptr;
    uint32_t data_size;
@@ -1098,6 +1099,8 @@ struct hk_shader *
 hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
                                         const struct hk_shader *api,
                                         struct agx_shader_part *part);
+void hk_g17p_layout_shader_destroy(struct hk_device *dev,
+                                   struct hk_shader *layout);
 
 struct hk_linked_shader *hk_fast_link(struct hk_device *dev, bool fragment,
                                       struct hk_shader *main,
