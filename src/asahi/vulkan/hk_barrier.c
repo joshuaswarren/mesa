@@ -463,12 +463,13 @@ hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
       VK_PIPELINE_STAGE_2_CLEAR_BIT |
       VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-   /* Hardware-verified on chips with AGX_CAP_CDM_PURE_SSBO_WEAK (G17P and
-    * 2-cluster G15S): same-VA compute SSBO writes/atomics are coherent with
-    * subsequent SSBO reads/atomics and UBO reads (both main-program and native
-    * CProg preamble loads via agx_dev_native_compute_preamble()) under the
-    * weak 0x60000160 CDM ordering record when no VA alias is live. Broad
-    * SHADER_READ/WRITE, SHADER_SAMPLED_READ,
+   /* Hardware-verified on chips with AGX_CAP_CDM_PURE_SSBO_WEAK (G17P, G16G
+    * including AGX_QUIRK_NATIVE_PREAMBLE, and 2-cluster G15S): same-VA compute
+    * SSBO writes/atomics are coherent with subsequent SSBO reads/atomics and
+    * UBO reads (both main-program and native CProg preamble loads via
+    * agx_dev_native_compute_preamble()) under the weak 0x60000160 CDM ordering
+    * record when no VA alias is live. Broad SHADER_READ/WRITE,
+    * SHADER_SAMPLED_READ,
     * INDIRECT_COMMAND_READ, TRANSFER_READ/WRITE, graphics attachment/vertex/
     * index, and AS_READ/WRITE accesses emitted by D3D12->Vulkan layers stay
     * deferred until an actual image/sampler/texel-buffer, indirect, transfer,

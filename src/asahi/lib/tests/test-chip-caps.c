@@ -247,7 +247,7 @@ test_cdm_batched_indirect(void)
    }
 }
 
-/* AGX_CAP_CDM_PURE_SSBO_WEAK is enabled on G15S and G17P where pure
+/* AGX_CAP_CDM_PURE_SSBO_WEAK is enabled on G15S, G16G, and G17P where pure
  * compute-stream SSBO dependencies have been hardware-qualified under the weak
  * 0x60000160 ordering record; other chips stay off until verified. */
 static void
@@ -256,7 +256,8 @@ test_cdm_pure_ssbo_weak(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_PURE_SSBO_WEAK) ==
-                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G17P),
+                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
+                     c == AGX_CHIP_G17P),
                  c);
    }
 }
