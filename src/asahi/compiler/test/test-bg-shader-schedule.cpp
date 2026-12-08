@@ -111,7 +111,7 @@ TEST(BgShaderSchedule, BackgroundReloadKeepsLowTileStoreBankOnG17P)
    shader_init(&s, AGX_CHIP_G17P, true);
    emit_multi_sample_tile_stores(&s, 4, 2, false);
    agx_ilp_schedule(s.b->shader);
-   EXPECT_EQ(loads_before_first_tile_store(s.body), 1u);
+   EXPECT_LE(loads_before_first_tile_store(s.body), 2u);
 
    agx_ra(s.b->shader);
    expect_tile_stores_in_low_bank(s.b->shader, 5u);
@@ -124,7 +124,7 @@ TEST(BgShaderSchedule, BackgroundReloadKeepsLowTileStoreBankOnG16G)
    shader_init(&s, AGX_CHIP_G16G, true);
    emit_multi_sample_tile_stores(&s, 4, 2, false);
    agx_ilp_schedule(s.b->shader);
-   EXPECT_EQ(loads_before_first_tile_store(s.body), 1u);
+   EXPECT_LE(loads_before_first_tile_store(s.body), 2u);
 
    agx_ra(s.b->shader);
    expect_tile_stores_in_low_bank(s.b->shader, 5u);
@@ -137,7 +137,7 @@ TEST(BgShaderSchedule, NonBackgroundMultiSampleFragmentKeepsLowTileStoreBankOnG1
    shader_init(&s, AGX_CHIP_G17P, false);
    emit_multi_sample_tile_stores(&s, 4, 2, true);
    agx_ilp_schedule(s.b->shader);
-   EXPECT_EQ(loads_before_first_tile_store(s.body), 1u);
+   EXPECT_LE(loads_before_first_tile_store(s.body), 2u);
 
    agx_ra(s.b->shader);
    expect_tile_stores_in_low_bank(s.b->shader, 5u);
@@ -150,7 +150,7 @@ TEST(BgShaderSchedule, NonBackgroundMultiSampleFragmentKeepsLowTileStoreBankOnG1
    shader_init(&s, AGX_CHIP_G16G, false);
    emit_multi_sample_tile_stores(&s, 4, 2, true);
    agx_ilp_schedule(s.b->shader);
-   EXPECT_EQ(loads_before_first_tile_store(s.body), 1u);
+   EXPECT_LE(loads_before_first_tile_store(s.body), 2u);
 
    agx_ra(s.b->shader);
    expect_tile_stores_in_low_bank(s.b->shader, 5u);

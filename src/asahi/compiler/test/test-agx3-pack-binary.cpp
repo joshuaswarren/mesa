@@ -21061,7 +21061,7 @@ TEST_F(AGX3PackBinary, Agx3bGraphicsDeviceLoadBatchingFragmentAndVertex)
          {2,  AGX_SIZE_32, 2, AGX_FORMAT_I32, 0x3, 4},
          {6,  AGX_SIZE_16, 1, AGX_FORMAT_F16, 0x1, 12},
          {8,  AGX_SIZE_16, 2, AGX_FORMAT_I16, 0x3, 16},
-         {10, AGX_SIZE_16, 1, AGX_FORMAT_I8,  0x1, 20},
+         {10, AGX_SIZE_16, 1, AGX_FORMAT_I8,  0x1, 36},
          {12, AGX_SIZE_32, 4, AGX_FORMAT_I32, 0xf, 24},
          {20, AGX_SIZE_32, 1, AGX_FORMAT_I32, 0x1, 40},
          {22, AGX_SIZE_32, 1, AGX_FORMAT_I32, 0x1, 44},
@@ -21287,7 +21287,7 @@ TEST_F(AGX3PackBinary, Agx3bGraphicsDescriptorDiamondRetiresPriorJoinedBatch)
     * (9 loads => slots 1, 2, 3 each carry join_count = 2). */
    for (unsigned i = 0; i < 9; ++i) {
       agx_device_load_to(b, agx_register(20 + i * 2, AGX_SIZE_32),
-                         agx_uniform(8, AGX_SIZE_64), agx_immediate(10 + i),
+                         agx_uniform(12, AGX_SIZE_64), agx_immediate(10 + i),
                          AGX_FORMAT_I32, 1, 2, false);
    }
 

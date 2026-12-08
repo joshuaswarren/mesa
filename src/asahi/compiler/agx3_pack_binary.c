@@ -9201,7 +9201,8 @@ agx3_try_control_flow(struct util_dynarray *emission,
     * merge or a backedge, which needs a predecessor-aware analysis this
     * backend does not have, so it is refused.
     */
-   const bool live_begin = enc == AGX_ISA_ENCODING_AGX3C &&
+   const bool live_begin =
+      (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
       I->op == AGX_OPCODE_BEGIN_CF;
    if (outstanding != 0 &&
        ((!live_begin && I->op == AGX_OPCODE_BEGIN_CF) || is_if || is_while || is_break_if ||
@@ -14375,7 +14376,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (ctx->is_preamble)
                e->prefer_join = true;
          }
-         if (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+         if (agx_isa_is_agx3(enc) && !ctx->key->dev.emit_agx3d &&
              !ctx->is_preamble &&
              (ctx->stage == MESA_SHADER_VERTEX ||
               ctx->stage == MESA_SHADER_FRAGMENT) &&

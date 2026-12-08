@@ -1757,8 +1757,8 @@ TEST(M5CopySchedule, Agx3bFragmentOccupancyBoundaryNoStepCross)
    }
 }
 
-/* AGX3B SFU latency applies only to non-preamble fragment shaders; a G16G
- * compute loop's FADD/RSQRT/FADD sequence must remain untouched. */
+/* AGX3B SFU latency models RSQRT in non-preamble compute loops, hoisting
+ * RSQRT ahead of independent FADDs to hide SFU latency. */
 TEST(M5CopySchedule, Agx3bComputeLoopSfuOrderUnchanged)
 {
    copy_shader s;
@@ -1791,8 +1791,8 @@ TEST(M5CopySchedule, Agx3bComputeLoopSfuOrderUnchanged)
          ops.push_back(I->op);
    }
    ASSERT_EQ(ops.size(), 3u);
-   EXPECT_EQ(ops[0], AGX_OPCODE_FADD);
-   EXPECT_EQ(ops[1], AGX_OPCODE_RSQRT);
+   EXPECT_EQ(ops[0], AGX_OPCODE_RSQRT);
+   EXPECT_EQ(ops[1], AGX_OPCODE_FADD);
    EXPECT_EQ(ops[2], AGX_OPCODE_FADD);
    ralloc_free(s.mem);
 }
@@ -2267,7 +2267,10 @@ TEST(M5CopySchedule, AGX3BSfuLatencyFragmentNonPreambleOnly)
             rsqrt_pos = pos;
          pos++;
       }
-      EXPECT_LT(first_fadd_pos, rsqrt_pos);
+      if (preamble)
+         EXPECT_LT(first_fadd_pos, rsqrt_pos);
+      else
+         EXPECT_LT(rsqrt_pos, first_fadd_pos);
       ralloc_free(s.mem);
    }
 }
@@ -2987,30 +2990,30 @@ TEST(M5CopySchedule, Agx3bVertexLoopPreserves48HalfAnd96HalfGranules)
     * - 34 halves (cap 40, growth = 6) and 36 halves (cap 40, growth = 4) inside
     *   the 48-half granule actively batch loads / interleave SFUs while staying
     *   <= 48 halves post-RA (max_reg <= 47).
-    * - 82 halves (cap 88, growth = 6) and 84 halves (cap 88, growth = 4) inside
-    *   the 96-half granule actively batch loads / interleave SFUs while staying
-    *   <= 96 halves post-RA (max_reg <= 95). */
+    * - 45, 82, 84, and 90 halves inside the 104-half 1024-thread occupancy
+    *   step actively batch loads / interleave SFUs while staying <= 104 halves
+    *   post-RA (max_reg <= 103). */
    run_granule_case(12, 0, 34, 34, 47, true, true, true);
    run_granule_case(13, 0, 36, 36, 47, true, true, false);
-   run_granule_case(36, 0, 82, 82, 95, true, true, true);
-   run_granule_case(37, 0, 84, 84, 95, true, true, false);
+   run_granule_case(17, 1, 45, 45, 103, true, true, true);
+   run_granule_case(36, 0, 82, 82, 103, true, true, true);
+   run_granule_case(37, 0, 84, 84, 103, true, true, true);
+   run_granule_case(40, 0, 90, 90, 103, true, true, true);
 
-   /* Bail-out edge cases: 45-half pre-RA peak inside the 48-half granule and
-    * 90-half pre-RA peak inside the 96-half granule exceed bound - 8 and must
-    * stay untouched and <= 48 / <= 96 halves post-RA. */
-   run_granule_case(17, 1, 45, 45, 47, true, false, false);
-   run_granule_case(40, 0, 90, 90, 95, true, false, false);
+   /* Bail-out edge case: 98-half pre-RA peak inside the 104-half occupancy
+    * step exceeds 104 - 8 and must stay untouched and <= 104 halves post-RA. */
+   run_granule_case(44, 0, 98, 98, 103, true, false, false);
 
    /* >256-half pre-RA vertex loop must bail cleanly before querying the
     * occupancy table (no UNREACHABLE abort). */
    run_granule_case(130, 0, 260, 280, 0, false, false, false);
 }
 
-/* Parameterized post-RA sweep across pre-RA pressures spanning both AGX3B
- * Dynamic Caching granule boundaries (28..48 halves and 72..96 halves):
- * compares scheduled vs unscheduled post-RA max_reg at every point and
- * confirms active scheduling occurs inside both bands with zero 48-half or
- * 96-half granule crossings introduced after agx_ra(). */
+/* Parameterized post-RA sweep across pre-RA pressures spanning the AGX3B
+ * 48-half granule (28..40 halves) and the 104-half 1024-thread occupancy step
+ * (41..104 halves): compares scheduled vs unscheduled post-RA max_reg at every
+ * point and confirms active scheduling occurs inside both bands with zero
+ * 48-half or 104-half boundary crossings introduced after agx_ra(). */
 TEST(M5CopySchedule, Agx3bVertexLoopGranuleBoundarySweep)
 {
    struct band {
@@ -3019,8 +3022,8 @@ TEST(M5CopySchedule, Agx3bVertexLoopGranuleBoundarySweep)
       unsigned max_post_ra_reg;
    };
    const band bands[] = {
-      {28, 48, 47},
-      {72, 96, 95},
+      {28, 40, 47},
+      {41, 104, 103},
    };
 
    auto build_case = [](copy_shader *s, unsigned target_peak) {

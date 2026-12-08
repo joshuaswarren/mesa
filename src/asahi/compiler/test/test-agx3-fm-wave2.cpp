@@ -1659,6 +1659,10 @@ TEST(FmWave2IlpSchedule, Agx3bPipeSplitAndIcPacingDoNotLeakOutsideComputeIntLoop
          EXPECT_EQ(ops[0], AGX_OPCODE_FADD) << "kind=" << kind;
          EXPECT_EQ(ops[1], AGX_OPCODE_BFEIL) << "kind=" << kind;
          EXPECT_EQ(ops[2], AGX_OPCODE_BFEIL) << "kind=" << kind;
+      } else if (kind == MIXED_RCP) {
+         EXPECT_EQ(ops[0], AGX_OPCODE_RCP) << "kind=" << kind;
+         EXPECT_EQ(ops[1], AGX_OPCODE_BFEIL) << "kind=" << kind;
+         EXPECT_EQ(ops[2], AGX_OPCODE_BFEIL) << "kind=" << kind;
       } else {
          EXPECT_EQ(ops[0], AGX_OPCODE_BFEIL) << "kind=" << kind;
          EXPECT_EQ(ops[1], AGX_OPCODE_BFEIL) << "kind=" << kind;

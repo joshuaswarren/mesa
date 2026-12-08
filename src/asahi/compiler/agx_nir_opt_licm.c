@@ -1493,7 +1493,8 @@ cf_list_has_unsafe_preheader_loop(struct exec_list *list, bool check_unreach_no_
 }
 
 static bool
-simulate_shader_licm(nir_shader *shader, unsigned budget, bool cap_rt_compute,
+simulate_shader_licm(nir_shader *shader, enum agx_isa_encoding encoding,
+                     unsigned budget, bool cap_rt_compute,
                      enum licm_spec_mode spec_mode, bool *any_hoist_out)
 {
    bool any_hoist = false;
@@ -1517,16 +1518,19 @@ simulate_shader_licm(nir_shader *shader, unsigned budget, bool cap_rt_compute,
       BITSET_WORD *est_live =
          impl->ssa_alloc <= 4096 ? stack_live
                                  : BITSET_RZALLOC(mem_ctx, impl->ssa_alloc);
+      const enum agx_isa_encoding eff_encoding =
+         spec_mode == LICM_SPEC_AGX2_INTEGER ? AGX_ISA_ENCODING_AGX2 : encoding;
       struct licm_estimate est = {
-         .encoding = spec_mode == LICM_SPEC_AGX2_INTEGER
-                        ? AGX_ISA_ENCODING_AGX2 : AGX_ISA_ENCODING_AGX3C,
+         .encoding = eff_encoding,
          .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
          .mem_ctx = mem_ctx,
          .live = est_live,
          .ssa_alloc = impl->ssa_alloc,
       };
 
-      unsigned impl_limit = budget;
+      const unsigned max_file =
+         eff_encoding == AGX_ISA_ENCODING_AGX3B ? AGX3B_NUM_REGS : 256u;
+      unsigned impl_limit = MIN2(budget, max_file);
       if (cap_rt_compute && !impl->function->is_preamble)
          impl_limit = MIN2(impl_limit, AGX_M5_RT_REGISTER_BUDGET);
       scan_shader_ra_props(&est, impl, &impl_limit);
@@ -1568,7 +1572,7 @@ simulate_shader_licm(nir_shader *shader, unsigned budget, bool cap_rt_compute,
 
       if (spec_mode != LICM_SPEC_NONE &&
           ALIGN_POT(func_base_pre + est.reserve, est.align) >
-             ROUND_DOWN_TO(MIN2(effective_limit, 256u), est.align)) {
+             ROUND_DOWN_TO(MIN2(effective_limit, max_file), est.align)) {
          ralloc_free(mem_ctx);
          *any_hoist_out = false;
          return false;
@@ -1610,7 +1614,7 @@ simulate_shader_licm(nir_shader *shader, unsigned budget, bool cap_rt_compute,
           * non-NULL-filter load_const hoisting. */
          if (spec_mode != LICM_SPEC_NONE &&
              ALIGN_POT(func_post + est.reserve, est.align) >
-                ROUND_DOWN_TO(MIN2(effective_limit, 256u), est.align)) {
+                ROUND_DOWN_TO(MIN2(effective_limit, max_file), est.align)) {
             fits = false;
          } else {
             fits = demand_fits(&est, func_base, func_post, effective_limit) &&
@@ -1679,26 +1683,27 @@ shader_has_direct_body_sfu(nir_shader *shader)
  * use exit-dominating blocks only (NULL filter).
  */
 bool
-agx_nir_opt_licm(nir_shader *shader, unsigned budget, bool cap_rt_compute)
+agx_nir_opt_licm_for_encoding(nir_shader *shader, enum agx_isa_encoding encoding,
+                              unsigned budget, bool cap_rt_compute)
 {
    bool any_hoist = false;
-   if (simulate_shader_licm(shader, budget, cap_rt_compute, LICM_SPEC_ALL,
-                            &any_hoist)) {
+   if (simulate_shader_licm(shader, encoding, budget, cap_rt_compute,
+                            LICM_SPEC_ALL, &any_hoist)) {
       if (!any_hoist)
          return false;
       return nir_opt_licm(shader, agx_licm_filter_all);
    }
 
    if (shader_has_direct_body_sfu(shader) &&
-       simulate_shader_licm(shader, budget, cap_rt_compute, LICM_SPEC_SFU_CHAIN,
-                            &any_hoist)) {
+       simulate_shader_licm(shader, encoding, budget, cap_rt_compute,
+                            LICM_SPEC_SFU_CHAIN, &any_hoist)) {
       if (!any_hoist)
          return false;
       return nir_opt_licm(shader, agx_licm_filter_sfu);
    }
 
-   if (simulate_shader_licm(shader, budget, cap_rt_compute, LICM_SPEC_NONE,
-                            &any_hoist)) {
+   if (simulate_shader_licm(shader, encoding, budget, cap_rt_compute,
+                            LICM_SPEC_NONE, &any_hoist)) {
       if (!any_hoist)
          return false;
       return nir_opt_licm(shader, NULL);
@@ -1708,14 +1713,21 @@ agx_nir_opt_licm(nir_shader *shader, unsigned budget, bool cap_rt_compute)
 }
 
 bool
+agx_nir_opt_licm(nir_shader *shader, unsigned budget, bool cap_rt_compute)
+{
+   return agx_nir_opt_licm_for_encoding(shader, AGX_ISA_ENCODING_AGX3C, budget,
+                                        cap_rt_compute);
+}
+
+bool
 agx_nir_opt_licm_direct_sfu(nir_shader *shader, unsigned budget)
 {
    if (!shader_has_direct_body_sfu(shader))
       return false;
 
    bool any_hoist = false;
-   if (!simulate_shader_licm(shader, budget, false, LICM_SPEC_SFU_CHAIN,
-                             &any_hoist) ||
+   if (!simulate_shader_licm(shader, AGX_ISA_ENCODING_AGX3C, budget, false,
+                             LICM_SPEC_SFU_CHAIN, &any_hoist) ||
        !any_hoist)
       return false;
 
@@ -1729,8 +1741,8 @@ agx_nir_opt_licm_direct_const_loads(nir_shader *shader, unsigned budget)
       return false;
 
    bool any_hoist = false;
-   if (!simulate_shader_licm(shader, budget, false, LICM_SPEC_CONST_LOAD_CHAIN,
-                             &any_hoist) ||
+   if (!simulate_shader_licm(shader, AGX_ISA_ENCODING_AGX3C, budget, false,
+                             LICM_SPEC_CONST_LOAD_CHAIN, &any_hoist) ||
        !any_hoist)
       return false;
 
@@ -1741,8 +1753,8 @@ bool
 agx_nir_opt_licm_agx2_integer(nir_shader *shader, unsigned budget)
 {
    bool any_hoist = false;
-   if (!simulate_shader_licm(shader, budget, false, LICM_SPEC_AGX2_INTEGER,
-                             &any_hoist) || !any_hoist)
+   if (!simulate_shader_licm(shader, AGX_ISA_ENCODING_AGX2, budget, false,
+                             LICM_SPEC_AGX2_INTEGER, &any_hoist) || !any_hoist)
       return false;
 
    return nir_opt_licm(shader, agx2_integer_licm_filter);
@@ -1769,6 +1781,9 @@ sink_instr_is_pure(const nir_instr *instr)
       }
    }
    case nir_instr_type_intrinsic: {
+      /* Strict pure allowlist: rejects derivatives (ddx/ddy), discard/demote,
+       * tilebuffer/fbfetch/interlock, interpolated loads, and all memory or
+       * subgroup ops so sinking is safe on both compute and fragment stages. */
       const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       switch (intr->intrinsic) {
       case nir_intrinsic_load_local_invocation_id:
@@ -1940,7 +1955,8 @@ cf_list_has_high_peak_loop(struct exec_list *list, const unsigned *block_peaks,
  * registers across the loop body.
  */
 bool
-agx_nir_opt_sink_past_loops(nir_shader *shader)
+agx_nir_opt_sink_past_loops_for_encoding(nir_shader *shader,
+                                         enum agx_isa_encoding encoding)
 {
    bool progress = false;
 
@@ -1960,13 +1976,14 @@ agx_nir_opt_sink_past_loops(nir_shader *shader)
          impl->ssa_alloc <= 4096 ? stack_live
                                  : BITSET_RZALLOC(mem_ctx, impl->ssa_alloc);
       struct licm_estimate est = {
-         .encoding = AGX_ISA_ENCODING_AGX3C,
+         .encoding = encoding,
          .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
          .mem_ctx = mem_ctx,
          .live = est_live,
          .ssa_alloc = impl->ssa_alloc,
       };
-      unsigned file_limit = 256;
+      unsigned file_limit =
+         encoding == AGX_ISA_ENCODING_AGX3B ? AGX3B_NUM_REGS : 256u;
       scan_shader_ra_props(&est, impl, &file_limit);
 
       unsigned *block_peaks = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
@@ -2113,4 +2130,11 @@ agx_nir_opt_sink_past_loops(nir_shader *shader)
    }
 
    return progress;
+}
+
+bool
+agx_nir_opt_sink_past_loops(nir_shader *shader)
+{
+   return agx_nir_opt_sink_past_loops_for_encoding(shader,
+                                                   AGX_ISA_ENCODING_AGX3B);
 }

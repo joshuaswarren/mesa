@@ -1029,10 +1029,9 @@ build_near_tier_loop_compute(nir_builder *b, unsigned nr_live, bool with_tex)
 
 TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLiftsOccupancyTierOnAgx3b)
 {
-   /* A non-spilling texture-sampling compute shader on AGX3B that lands just
-    * above an occupancy step (<= 16 halves) retries under remat_cap to reach
-    * the next occupancy tier with zero scratch. A plain buffer-only compute
-    * shader with the same register demand keeps its first schedule. */
+   /* Non-spilling AGX3B compute shaders that land within 16 halves of the next
+    * occupancy tier retry under remat_cap to reach that tier with zero scratch
+    * (and zero extra memory loads for buffer-only kernels). */
    auto compile = [](unsigned nr_live, bool with_tex,
                      struct agx_shader_info *info_out) {
       nir_builder b = nir_builder_init_simple_shader(
@@ -1065,7 +1064,10 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLiftsOccupancyTierOnAgx3b)
    struct agx_shader_info buf_info = {};
    ASSERT_TRUE(compile(41, false, &buf_info));
    EXPECT_EQ(buf_info.stats.texture_operations, 0u);
-   EXPECT_GT(buf_info.nr_gprs, 112u);
+   EXPECT_EQ(buf_info.stats.spills, 0u);
+   EXPECT_EQ(buf_info.stats.fills, 0u);
+   EXPECT_EQ(buf_info.scratch_size, 0u);
+   EXPECT_LE(buf_info.nr_gprs, 112u);
 }
 
 TEST_F(Agx3bComputeOccupancySchedule, FragmentLiftsOccupancyTierOnAgx3b)

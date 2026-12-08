@@ -37,6 +37,12 @@ extern "C" {
  */
 #define AGX_M5_RT_REGISTER_BUDGET 160u
 
+/* Register budget, in halves, of AGX3B (G17P) compute kernels that use native
+ * ray traversal: 144 halves admits 704 resident threads/core (vs 512 at 192
+ * halves, +37.5% resident waves) to hide BVH traversal latency.
+ */
+#define AGX_AGX3B_RT_REGISTER_BUDGET 144u
+
 /* u0-u255 inclusive, as pairs of 16-bits */
 #define AGX_NUM_UNIFORMS (512)
 
@@ -1370,12 +1376,20 @@ bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
 /* Whether an M5 main-program FADD/FMUL/FFMA is a native uniform-operand form
  * (agx3_uniform_float_encode). */
 bool agx3_m5_float_native_uniform(const agx_context *ctx, const agx_instr *I);
+bool agx3_float_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 /* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
  * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode). */
 bool agx3_m5_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
                                    unsigned s, unsigned uniform,
                                    enum agx_size size);
+
+/* Whether replacing source s of an AGX3B main-program float ALU op with
+ * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode /
+ * agx3_uniform_half_encode). */
+bool agx3b_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
+                                 unsigned s, unsigned uniform,
+                                 enum agx_size size);
 
 /* Whether an M5 main-program 32-bit ICMPSEL is a native uniform-operand form
  * (agx3_isel_encode). */

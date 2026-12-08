@@ -653,7 +653,7 @@ TEST(M5ByteToFloat, NarrowDequantF16Chain)
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, -8.0f, true, true, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, -32.0f, false, true, false},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, -8.5f, true, false, false},
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, -8.0f, true, false, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, -8.0f, true, true, true},
    };
 
    for (auto c : cases) {

@@ -386,6 +386,35 @@ test_local_bounds_and_operand_guards(void)
    }
 }
 
+static void
+test_agx3b_high_uniform_device_bases(void)
+{
+   uint8_t out[AGX3_ATOMIC_MAX_LENGTH];
+   uint8_t len = 0;
+   static const uint16_t valid_bases[] = {0, 252, 256, 384, 508};
+   for (size_t i = 0; i < sizeof(valid_bases) / sizeof(valid_bases[0]); ++i) {
+      struct agx3_device_atomic_desc d =
+         valid_device_desc(AGX_ISA_ENCODING_AGX3B);
+      d.base_kind = AGX3_ATOMIC_BASE_UNIFORM;
+      d.base = valid_bases[i];
+      assert(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3B, &d, out, &len));
+      assert(len == 14);
+      /* agx3b_tables.txt group 9: 46[2+7]>2.8 */
+      const uint16_t word2 = (uint16_t)out[4] | ((uint16_t)out[5] << 8);
+      const uint16_t encoded_base = ((word2 >> 8) & 0x7fu) << 2;
+      assert(encoded_base == valid_bases[i]);
+   }
+
+   static const uint16_t invalid_bases[] = {2, 254, 258, 510, 512};
+   for (size_t i = 0; i < sizeof(invalid_bases) / sizeof(invalid_bases[0]); ++i) {
+      struct agx3_device_atomic_desc d =
+         valid_device_desc(AGX_ISA_ENCODING_AGX3B);
+      d.base_kind = AGX3_ATOMIC_BASE_UNIFORM;
+      d.base = invalid_bases[i];
+      assert(!agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3B, &d, out, &len));
+   }
+}
+
 int
 main(void)
 {
@@ -393,6 +422,7 @@ main(void)
    test_input_output_aliasing();
    test_device_bounds_and_operand_guards();
    test_local_bounds_and_operand_guards();
+   test_agx3b_high_uniform_device_bases();
    printf("PASS: test-agx3-atomic-core\n");
    return 0;
 }
