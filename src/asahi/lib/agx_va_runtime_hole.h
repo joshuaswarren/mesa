@@ -6,6 +6,7 @@
 #pragma once
 
 #include "agx_chip.h"
+#include "util/macros.h"
 #include "util/vma.h"
 
 #include <stdbool.h>
@@ -165,6 +166,16 @@ bool agx_va_overlaps_runtime_graph_hole(enum agx_chip chip, uint64_t addr,
                                         uint64_t size);
 
 bool agx_g17p_vdm_alias_heap_init(struct util_vma_heap *heap);
+#define AGX_CAPTURE_REPLAY_HEAP_ALIGN (UINT64_C(1) << 30)
+
+/* The VA a capture/replay heap takes out of a user heap of user_size. */
+static inline uint64_t
+agx_capture_replay_heap_size(uint64_t user_size)
+{
+   return MIN2(user_size / 8, UINT64_C(64) << 30) &
+          ~(AGX_CAPTURE_REPLAY_HEAP_ALIGN - 1);
+}
+
 bool agx_capture_replay_heap_init(struct util_vma_heap *main_heap,
                                   struct util_vma_heap *replay_heap,
                                   uint64_t user_size);

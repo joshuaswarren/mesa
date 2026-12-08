@@ -94,9 +94,8 @@ agx_capture_replay_heap_init(struct util_vma_heap *main_heap,
                              struct util_vma_heap *replay_heap,
                              uint64_t user_size)
 {
-   const uint64_t alignment = UINT64_C(1) << 30;
-   const uint64_t size = MIN2(user_size / 8, UINT64_C(64) << 30) &
-                         ~(alignment - 1);
+   const uint64_t alignment = AGX_CAPTURE_REPLAY_HEAP_ALIGN;
+   const uint64_t size = agx_capture_replay_heap_size(user_size);
    if (!main_heap || !replay_heap || main_heap == replay_heap || size == 0)
       return false;
 

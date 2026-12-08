@@ -1209,6 +1209,14 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->vk.enabled_features.pipelineRobustness = false;
    }
 
+   /* Reserve the capture/replay VA subheap only when the device enables a
+    * feature that allocates from it (buffer device address or descriptor
+    * buffer capture/replay). */
+   dev->dev.reserve_capture_replay =
+      dev->vk.enabled_features.bufferDeviceAddressCaptureReplay ||
+      dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT ||
+      dev->vk.enabled_features.descriptorBufferCaptureReplay;
+
    /* All BOs use the single UMA heap. Cached BOs remain pinned after
     * vkFreeMemory, so include their bytes across every logical device. */
    assert(pdev->mem_heap_count == 1);

@@ -623,9 +623,17 @@ test_g17p_vdm_payload_context_address(void)
 static void
 test_capture_replay_region_isolated_even_when_full(void)
 {
+   /* Sizing boundaries: < 8 GiB rounds to 0, 128 GiB -> 16 GiB, > 512 GiB caps
+    * at 64 GiB, and non-multiple-of-8-GiB rounds down to 1 GiB. */
+   assert(agx_capture_replay_heap_size(UINT64_C(7) << 30) == 0);
+   assert(agx_capture_replay_heap_size(UINT64_C(15) << 30) == (UINT64_C(1) << 30));
+   assert(agx_capture_replay_heap_size(UINT64_C(128) << 30) == (UINT64_C(16) << 30));
+   assert(agx_capture_replay_heap_size(UINT64_C(1024) << 30) == (UINT64_C(64) << 30));
+
    const uint64_t user_start = UINT64_C(0x4000000000);
    const uint64_t user_size = UINT64_C(0x2000000000);
-   const uint64_t replay_size = user_size / 8;
+   const uint64_t replay_size = agx_capture_replay_heap_size(user_size);
+   assert(replay_size == user_size / 8);
    struct util_vma_heap main_heap, replay_heap;
    util_vma_heap_init(&main_heap, user_start, user_size);
    assert(agx_capture_replay_heap_init(&main_heap, &replay_heap, user_size));

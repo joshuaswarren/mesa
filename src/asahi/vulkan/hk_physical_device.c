@@ -13,6 +13,7 @@
 #include "asahi/lib/agx_chip_caps.h"
 #include "asahi/lib/agx_device.h"
 #include "asahi/lib/agx_nir_lower_vbo.h"
+#include "asahi/lib/agx_va_runtime_hole.h"
 #include "util/disk_cache.h"
 #include "util/hex.h"
 #include "util/mesa-blake3.h"
@@ -1185,11 +1186,18 @@ static uint64_t
 hk_sparse_address_space_size(const struct agx_device *dev)
 {
    /* Sparse buffers come out of main_heap, never extra_heap: report what is
-    * free there after the fixed reservations and the capture/replay heap.
+    * free there after the fixed reservations and the capture/replay heap
+    * (which the physical device no longer reserves on its own open, so
+    * subtract its worst-case reservation here for devices that enable it).
     * M5's SPTM scratch-fill budget caps each device lower still
     * (hk_reserve_sparse_scratch()).
     */
-   uint64_t size = dev->main_heap.free_size;
+   const uint64_t replay =
+      (!dev->is_virtio && !dev->replay_heap_initialized)
+         ? agx_capture_replay_heap_size(dev->main_heap_size)
+         : 0;
+   uint64_t size =
+      dev->main_heap.free_size > replay ? dev->main_heap.free_size - replay : 0;
    if (agx_chip_g17_m5(dev->chip))
       size = MIN2(size, HK_M5_SPARSE_ADDR_SPACE_SIZE);
    return size;

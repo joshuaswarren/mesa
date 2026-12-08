@@ -1565,18 +1565,23 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * capture and replay, on every chip that uses the common allocator: on
     * G13/G14 too, a captured address freed by the application is otherwise
     * handed to the next ordinary allocation, and replaying it fails.
-    * Reserve after all fixed firmware/alias holes; virtio owns its VA. */
-   if (!dev->is_virtio) {
+    * Reserve only when the caller enabled capture/replay (GL and ordinary
+    * Vulkan devices keep that VA in main_heap), after all fixed
+    * firmware/alias holes; virtio owns its VA. */
+   if (dev->reserve_capture_replay && !dev->is_virtio) {
       dev->replay_heap_initialized = agx_capture_replay_heap_init(
          &dev->main_heap, &dev->replay_heap, user_size);
       if (!dev->replay_heap_initialized) {
          fprintf(stderr, "Failed to reserve capture/replay GPU VA\n");
          goto fail;
       }
+   }
 
-      /* Ordinary non-sparse BOs do not bind a +sparse_ro_offset shadow, so
-       * expose the remaining user VA outside [user_start, user_start + 2 *
-       * user_size) as an overflow heap once main_heap is exhausted. */
+   /* Ordinary non-sparse BOs do not bind a +sparse_ro_offset shadow, so
+    * expose the remaining user VA outside [user_start, user_start + 2 *
+    * user_size) as an overflow heap once main_heap is exhausted. Every
+    * device has it, with or without capture/replay. */
+   if (!dev->is_virtio) {
       dev->extra_heap_initialized = agx_extra_user_heap_init(
          dev->chip, &dev->extra_heap, raw_user_start, user_limit, user_start,
          user_size);
