@@ -191,6 +191,65 @@ main(void)
 
       printf("%s mesh spill: ok\n", name);
    }
+   /* G17P SIMD0 epilogue passes (cull, clip_m1_1, line_bias, unweld,
+    * primitive_lv, primitive_stride_B) write threadgroup memory read by
+    * subsequent UVB exports outside the subgroup; verify that a
+    * subgroup-execution / workgroup-memory shared fence follows the last
+    * epilogue store_shared before allocate_mesh_uvb_agx exactly when such a
+    * pass runs. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_shader *s = mesh_shader(0, 1, 64, 64);
+      if (mode == 1) {
+         nir_function_impl *impl = nir_shader_get_entrypoint(s);
+         nir_builder b = nir_builder_at(nir_after_impl(impl));
+         nir_def *lane = nir_load_local_invocation_index(&b);
+         s->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
+         s->info.per_primitive_outputs |= VARYING_BIT_PRIMITIVE_ID;
+         nir_store_per_primitive_output(&b, lane, lane, nir_imm_int(&b, 0),
+            .write_mask = 1, .component = 0, .src_type = nir_type_uint32,
+            .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_ID,
+                             .num_slots = 1});
+      }
+      struct agx_m5_mesh_varyings varyings;
+      assert(agx_gen1_mesh_gather_varyings(s, &varyings));
+      if (mode == 1)
+         assert(varyings.primitive_stride_B > 0);
+      if (mode == 2)
+         varyings.clip_m1_1 = true;
+      assert(agx_nir_lower_gen1_mesh(s, &varyings));
+
+      bool seen_alloc = false;
+      bool fenced_since_store = false;
+      bool seen_tg_fence = false;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(in, block) {
+               if (seen_alloc || in->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *i = nir_instr_as_intrinsic(in);
+               if (i->intrinsic == nir_intrinsic_allocate_mesh_uvb_agx) {
+                  seen_alloc = true;
+               } else if (i->intrinsic == nir_intrinsic_store_shared) {
+                  fenced_since_store = false;
+               } else if (i->intrinsic == nir_intrinsic_barrier &&
+                          nir_intrinsic_execution_scope(i) == SCOPE_SUBGROUP &&
+                          nir_intrinsic_memory_scope(i) == SCOPE_WORKGROUP &&
+                          (nir_intrinsic_memory_modes(i) & nir_var_mem_shared)) {
+                  fenced_since_store = true;
+                  seen_tg_fence = true;
+               }
+            }
+         }
+      }
+      assert(seen_alloc);
+      if (mode == 0) {
+         assert(!seen_tg_fence);
+      } else {
+         assert(seen_tg_fence && fenced_since_store);
+      }
+      ralloc_free(s);
+   }
+   printf("G17P epilogue TGSM fence: ok\n");
    glsl_type_singleton_decref();
    return 0;
 }
