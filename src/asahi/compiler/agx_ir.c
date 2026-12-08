@@ -72,6 +72,11 @@ agx_reconverged_mrt_tail(agx_context *ctx)
       return NULL;
 
    bool tile = false, stop = false, early_wait = false, early_tested = false;
+   /* On AGX3B single-sample fragments, a hoisted depth write may complete its
+    * class-1 transaction (WAIT_PIX(1) -> ZS_EMIT_AGX3(z) -> SIGNAL_PIX(1)) in
+    * the entry block before any control flow, memory writes, or colour tile
+    * ops: 1 waited, 2 depth emitted, 3 released. */
+   unsigned early_zs = 0;
    agx_foreach_block(ctx, block) {
       /* A unique CFG exit means every normally terminating path reaches
        * the reconverged tail, even when the prefix contains a loop.
@@ -88,16 +93,36 @@ agx_reconverged_mrt_tail(agx_context *ctx)
             break;
          case AGX_OPCODE_WAIT_PIX:
             if (I->writeout == 1) {
-               /* Force-early tests begin class 1 in the prefix and the
-                * following mask update retains it. Colour ordering does
-                * not move or otherwise alter that transaction. */
-               if (block != agx_start_block(ctx) || tile || early_wait ||
-                   !ctx->nir->info.fs.early_fragment_tests)
-                  return NULL;
-               early_wait = true;
+               if (ctx->nir->info.fs.early_fragment_tests) {
+                  /* Force-early tests begin class 1 in the prefix and the
+                   * following mask update retains it. Colour ordering does
+                   * not move or otherwise alter that transaction. */
+                  if (block != agx_start_block(ctx) || tile || early_wait)
+                     return NULL;
+                  early_wait = true;
+               } else {
+                  if (block != agx_start_block(ctx) || tile || early_wait ||
+                      early_tested || early_zs != 0 || multisample_epilog ||
+                      ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+                     return NULL;
+                  early_zs = 1;
+               }
             } else if (block != tail) {
                return NULL;
             }
+            break;
+         case AGX_OPCODE_ZS_EMIT_AGX3:
+            if (block != agx_start_block(ctx) || tile || early_zs != 1 ||
+                I->zs != 1)
+               return NULL;
+            early_zs = 2;
+            break;
+         case AGX_OPCODE_SIGNAL_PIX:
+            if (block != agx_start_block(ctx) || tile || early_zs != 2 ||
+                I->writeout != 1)
+               return NULL;
+            early_zs = 3;
+            early_tested = true;
             break;
          case AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3:
          case AGX_OPCODE_PUBLISH_TEXTURE_AGX3:
@@ -150,7 +175,7 @@ agx_reconverged_mrt_tail(agx_context *ctx)
          case AGX_OPCODE_JMP_EXEC_ANY:
          case AGX_OPCODE_JMP_EXEC_NONE:
          case AGX_OPCODE_JMP_EXEC_NONE_AFTER:
-            if (block == tail)
+            if (block == tail || early_zs == 1 || early_zs == 2)
                return NULL;
             break;
          default:
@@ -163,5 +188,7 @@ agx_reconverged_mrt_tail(agx_context *ctx)
          }
       }
    }
-   return tile && stop && !early_wait ? tail : NULL;
+   return tile && stop && !early_wait && (early_zs == 0 || early_zs == 3)
+             ? tail
+             : NULL;
 }

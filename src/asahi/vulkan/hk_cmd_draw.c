@@ -10447,6 +10447,299 @@ hk_uniform_blend_part(const struct hk_shader *shader,
 }
 
 static bool
+hk_early_zs_allow_mem(void)
+{
+   static int env_allow_mem = -1;
+   int v = p_atomic_read_relaxed(&env_allow_mem);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("AURORA_EARLY_ZS_ALLOW_MEM", false) ? 1 : 0;
+      p_atomic_set(&env_allow_mem, v);
+   }
+   return v != 0;
+}
+
+static bool
+hk_early_zs_debug(void)
+{
+   static int env_debug = -1;
+   int v = p_atomic_read_relaxed(&env_debug);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("AURORA_EARLY_ZS_DEBUG", false) ? 1 : 0;
+      p_atomic_set(&env_debug, v);
+   }
+   return v != 0;
+}
+
+static bool
+hk_early_zs_slice_instr_ok(const nir_instr *instr, unsigned *tex_count,
+                           const char **reject_why)
+{
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+   case nir_instr_type_alu:
+      return true;
+   case nir_instr_type_tex: {
+      const nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (tex->is_sparse || tex->op == nir_texop_samples_identical) {
+         *reject_why = "tex_sparse_or_samples";
+         return false;
+      }
+      if (++(*tex_count) > 4) {
+         *reject_why = "too_many_tex";
+         return false;
+      }
+      return true;
+   }
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_frag_coord:
+      case nir_intrinsic_load_frag_coord_z:
+      case nir_intrinsic_load_frag_coord_w:
+      case nir_intrinsic_load_pixel_coord:
+      case nir_intrinsic_load_barycentric_pixel:
+      case nir_intrinsic_load_barycentric_centroid:
+      case nir_intrinsic_load_barycentric_sample:
+      case nir_intrinsic_load_barycentric_at_offset:
+      case nir_intrinsic_load_barycentric_at_sample:
+      case nir_intrinsic_load_interpolated_input:
+      case nir_intrinsic_load_coefficients_agx:
+      case nir_intrinsic_load_input:
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_vulkan_descriptor:
+      case nir_intrinsic_vulkan_resource_index:
+      case nir_intrinsic_load_front_face:
+      case nir_intrinsic_load_back_face_agx:
+      case nir_intrinsic_load_sample_pos:
+      case nir_intrinsic_load_samples_log2_agx:
+      case nir_intrinsic_load_root_agx:
+      case nir_intrinsic_load_sysval_agx:
+         return true;
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_constant_agx:
+         if (nir_intrinsic_access(intr) & ACCESS_VOLATILE) {
+            *reject_why = "volatile_const_load";
+            return false;
+         }
+         return true;
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_load_agx:
+      case nir_intrinsic_load_global_predicated_agx:
+         if ((nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE) &&
+             !(nir_intrinsic_access(intr) & ACCESS_VOLATILE))
+            return true;
+         *reject_why = nir_intrinsic_infos[intr->intrinsic].name;
+         return false;
+      default:
+         *reject_why = nir_intrinsic_infos[intr->intrinsic].name;
+         return false;
+      }
+   }
+   default:
+      *reject_why = "non_alu_instr";
+      return false;
+   }
+}
+
+struct hk_early_zs_src_ctx {
+   nir_function_impl *impl;
+   BITSET_WORD *in_slice;
+   nir_instr **worklist;
+   unsigned *wl_count;
+   unsigned *slice_count;
+   unsigned *tex_count;
+   const char **reject_why;
+   bool ok;
+};
+
+static bool
+hk_early_zs_visit_src(nir_src *src, void *state)
+{
+   struct hk_early_zs_src_ctx *ctx = state;
+   if (!ctx->ok)
+      return false;
+   nir_instr *def = nir_def_instr(src->ssa);
+   if (def->block->cf_node.parent != &ctx->impl->cf_node) {
+      *ctx->reject_why = "nested_cf_dep";
+      ctx->ok = false;
+      return false;
+   }
+   const unsigned idx = src->ssa->index;
+   if (BITSET_TEST(ctx->in_slice, idx))
+      return true;
+   if (*ctx->slice_count >= 256) {
+      *ctx->reject_why = "slice_gt_256";
+      ctx->ok = false;
+      return false;
+   }
+   if (!hk_early_zs_slice_instr_ok(def, ctx->tex_count, ctx->reject_why)) {
+      ctx->ok = false;
+      return false;
+   }
+   BITSET_SET(ctx->in_slice, idx);
+   ctx->worklist[(*ctx->wl_count)++] = def;
+   (*ctx->slice_count)++;
+   return true;
+}
+
+static bool
+hk_g17p_hoist_early_depth_write(nir_shader *nir, unsigned *out_slice,
+                                unsigned *out_total, unsigned *out_tex,
+                                const char **out_skip_why)
+{
+   *out_slice = 0;
+   *out_total = 0;
+   *out_tex = 0;
+   *out_skip_why = NULL;
+
+   if (nir->info.stage != MESA_SHADER_FRAGMENT ||
+       nir->info.fs.uses_discard || nir->info.fs.early_fragment_tests ||
+       nir->info.fs.uses_sample_shading ||
+       (nir->info.outputs_written &
+        (BITFIELD64_BIT(FRAG_RESULT_STENCIL) |
+         BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))) {
+      *out_skip_why = "shader_flags";
+      return false;
+   }
+
+   const bool allow_mem = hk_early_zs_allow_mem();
+   if (nir->info.writes_memory && !allow_mem) {
+      *out_skip_why = "writes_memory";
+      return false;
+   }
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_intrinsic_instr *zs = NULL;
+   unsigned total_instrs = 0;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         total_instrs++;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_zs_agx) {
+            if (zs || nir_intrinsic_base(intr) != 1 ||
+                !nir_src_is_const(intr->src[0]) ||
+                nir_src_as_uint(intr->src[0]) != 0xff ||
+                block->cf_node.parent != &impl->cf_node) {
+               *out_skip_why = "zs_shape";
+               return false;
+            }
+            zs = intr;
+            continue;
+         }
+         switch (intr->intrinsic) {
+         case nir_intrinsic_ddx:
+         case nir_intrinsic_ddy:
+         case nir_intrinsic_ddx_coarse:
+         case nir_intrinsic_ddy_coarse:
+         case nir_intrinsic_ddx_fine:
+         case nir_intrinsic_ddy_fine:
+            break;
+         case nir_intrinsic_load_active_subgroup_invocation_agx:
+         case nir_intrinsic_load_active_subgroup_count_agx:
+         case nir_intrinsic_quad_ballot_agx:
+            *out_skip_why = "agx_subgroup";
+            return false;
+         case nir_intrinsic_is_helper_invocation:
+         case nir_intrinsic_load_helper_invocation:
+            if (!allow_mem) {
+               *out_skip_why = "helper_invocation";
+               return false;
+            }
+            break;
+         default:
+            if (nir_intrinsic_infos[intr->intrinsic].flags &
+                (NIR_INTRINSIC_SUBGROUP | NIR_INTRINSIC_QUADGROUP)) {
+               *out_skip_why = "subgroup";
+               return false;
+            }
+            break;
+         }
+      }
+   }
+
+   *out_total = total_instrs;
+   if (!zs) {
+      *out_skip_why = "no_store_zs";
+      return false;
+   }
+
+   nir_index_ssa_defs(impl);
+   BITSET_WORD *in_slice =
+      calloc(BITSET_WORDS(impl->ssa_alloc), sizeof(BITSET_WORD));
+   nir_instr *worklist[256];
+   if (!in_slice) {
+      *out_skip_why = "oom";
+      return false;
+   }
+
+   unsigned wl_count = 0, slice_count = 0, tex_count = 0;
+   const char *reject_why = NULL;
+   struct hk_early_zs_src_ctx ctx = {
+      .impl = impl,
+      .in_slice = in_slice,
+      .worklist = worklist,
+      .wl_count = &wl_count,
+      .slice_count = &slice_count,
+      .tex_count = &tex_count,
+      .reject_why = &reject_why,
+      .ok = true,
+   };
+
+   hk_early_zs_visit_src(&zs->src[0], &ctx);
+   hk_early_zs_visit_src(&zs->src[1], &ctx);
+   hk_early_zs_visit_src(&zs->src[2], &ctx);
+
+   for (unsigned i = 0; i < wl_count && ctx.ok; ++i)
+      nir_foreach_src(worklist[i], hk_early_zs_visit_src, &ctx);
+
+   *out_slice = slice_count;
+   *out_tex = tex_count;
+   if (!ctx.ok) {
+      *out_skip_why = reject_why ? reject_why : "slice_rejected";
+      free(in_slice);
+      return false;
+   }
+   if (total_instrs <= slice_count + 32) {
+      *out_skip_why = "too_small";
+      free(in_slice);
+      return false;
+   }
+
+   nir_block *first_block = nir_start_block(impl);
+   nir_instr *prev = NULL;
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type != nir_cf_node_block)
+         continue;
+      nir_block *block = nir_cf_node_as_block(node);
+      nir_foreach_instr_safe(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (def && BITSET_TEST(in_slice, def->index)) {
+            if (!prev) {
+               nir_cursor c = nir_before_block_after_phis(first_block);
+               if (!(c.option == nir_cursor_before_instr && c.instr == instr))
+                  nir_instr_move(c, instr);
+            } else {
+               nir_instr_move(nir_after_instr(prev), instr);
+            }
+            prev = instr;
+         }
+      }
+   }
+   nir_instr_move(prev ? nir_after_instr(prev)
+                       : nir_before_block_after_phis(first_block),
+                  &zs->instr);
+   free(in_slice);
+   nir_progress(true, impl, nir_metadata_control_flow);
+   return true;
+}
+
+static bool
 hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
                       const struct agx_fs_epilog_key *ekey,
                       const BITSET_WORD *partitions, cache_key out)
@@ -10460,8 +10753,10 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
       memcpy(parts, partitions, sizeof(parts));
 
    /* Bumped when the admission changes: refusals are cached as well. */
-   const char magic[8] = "hkmono8";
-   const uint8_t preopt_flag = shader->g17p_mono_preoptimized ? 1 : 0;
+   const char magic[8] = "hkmonoA";
+   const uint8_t preopt_flag =
+      (shader->g17p_mono_preoptimized ? 1 : 0) |
+      (hk_early_zs_allow_mem() ? 2 : 0);
    const size_t rodata_size =
       shader->b.binary ? shader->b.info.rodata.size_16 * 2 : 0;
    const size_t size = sizeof(magic) + sizeof(preopt_flag) +
@@ -10782,6 +11077,16 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
    }
+   bool early_z_candidate = false, early_z_hoisted = false;
+   unsigned early_z_slice = 0, early_z_total = 0, early_z_tex = 0;
+   const char *early_z_skip_why = NULL;
+   if (agx_chip_native_agx3(dev->dev.chip) && !inline_samples &&
+       !uniform_blend && samples == 1 && !ekey->blend.alpha_to_coverage &&
+       ekey->link.write_z && !ekey->link.write_s) {
+      early_z_candidate = true;
+      early_z_hoisted = hk_g17p_hoist_early_depth_write(
+         nir, &early_z_slice, &early_z_total, &early_z_tex, &early_z_skip_why);
+   }
    if (inline_samples) {
       struct agx_g17p_colour_layout layout;
       agx_g17p_colour_layout_init(&layout, ekey->link.loc_written,
@@ -10882,6 +11187,17 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       without = NULL;
       key.no_preamble = shader->g17p_mono_key.no_preamble;
       key.g17p_native_uniforms = shader->g17p_mono_key.g17p_native_uniforms;
+   }
+   if (early_z_candidate && hk_early_zs_debug()) {
+      fprintf(stderr,
+              "AURORA_EARLY_ZS: hoisted=%u slice=%u/%u tex=%u skip=%s "
+              "mono=%s backend_refusal=%s\n",
+              early_z_hoisted, early_z_slice, early_z_total, early_z_tex,
+              early_z_skip_why ? early_z_skip_why : "none",
+              why ? why : "OK",
+              why && !strcmp(why, "backend refused the monolithic program")
+                 ? (agx_last_compile_refusal() ? agx_last_compile_refusal() : "null")
+                 : "none");
    }
    if (why)
       HK_MONO_REFUSE(why);
@@ -15049,6 +15365,7 @@ hk_g17p_fs_may_read_only_early_reject(const struct hk_device *dev,
    return agx_chip_native_or_m5(dev->dev.chip) && fs &&
           fs->b.info.writes_sample_mask && !fs->info.fs.static_tests &&
           !fs->b.info.early_fragment_tests && !fs->info.fs.writes_memory &&
+          fs->b.info.depth_layout == FRAG_DEPTH_LAYOUT_UNCHANGED &&
           !fs->info.fs.epilog_key.write_z && !fs->info.fs.epilog_key.write_s;
 }
 

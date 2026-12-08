@@ -16557,6 +16557,13 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
             }
             loads[load_count++] = I;
             break;
+         case AGX_OPCODE_ATOMIC:
+         case AGX_OPCODE_DEVICE_STORE:
+            if (tail || depth_ops != 3 || colour_started ||
+                multisample_stores ||
+                ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+               return false;
+            break;
          case AGX_OPCODE_STOP:
             if (stop)
                return false;
