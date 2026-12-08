@@ -1183,6 +1183,20 @@ agx_chip_has_packed_ycbcr(enum agx_chip chip)
    return agx_chip_native_or_m5(chip);
 }
 
+/* Whether Borealis exposes VK_KHR_maintenance7
+ * separateDepthStencilAttachmentAccess. Combined depth/stencil formats
+ * (D16_UNORM_S8_UINT, D32_SFLOAT_S8_UINT) are always split into independent
+ * depth and stencil planes (hk_split_depth_stencil()), and native AGX3
+ * (G15/G16/G17P) and M5 (G17G/G17S/G17C/G17D) elide ZLS stores on untouched
+ * and read-only aspects independently across all streams of a pass. AGX2
+ * still forces z_store/s_store in hk_pack_zls_control(), and AGX3D (G18G)
+ * stays off until qualified on its hardware. */
+static inline bool
+agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip);
+}
+
 /* Whether Borealis exposes VK_EXT_primitive_topology_list_restart's
  * primitiveTopologyPatchListRestart via libagx_unroll_restart_patches before
  * software tessellation. Qualified on native AGX3 (G15/G16/G17P); AGX2 and

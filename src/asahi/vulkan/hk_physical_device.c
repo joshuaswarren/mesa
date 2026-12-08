@@ -1782,7 +1782,8 @@ hk_get_device_properties(const struct agx_device *dev,
 
       /* VK_KHR_maintenance7 */
       .robustFragmentShadingRateAttachmentAccess = false,
-      .separateDepthStencilAttachmentAccess = false, /* TODO */
+      .separateDepthStencilAttachmentAccess =
+         agx_chip_has_separate_ds_attachment_access(dev->chip),
       .maxDescriptorSetTotalUniformBuffersDynamic = HK_MAX_DYNAMIC_BUFFERS / 2,
       .maxDescriptorSetTotalStorageBuffersDynamic = HK_MAX_DYNAMIC_BUFFERS / 2,
       .maxDescriptorSetTotalBuffersDynamic = HK_MAX_DYNAMIC_BUFFERS,
