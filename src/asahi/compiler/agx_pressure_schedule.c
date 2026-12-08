@@ -3262,28 +3262,13 @@ agx_ilp_effective_register_budget(agx_context *ctx)
          return MIN2(budget, AGX_AGX3B_RT_REGISTER_BUDGET);
    }
 
-   unsigned sampled_cap = 0;
-   unsigned level = ctx->sampled_cap_level;
-   if (level == AGX_SAMPLED_CAP_TIGHT) {
-      sampled_cap = agx_sampled_compute_register_cap_tight(&ctx->key->dev);
-      if (!sampled_cap)
-         level = AGX_SAMPLED_CAP_LOOSE;
-   }
-   if (level == AGX_SAMPLED_CAP_LOOSE)
-      sampled_cap = agx_sampled_compute_register_cap(&ctx->key->dev);
-
-   if (sampled_cap && !ctx->ra_budget_cut && level < AGX_SAMPLED_CAP_OFF &&
-       ctx->key->has_scratch && ctx->key->optional_spills &&
-       !(ctx->out && ctx->out->uses_ray_traversal) && sampled_cap < budget) {
-      unsigned samples = 0;
-      agx_foreach_instr_global(ctx, I) {
-         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
-             I->op == AGX_OPCODE_TEXTURE_LOAD) {
-            if (++samples >= 4)
-               return sampled_cap;
-         }
-      }
-   }
+   /* Keep the ILP scheduler budget at TIGHT (144) rather than DENSE (136) so
+    * load hoisting is not prematurely throttled before RA checks if the shader
+    * fits at 136 halves. */
+   unsigned level = MAX2(ctx->sampled_cap_level, AGX_SAMPLED_CAP_TIGHT);
+   unsigned sampled_cap = agx_sampled_compute_cap_for_ctx(ctx, &level);
+   if (sampled_cap && sampled_cap < budget)
+      return sampled_cap;
 
    return budget;
 }

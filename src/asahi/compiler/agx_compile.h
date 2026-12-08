@@ -908,9 +908,10 @@ unsigned
 agx_sampled_compute_register_cap_tight(const struct agx_device_key *dev);
 
 enum agx_sampled_cap_level {
-   AGX_SAMPLED_CAP_TIGHT = 0,
-   AGX_SAMPLED_CAP_LOOSE = 1,
-   AGX_SAMPLED_CAP_OFF = 2,
+   AGX_SAMPLED_CAP_DENSE = 0,
+   AGX_SAMPLED_CAP_TIGHT = 1,
+   AGX_SAMPLED_CAP_LOOSE = 2,
+   AGX_SAMPLED_CAP_OFF = 3,
 };
 
 /* Vertex attributes a vertex prolog can hand to the main shader on this

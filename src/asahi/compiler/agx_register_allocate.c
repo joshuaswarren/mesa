@@ -4246,31 +4246,13 @@ agx_ra(agx_context *ctx)
     * moves to the next looser cap and finally compiles from the whole file
     * rather than refusing a program that fits there.
     */
-   unsigned sampled_cap = 0;
    unsigned sampled_cap_level = ctx->sampled_cap_level;
-   if (sampled_cap_level == AGX_SAMPLED_CAP_TIGHT) {
-      sampled_cap = agx_sampled_compute_register_cap_tight(&ctx->key->dev);
-      if (!sampled_cap)
-         sampled_cap_level = AGX_SAMPLED_CAP_LOOSE;
-   }
-   if (sampled_cap_level == AGX_SAMPLED_CAP_LOOSE)
-      sampled_cap = agx_sampled_compute_register_cap(&ctx->key->dev);
-   if (sampled_cap && !ctx->ra_budget_cut &&
-       sampled_cap_level < AGX_SAMPLED_CAP_OFF &&
-       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
-       !ctx->key->is_helper && ctx->key->has_scratch &&
-       ctx->key->optional_spills &&
-       !(ctx->out && ctx->out->uses_ray_traversal)) {
-      unsigned samples = 0;
-      agx_foreach_instr_global(ctx, I) {
-         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE || I->op == AGX_OPCODE_TEXTURE_LOAD)
-            samples++;
-      }
-      if (samples >= 4 && sampled_cap < max_possible_regs) {
-         max_possible_regs = sampled_cap;
-         ctx->sampled_cap_applied = true;
-         ctx->sampled_cap_applied_level = sampled_cap_level;
-      }
+   unsigned sampled_cap =
+      agx_sampled_compute_cap_for_ctx(ctx, &sampled_cap_level);
+   if (sampled_cap && sampled_cap < max_possible_regs) {
+      max_possible_regs = sampled_cap;
+      ctx->sampled_cap_applied = true;
+      ctx->sampled_cap_applied_level = sampled_cap_level;
    }
 
    if (force_spilling) {
@@ -5604,6 +5586,128 @@ cleanup:
 #define AGX_SAMPLED_CAP_MAX_SCALAR_FILLS   48u
 #define AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE 8u
 
+static uint8_t *
+agx_compute_loop_depths(const agx_context *ctx, unsigned *nr_blocks_out)
+{
+   unsigned nr_blocks = 0;
+   agx_foreach_block(ctx, block)
+      nr_blocks = MAX2(nr_blocks, block->index + 1);
+   *nr_blocks_out = nr_blocks;
+
+   uint8_t *loop_depth =
+      nr_blocks ? calloc(nr_blocks, sizeof(*loop_depth)) : NULL;
+   if (!loop_depth)
+      return NULL;
+
+   /* In structured AGX control flow each loop spans [header, last backedge].
+    * Iterate per loop header so multiple continue backedges to the same
+    * header count as a single loop nesting level. */
+   agx_foreach_block(ctx, header) {
+      if (!header->loop_header)
+         continue;
+      unsigned last = header->index;
+      bool has_backedge = false;
+      agx_foreach_predecessor(header, pred) {
+         if ((*pred)->index >= header->index) {
+            last = MAX2(last, (*pred)->index);
+            has_backedge = true;
+         }
+      }
+      if (!has_backedge)
+         continue;
+      for (unsigned i = header->index; i <= last && i < nr_blocks; ++i) {
+         if (loop_depth[i] < 4)
+            loop_depth[i]++;
+      }
+   }
+
+   return loop_depth;
+}
+
+unsigned
+agx_sampled_compute_cap_for_ctx(const agx_context *ctx, unsigned *level_inout)
+{
+   unsigned level = *level_inout;
+   if (ctx->ra_budget_cut || level >= AGX_SAMPLED_CAP_OFF ||
+       ctx->stage != MESA_SHADER_COMPUTE || ctx->is_preamble ||
+       ctx->key->is_helper || !ctx->key->has_scratch ||
+       !ctx->key->optional_spills ||
+       (ctx->out && ctx->out->uses_ray_traversal))
+      return 0;
+
+   unsigned tight_cap = 0;
+   unsigned sampled_cap = 0;
+   if (level <= AGX_SAMPLED_CAP_TIGHT) {
+      tight_cap = agx_sampled_compute_register_cap_tight(&ctx->key->dev);
+      if (!tight_cap)
+         level = AGX_SAMPLED_CAP_LOOSE;
+      else
+         sampled_cap = tight_cap;
+   }
+   if (level == AGX_SAMPLED_CAP_LOOSE)
+      sampled_cap = agx_sampled_compute_register_cap(&ctx->key->dev);
+   if (!sampled_cap)
+      return 0;
+
+   unsigned samples = 0;
+   const bool check_dense =
+      level == AGX_SAMPLED_CAP_DENSE &&
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !agx_is_g18g(&ctx->key->dev) && tight_cap == 144u;
+
+   if (check_dense) {
+      unsigned nr_blocks = 0;
+      uint8_t *loop_depth = agx_compute_loop_depths(ctx, &nr_blocks);
+      uint64_t weighted_instrs = 0;
+      uint64_t weighted_samples = 0;
+      bool needs_16_align = false;
+      agx_foreach_block(ctx, block) {
+         const unsigned depth =
+            (loop_depth && block->index < nr_blocks) ? loop_depth[block->index] : 0;
+         const uint64_t weight = UINT64_C(1) << (3u * depth);
+         agx_foreach_instr_in_block(block, I) {
+            weighted_instrs += weight;
+            agx_foreach_ssa_dest(I, d) {
+               if (agx_index_size_16(I->dest[d]) > 8)
+                  needs_16_align = true;
+            }
+            if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                I->op == AGX_OPCODE_TEXTURE_LOAD) {
+               samples++;
+               weighted_samples += weight;
+            }
+         }
+      }
+      free(loop_depth);
+      /* 136 halves is only 8-half aligned; shaders with >8-half SSA vectors
+       * (e.g. 6-component 3D textureGrad gradients) require 16-half file
+       * alignment in agx_ra() and stay on the 144-half tight tier. */
+      if (!needs_16_align && samples >= 4 &&
+          (samples >= 6 || weighted_samples > samples) &&
+          weighted_instrs <= weighted_samples * 80u) {
+         *level_inout = AGX_SAMPLED_CAP_DENSE;
+         return 136u;
+      }
+      level = AGX_SAMPLED_CAP_TIGHT;
+   } else {
+      if (level == AGX_SAMPLED_CAP_DENSE)
+         level = AGX_SAMPLED_CAP_TIGHT;
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+             I->op == AGX_OPCODE_TEXTURE_LOAD) {
+            if (++samples >= 4)
+               break;
+         }
+      }
+   }
+
+   if (samples < 4)
+      return 0;
+
+   *level_inout = level;
+   return sampled_cap;
+}
+
 bool
 agx_sampled_cap_spills_excessive(const agx_context *ctx)
 {
@@ -5616,34 +5720,7 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
       return true;
 
    unsigned nr_blocks = 0;
-   agx_foreach_block(ctx, block)
-      nr_blocks = MAX2(nr_blocks, block->index + 1);
-
-   uint8_t *loop_depth = nr_blocks ? calloc(nr_blocks, sizeof(*loop_depth))
-                                   : NULL;
-   if (loop_depth) {
-      /* In structured AGX control flow each loop spans [header, last backedge].
-       * Iterate per loop header so multiple continue backedges to the same
-       * header count as a single loop nesting level. */
-      agx_foreach_block(ctx, header) {
-         if (!header->loop_header)
-            continue;
-         unsigned last = header->index;
-         bool has_backedge = false;
-         agx_foreach_predecessor(header, pred) {
-            if ((*pred)->index >= header->index) {
-               last = MAX2(last, (*pred)->index);
-               has_backedge = true;
-            }
-         }
-         if (!has_backedge)
-            continue;
-         for (unsigned i = header->index; i <= last && i < nr_blocks; ++i) {
-            if (loop_depth[i] < 4)
-               loop_depth[i]++;
-         }
-      }
-   }
+   uint8_t *loop_depth = agx_compute_loop_depths(ctx, &nr_blocks);
 
    unsigned scalar_spills = 0;
    unsigned scalar_fills = 0;
