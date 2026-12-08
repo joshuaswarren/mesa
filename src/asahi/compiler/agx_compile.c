@@ -15417,7 +15417,8 @@ agx3_cmp_word_offset(const void *a_, const void *b_)
  */
 static bool
 agx3_merge_word_window(agx_context *ctx, agx_instr **window,
-                       const unsigned *position, unsigned n)
+                       const unsigned *position, unsigned n,
+                       bool check_occ, unsigned occ_max_demand)
 {
    const bool expanded = !ctx->key->dev.emit_agx3d;
    bool progress = false;
@@ -15498,14 +15499,39 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
                agx_channels(group[run[--run_loads]].load->dest[0]);
          }
 
-         if (run_loads > 1) {
-            unsigned earliest = run[0];
-            for (unsigned r = 1; r < run_loads; ++r) {
-               if (group[run[r]].order < group[earliest].order)
-                  earliest = run[r];
+         bool merged = false;
+         while (run_loads > 1) {
+            if (total_words == 3 && run_loads == 3) {
+               total_words -=
+                  agx_channels(group[run[--run_loads]].load->dest[0]);
+               continue;
             }
 
-            agx_instr *I = group[earliest].load;
+            /* Record the run's instructions and predecessors in forward
+             * program order so an occupancy-exceeding merge can be undone
+             * verbatim. */
+            unsigned sorted[4];
+            for (unsigned r = 0; r < run_loads; ++r)
+               sorted[r] = run[r];
+            for (unsigned r = 1; r < run_loads; ++r) {
+               unsigned key_idx = sorted[r];
+               unsigned pos = r;
+               while (pos > 0 &&
+                      group[sorted[pos - 1]].order > group[key_idx].order) {
+                  sorted[pos] = sorted[pos - 1];
+                  --pos;
+               }
+               sorted[pos] = key_idx;
+            }
+
+            agx_instr *orig_words[4];
+            struct list_head *orig_prev[4];
+            for (unsigned r = 0; r < run_loads; ++r) {
+               orig_words[r] = group[sorted[r]].load;
+               orig_prev[r] = orig_words[r]->link.prev;
+            }
+
+            agx_instr *I = orig_words[0];
             agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
             agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, total_words);
             agx_instr *load = agx_device_load_to(
@@ -15517,6 +15543,8 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
             load->scoreboard = I->scoreboard;
 
             agx_instr *split = agx_split(&b, total_words, vec);
+            agx_instr *collects[4];
+            unsigned n_collects = 0;
             unsigned ch = 0;
             for (unsigned r = 0; r < run_loads; ++r) {
                agx_instr *word = group[run[r]].load;
@@ -15527,21 +15555,44 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
                } else {
                   agx_instr *collect =
                      agx_collect_to(&b, word->dest[0], comps);
+                  collects[n_collects++] = collect;
                   for (unsigned c = 0; c < comps; ++c) {
                      agx_index scalar = agx_temp(ctx, AGX_SIZE_32);
                      split->dest[ch++] = scalar;
                      collect->src[c] = scalar;
                   }
                }
-               BITSET_SET(used, run[r]);
                agx_remove_instruction(word);
             }
             assert(ch == total_words);
 
+            if (check_occ) {
+               agx_compute_liveness(ctx);
+               const unsigned post_demand =
+                  agx_calc_register_demand(ctx, false);
+               if (post_demand > occ_max_demand) {
+                  agx_remove_instruction(load);
+                  agx_remove_instruction(split);
+                  for (unsigned c = 0; c < n_collects; ++c)
+                     agx_remove_instruction(collects[c]);
+                  for (unsigned r = 0; r < run_loads; ++r)
+                     list_add(&orig_words[r]->link, orig_prev[r]);
+
+                  total_words -=
+                     agx_channels(group[run[--run_loads]].load->dest[0]);
+                  continue;
+               }
+            }
+
+            for (unsigned r = 0; r < run_loads; ++r)
+               BITSET_SET(used, run[r]);
             progress = true;
-         } else {
-            BITSET_SET(used, a);
+            merged = true;
+            break;
          }
+
+         if (!merged)
+            BITSET_SET(used, a);
       }
    }
 
@@ -15551,13 +15602,34 @@ agx3_merge_word_window(agx_context *ctx, agx_instr **window,
 bool
 agx3_merge_m5_word_loads(agx_context *ctx)
 {
-   /* Vertex and compute shaders often run just below an occupancy step,
-    * which the vectors' wider register alignment can cross.
+   /* AGX3C merges fragment word loads; AGX3B additionally merges vertex and
+    * compute word loads under an exact occupancy/budget guard so wider vector
+    * register alignment can never cross an occupancy step or introduce spills.
     */
-   if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
-        ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C) ||
-       ctx->stage != MESA_SHADER_FRAGMENT)
+   const bool agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   const bool agx3c = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+   if ((!agx3b && !agx3c) || ctx->is_preamble || ctx->key->is_helper)
       return false;
+
+   if (ctx->stage != MESA_SHADER_FRAGMENT &&
+       !(agx3b && (ctx->stage == MESA_SHADER_VERTEX ||
+                   ctx->stage == MESA_SHADER_COMPUTE)))
+      return false;
+
+   const bool check_occ = ctx->stage != MESA_SHADER_FRAGMENT;
+   unsigned occ_max_demand = UINT_MAX;
+   if (check_occ) {
+      agx_compute_liveness(ctx);
+      const unsigned file_budget = agx3_register_budget(ctx);
+      const unsigned base_demand = agx_calc_register_demand(ctx, false);
+      if (base_demand >= file_budget)
+         return false;
+      const struct agx_occupancy occ =
+         agx_occupancy_for_register_count(base_demand);
+      const unsigned step_bound = MIN2(occ.max_registers, file_budget);
+      const unsigned safe_step = step_bound >= 4 ? step_bound - 4 : 0;
+      occ_max_demand = base_demand <= safe_step ? safe_step : base_demand;
+   }
 
    /* A word a phi reads is better loaded alone, straight into the register
     * the phi web wants.
@@ -15602,7 +15674,8 @@ agx3_merge_m5_word_loads(agx_context *ctx)
          if (!end && !word)
             continue;
 
-         progress |= agx3_merge_word_window(ctx, window, position, n);
+         progress |= agx3_merge_word_window(ctx, window, position, n,
+                                            check_occ, occ_max_demand);
          n = 0;
 
          if (!end && word) {
@@ -15611,7 +15684,8 @@ agx3_merge_m5_word_loads(agx_context *ctx)
          }
       }
 
-      progress |= agx3_merge_word_window(ctx, window, position, n);
+      progress |= agx3_merge_word_window(ctx, window, position, n, check_occ,
+                                         occ_max_demand);
    }
 
    free(phi_source);
@@ -23542,7 +23616,11 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       if (forward_merged)
          NIR_PASS(_, nir, nir_opt_dce);
 
-      if (mesa_shader_stage_is_compute(nir->info.stage)) {
+      if (mesa_shader_stage_is_compute(nir->info.stage) ||
+          (key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+           !key->is_helper && !nir->info.internal &&
+           (nir->info.stage == MESA_SHADER_FRAGMENT ||
+            nir->info.stage == MESA_SHADER_VERTEX))) {
          bool guarded_sel = false;
          NIR_PASS(guarded_sel, nir, agx_nir_opt_guard_selected_loads);
          if (guarded_sel) {

@@ -4666,6 +4666,98 @@ TEST(AGX3VisionOpts, MergeWordLoadsPreservesScalarG18gDistance)
    }
 }
 
+TEST(AGX3VisionOpts, MergeWordLoadsAgx3bVertexComputeOccupancyGuard)
+{
+   for (mesa_shader_stage stage : {MESA_SHADER_VERTEX, MESA_SHADER_COMPUTE}) {
+      /* With ample headroom inside the 104-half occupancy step, four
+       * consecutive scalar word loads merge into a single vec4 load. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         b->shader->key = &key;
+         b->shader->stage = stage;
+
+         agx_index base = agx_uniform(0, AGX_SIZE_64);
+         agx_index idx = agx_mov_imm(b, 32, 3);
+         auto load_word = [&](int32_t off) {
+            agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+            agx_instr *I = agx_device_load_to(b, dst, base, idx, AGX_FORMAT_I32,
+                                              1, 2, false);
+            I->memory_byte_offset = off;
+            return dst;
+         };
+
+         agx_index l0 = load_word(0);
+         agx_index l1 = load_word(4);
+         agx_index l2 = load_word(8);
+         agx_index l3 = load_word(12);
+         agx_index sum = agx_iadd(b, agx_iadd(b, l0, l1, 0),
+                                  agx_iadd(b, l2, l3, 0), 0);
+         agx_unit_test(b, sum);
+
+         EXPECT_TRUE(agx3_merge_m5_word_loads(b->shader));
+         unsigned loads = 0;
+         agx_foreach_instr_global(b->shader, I) {
+            if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+               loads++;
+               EXPECT_EQ(I->mask, 0xfu);
+            }
+         }
+         EXPECT_EQ(loads, 1u);
+         agx_validate(b->shader, "agx3b vs/cs word load merge");
+         ralloc_free(mem);
+      }
+
+      /* Right at the 104-half occupancy ceiling (102 halves live across
+       * sequential word loads), merging into a wider vector must not push
+       * register demand past the baseline ceiling. */
+      {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         b->shader->key = &key;
+         b->shader->stage = stage;
+
+         agx_index base = agx_uniform(0, AGX_SIZE_64);
+         agx_index idx = agx_mov_imm(b, 32, 3);
+         std::vector<agx_index> held;
+         for (unsigned i = 0; i < 48; ++i)
+            held.push_back(agx_mov_imm(b, 32, 100 + i));
+
+         auto load_word = [&](int32_t off) {
+            agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+            agx_instr *I = agx_device_load_to(b, dst, base, idx, AGX_FORMAT_I32,
+                                              1, 2, false);
+            I->memory_byte_offset = off;
+            return dst;
+         };
+
+         agx_index acc = load_word(0);
+         acc = agx_iadd(b, acc, load_word(4), 0);
+         acc = agx_iadd(b, acc, load_word(8), 0);
+         acc = agx_iadd(b, acc, load_word(12), 0);
+         for (agx_index h : held)
+            acc = agx_iadd(b, acc, h, 0);
+         agx_unit_test(b, acc);
+
+         agx_compute_liveness(b->shader);
+         const unsigned before_demand =
+            agx_calc_register_demand(b->shader, false);
+         ASSERT_GE(before_demand, 100u);
+         ASSERT_LE(before_demand, 104u);
+
+         agx3_merge_m5_word_loads(b->shader);
+         agx_validate(b->shader, "agx3b vs/cs word load occ guard");
+         agx_compute_liveness(b->shader);
+         EXPECT_LE(agx_calc_register_demand(b->shader, false), before_demand);
+         ralloc_free(mem);
+      }
+   }
+}
+
 TEST(AGX3VisionOpts, BinaryTailChunksSkippedLocallyWithoutDontFlatten)
 {
    nir_shader *shader =
