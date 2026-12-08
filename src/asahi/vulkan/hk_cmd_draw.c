@@ -15957,7 +15957,6 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
                cb->src_premultiplied, cb->dst_premultiplied,
                cb->clamp_results),
          };
-         assert(cb->clamp_results == false);
       } else {
          key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
             .colormask = write_mask,
@@ -16215,6 +16214,7 @@ hk_prelink_pipeline_fragment(struct hk_device *dev,
       MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES,
       MESA_VK_DYNAMIC_CB_BLEND_ENABLES,
       MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS,
+      MESA_VK_DYNAMIC_CB_BLEND_ADVANCED,
       MESA_VK_DYNAMIC_CB_WRITE_MASKS,
    };
 
@@ -16232,12 +16232,6 @@ hk_prelink_pipeline_fragment(struct hk_device *dev,
    dyn.vi = &vi;
    dyn.ms.sample_locations = &sl;
    vk_dynamic_graphics_state_fill(&dyn, state);
-
-   for (unsigned i = 0; i < dyn.cb.attachment_count; ++i) {
-      if (dyn.cb.attachments[i].color_blend_op >= VK_BLEND_OP_ZERO_EXT &&
-          BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED))
-         return;
-   }
 
    hk_prelink_fragment(
       dev, fs_api, hw_vs, &dyn, state->rp->color_attachment_formats,

@@ -52,6 +52,7 @@ typedef struct {
    enum pipe_advanced_blend_mode blend_mode;
    bool src_premultiplied;
    bool dst_premultiplied;
+   bool clamp_results;
    enum pipe_blend_overlap_mode overlap;
 } nir_lower_blend_rt;
 
