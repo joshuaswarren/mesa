@@ -10850,12 +10850,10 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_tex, nir, agx_nir_lower_texture_for_generation,
                agx_chip_descriptor_generation(dev->dev.chip));
    }
-   if (agx_chip_agx3_path(dev->dev.chip)) {
-      unsigned ms_gen = agx_chip_descriptor_generation(dev->dev.chip);
-      if (dev->dev.chip == AGX_CHIP_G18G)
-         ms_gen |= AGX_NIR_TEXTURE_GENERATION_G18G;
+   if (agx_chip_native_agx3(dev->dev.chip)) {
       NIR_PASS(lowered_complex, nir,
-               agx_nir_lower_multisampled_image_store_for_generation, ms_gen);
+               agx_nir_lower_multisampled_image_store_for_generation,
+               agx_chip_descriptor_generation(dev->dev.chip));
    } else {
       NIR_PASS(lowered_complex, nir, agx_nir_lower_multisampled_image_store);
    }

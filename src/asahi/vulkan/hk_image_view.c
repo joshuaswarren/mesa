@@ -880,13 +880,14 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
                memset(store_window_out, 0, HK_M5_STORE_WINDOW_SIZE);
             return false;
          }
-         /* Multisampled storage views write through a linear buffer PBE whose
-          * width is AGX_TEXTURE_BUFFER_WIDTH rather than the source image's
-          * width. Store the aligned pixel width at HK_M5_STORE_WINDOW_OFFSET
-          * (matching AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET) and the per-layer
-          * sample stride right after it for formatless layered stores. M5
-          * store windows are single-sample only, so these words never alias. */
-         if (msaa && !eot && store_window_out) {
+         /* Gen9 multisampled storage views write through a linear buffer PBE
+          * whose width is AGX_TEXTURE_BUFFER_WIDTH rather than the source
+          * image's width. Store the aligned pixel width at
+          * HK_M5_STORE_WINDOW_OFFSET (matching
+          * AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET) and the per-layer sample stride
+          * right after it for formatless layered stores. Gen9 does not use
+          * M5 store windows, so these words never alias. */
+         if (generation == 9 && msaa && !eot && store_window_out) {
             const unsigned blocksize_B = util_format_get_blocksize(p_format);
             store_window_out[0] = align(u_minify(layout->width_px, level),
                                         layout->tilesize_el[level].width_el);

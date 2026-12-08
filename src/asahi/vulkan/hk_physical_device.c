@@ -470,9 +470,10 @@ hk_get_device_features(
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       /* Multisampled storage images use the native multisampled texture for
-       * reads and a linear 2D buffer PBE with Gen9/Gen10 tile-geometry
-       * sideband for writes on native AGX3 and M5. AGX2 keeps its existing
-       * gate (vertex shader CTS timeout) and G18G stays off until qualified. */
+       * reads and a linear 2D buffer PBE with Gen9 tile-geometry sideband for
+       * writes on native AGX3 (G15/G16/G17P). AGX2 keeps its existing gate
+       * (vertex shader CTS timeout) and HAL300 chips (M5, G18G) stay off until
+       * qualified on their hardware. */
       .shaderStorageImageMultisample =
          agx_chip_has_storage_image_multisample(dev->chip),
       .shaderStorageImageReadWithoutFormat = true,
@@ -1228,8 +1229,9 @@ hk_get_device_properties(const struct agx_device *dev,
 
    /* Integer colour attachments and sampled multisample images use the same
     * native tile store/reload and texel-fetch paths as other colour formats.
-    * Multisampled storage images share the Gen9/Gen10 sideband path across
-    * native AGX3 and M5; keep G18G restricted to single-sample until qualified.
+    * Multisampled storage images use the Gen9 sideband path on native AGX3
+    * (G15/G16/G17P); AGX2 and M5 keep their existing counts and G18G stays
+    * restricted to single-sample until qualified.
     */
    const VkSampleCountFlagBits storage_sample_counts =
       dev->chip == AGX_CHIP_G18G ? VK_SAMPLE_COUNT_1_BIT : sample_counts;

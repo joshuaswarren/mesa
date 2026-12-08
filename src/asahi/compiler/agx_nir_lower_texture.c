@@ -2907,7 +2907,7 @@ lower_multisampled_store(nir_builder *b, nir_intrinsic_instr *intr,
    const unsigned generation = *(unsigned *)data;
    /* G18G: native eMRT tables carry software geometry outside the hardware
     * PBE. This path is selected by the epilog's explicit private-table ABI. */
-   if (generation == 9 || generation == 10 ||
+   if (generation == 9 ||
        generation == (10 | AGX_NIR_TEXTURE_GENERATION_G18G)) {
       const enum agx_descriptor_generation desc_gen =
          generation == 9 ? AGX_DESCRIPTOR_GENERATION_9
@@ -2933,6 +2933,11 @@ lower_multisampled_store(nir_builder *b, nir_intrinsic_instr *intr,
          index_px = nir_iadd(
             b, index_px, nir_imul(b, nir_channel(b, coord, 2), layer_stride_sa));
       }
+      /* lower_robustness() in this file replaces the last active coordinate
+       * component (y for non-layered 2D MS, z for layered 2D MS) with 0xFFF0
+       * when x/y/layer/sample is out of bounds. Map that sentinel to
+       * UINT32_MAX so coords_for_buffer_texture() lands outside the linear
+       * buffer PBE instead of aliasing an in-bounds texel. */
       nir_def *oob =
          nir_ieq_imm(b, nir_channel(b, coord, layered ? 2 : 1), 0xFFF0);
       index_px = nir_bcsel(b, oob, nir_imm_int(b, UINT32_MAX), index_px);
