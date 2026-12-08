@@ -2729,9 +2729,12 @@ nvk_flush_vp_state(struct nvk_cmd_buffer *cmd)
    struct nv_push *p =
       nvk_cmd_buffer_push(cmd, 18 * viewport_count + 4 * NVK_MAX_VIEWPORTS);
 
-   /* Nothing to do for MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT */
-
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
+   /* The runtime only flags viewports and scissors that changed, but slots
+    * at or past the old count may never have been written to the hardware,
+    * so re-emit them all when the count changes.
+    */
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE) ||
        vp_broadcast_dirty) {
@@ -2753,7 +2756,9 @@ nvk_flush_vp_state(struct nvk_cmd_buffer *cmd)
          P_IMMD(p, NV9097, SET_SCISSOR_ENABLE(i), V_FALSE);
    }
 
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS) || vp_broadcast_dirty) {
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS) ||
+       vp_broadcast_dirty) {
       for (unsigned i = 0; i < scissor_count; i++) {
          const VkRect2D *s = &dyn->vp.scissors[need_turing_vp_broadcast ? 0 : i];
          nvk_emit_scissor(cmd, p, s, i);
