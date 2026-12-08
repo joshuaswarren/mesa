@@ -3681,9 +3681,14 @@ bool hk_cmd_alias_scope(struct hk_cmd_buffer *cmd);
 void hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 /* Before emitting an AGX3 compute dispatch: if a prior pure-SSBO barrier
- * deferred its visibility flush and this dispatch uses images/texels/indirect/
- * meta, emit the strong flush now; otherwise retain the sticky obligation
- * across unrelated SSBO-only dispatches until a strong flush or stream close. */
+ * deferred its visibility flush and this dispatch consumes images/texels/
+ * indirect/meta/ray-traversal (`needs_flush`), emit the strong flush now;
+ * otherwise retain the sticky obligation across unrelated SSBO-only dispatches
+ * until a strong flush or stream close. Mark `cdm_stream_has_images` only when
+ * the dispatch can write PBE/images or meta/RT state (`writes_images`). */
+void hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd,
+                                     struct hk_cs *cs, bool needs_flush,
+                                     bool writes_images);
 void hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                   bool uses_images);
 

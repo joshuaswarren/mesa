@@ -2175,6 +2175,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
       !cmd->state.as_build_recording && (!cs || !cs->as_build) &&
       !cmd->state.cs.cdm_stream_has_images &&
+      !cmd->copy_pending.batch.count &&
+      (!cs || !cs->imm_writes.size) &&
       !hk_sync_xfer_pending(&cmd->sync) &&
       hk_dependency_is_compute_stream_ssbo(pDependencyInfo);
    const bool weak_only =

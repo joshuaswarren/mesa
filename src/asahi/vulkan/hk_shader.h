@@ -187,6 +187,10 @@ struct hk_shader_info {
     */
    bool reads_images;
 
+   /* The shader may write or atomically modify image texel data (PBE stores or
+    * image atomics). Read-only texture/image loads leave this false. */
+   bool writes_images;
+
    /* The bounded G17P graphics/compute path lowers one Gen9 combined
     * image/sampler to native texture/sampler state 0. Command recording joins
     * the bound descriptor set and native sampler heap into those CProg slots.
@@ -282,6 +286,7 @@ struct hk_local_read_shader_meta {
    bool writes_memory;
    bool writes_external_memory;
    bool reads_images;
+   bool writes_images;
    bool agx3_uses_root;
    bool agx3_combined_sampler_valid;
    bool agx3_txf_texture_valid;
