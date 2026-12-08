@@ -38,7 +38,10 @@ loader_c_args = [
   '-DUSE_DRICONF',
 ]
 if with_gallium_zink and with_nouveau_vk
-  loader_c_args += '-DHAVE_ZINK_ON_NVK'
+  # Where NVK's ICD manifest points; may be absent if packaged separately.
+  loader_c_args += '-DNVK_LIBRARY_PATH="@0@"'.format(
+    get_option('prefix') / get_option('libdir') /
+    (libname_prefix + 'vulkan_nouveau.' + libname_suffix))
 endif
 libloader = static_library(
   'loader',
