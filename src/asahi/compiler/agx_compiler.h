@@ -1834,6 +1834,8 @@ void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
 void agx_lower_m5_alu_operands(agx_context *ctx);
 bool agx_lower_agx3c_unsupported_operands(agx_context *ctx);
 bool agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx);
+unsigned agx_sampled_compute_cap_for_ctx(const agx_context *ctx,
+                                         unsigned *level_inout);
 
 struct agx_cycle_estimate {
    /* ALU throughput */

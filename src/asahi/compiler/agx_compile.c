@@ -3261,8 +3261,12 @@ agx_expand_tex_to(agx_builder *b, nir_def *def, agx_index src, bool masked,
    agx_index unpacked_channels[8] = {agx_null()};
 
    /* Hardware writes the masked components contiguously, expand out for NIR */
-   agx_emit_split(b, packed_channels, src,
-                  ALIGN_POT(nr_channels, 4) /* XXX: why not nr_channels */);
+   if (agx_channels(src) == 1)
+      packed_channels[0] = src;
+   else
+      agx_emit_split(b, packed_channels, src,
+                     agx_channels(src) < 4 ? agx_channels(src)
+                                           : ALIGN_POT(nr_channels, 4));
 
    for (unsigned i = 0; i < nr_channels; ++i) {
       unpacked_channels[i] =
@@ -3397,7 +3401,16 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
       bindless = agx_zero();
 
    agx_index coords = agx_emit_collect(b, coord_comps, coord);
-   agx_index tmp = agx_vec_temp(b->shader, dst.size, sparse ? 8 : 4);
+   const bool masked = agx_fetch_masked(b, &intr->def, !sparse);
+   const unsigned img_channels = util_bitcount(nir_def_components_read(&intr->def));
+   const bool compact_img =
+      masked &&
+      b->shader->stage == MESA_SHADER_COMPUTE &&
+      b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !agx_is_g18g(&b->shader->key->dev) && !sparse &&
+      dst.size == AGX_SIZE_32 && img_channels >= 1 && img_channels <= 3;
+   agx_index tmp = agx_vec_temp(b->shader, dst.size,
+                                compact_img ? img_channels : (sparse ? 8 : 4));
 
    agx_instr *I = agx_image_load_to(b, tmp, coords, lod, bindless, texture,
                                     agx_immediate(0), agx_null(),
@@ -3416,7 +3429,6 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
       agx_isa_is_agx3(b->shader->key->dev.encoding) &&
       (access & ACCESS_CAN_REORDER) && (access & ACCESS_RESTRICT) &&
       !nir_is_coherent(intr);
-   const bool masked = agx_fetch_masked(b, &intr->def, !sparse);
    const bool widen_g18g_rgba =
       agx_is_g18g(&b->shader->key->dev) && !sparse && !masked &&
       intr->def.num_components < 4;
@@ -11243,7 +11255,33 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
          sampler = agx_mov_imm(b, 64, sampler.value);
    }
 
-   agx_index tmp = agx_vec_temp(b->shader, dst.size, instr->is_sparse ? 8 : 4);
+   /* Destination masking doesn't seem to work properly for gathers (because
+    * it's mostly pointless), but it does show up in the lowering of
+    * textureGatherOffsets. Don't try to mask the destination for gathers.
+    *
+    * TODO: Check if it works with sparse.
+    */
+   const bool is_txf =
+      instr->op == nir_texop_txf || instr->op == nir_texop_txf_ms;
+   bool masked = (instr->op != nir_texop_tg4) && !instr->is_sparse;
+   if (is_txf)
+      masked = agx_fetch_masked(b, &instr->def, masked);
+
+   /* On M5 a masked texture sample or fetch packs its requested components
+    * contiguously at the destination and leaves the following registers alone,
+    * so reserve only those components instead of four. */
+   unsigned sampled_channels = util_bitcount(nir_def_components_read(&instr->def));
+   const bool compact_sample =
+      masked &&
+      b->shader->stage == MESA_SHADER_COMPUTE &&
+      b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      !agx_is_g18g(&b->shader->key->dev) &&
+      instr->op != nir_texop_tg4 && instr->op != nir_texop_lod &&
+      !instr->is_sparse && dst.size == AGX_SIZE_32 &&
+      sampled_channels >= 1 && sampled_channels <= 3;
+   agx_index tmp = agx_vec_temp(b->shader, dst.size,
+                                compact_sample ? sampled_channels
+                                               : (instr->is_sparse ? 8 : 4));
    agx_instr *I = agx_texture_sample_to(
       b, tmp, coords, lod, bindless, texture, sampler, compare_offset,
       agx_tex_dim(instr->sampler_dim, instr->is_array), lod_mode, 0,
@@ -11256,23 +11294,15 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    /* A C sample's packed parameter is a word, not an unpacked half-float. */
    I->memory_is_packed = packed_lod;
 
-   if (instr->op == nir_texop_txf || instr->op == nir_texop_txf_ms) {
+   if (is_txf) {
       I->op = AGX_OPCODE_TEXTURE_LOAD;
       b->shader->out->uses_txf = true;
       b->shader->out->sampler_state_count =
          MAX2(b->shader->out->sampler_state_count, 1);
    }
 
-   /* Destination masking doesn't seem to work properly for gathers (because
-    * it's mostly pointless), but it does show up in the lowering of
-    * textureGatherOffsets. Don't try to mask the destination for gathers.
-    *
-    * TODO: Check if it works with sparse.
-    */
-   bool masked = (instr->op != nir_texop_tg4) && !instr->is_sparse;
    bool widen_g18g_rgba = false;
    if (I->op == AGX_OPCODE_TEXTURE_LOAD) {
-      masked = agx_fetch_masked(b, &instr->def, masked);
       widen_g18g_rgba =
          agx_is_g18g(&b->shader->key->dev) && !instr->is_sparse && !masked &&
          instr->def.num_components < 4;
@@ -23148,9 +23178,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const bool m5_vertex =
       agx3b_main && nir->info.stage == MESA_SHADER_VERTEX;
    const bool m5_hoist =
-      (m5_main || agx3b_main) &&
-      (nir->info.stage == MESA_SHADER_VERTEX ||
-       nir->info.stage == MESA_SHADER_FRAGMENT) &&
+      ((m5_main &&
+        (nir->info.stage == MESA_SHADER_VERTEX ||
+         nir->info.stage == MESA_SHADER_FRAGMENT ||
+         nir->info.stage == MESA_SHADER_COMPUTE)) ||
+       (agx3b_main &&
+        (nir->info.stage == MESA_SHADER_VERTEX ||
+         nir->info.stage == MESA_SHADER_FRAGMENT))) &&
       !(agx_compiler_debug & AGX_DBG_NOSCHED);
    const bool retry_remat =
       (m5_compute || m5_fragment || m5_vertex) && impl->function->is_entrypoint &&
@@ -23158,7 +23192,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
    if (!retry_remat && !m5_hoist) {
       return agx_compile_function_nir(
-         nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_TIGHT,
+         nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
          opt_select_shifted_half, did_select_shifted_half, 0, false,
          AGX_M5_SAMPLE_SCHED_DEFAULT, false);
    }
@@ -23170,18 +23204,28 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       AGX_M5_SAMPLE_SCHED_DEFAULT;
    bool hoist_loads = m5_hoist;
    bool compiled = agx_compile_function_nir(
-      nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_TIGHT,
+      nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
       opt_select_shifted_half, did_select_shifted_half, 0, false,
       AGX_M5_SAMPLE_SCHED_DEFAULT, hoist_loads);
 
    /* A hoisted load keeps its result and address live for longer. Fall back to
-    * the unhoisted schedule if the hoisted program was refused, or if hoisting
-    * pushed an AGX3B vertex/fragment shader into spilling where unhoisting
-    * strictly reduces spills without regressing occupancy. */
+    * the unhoisted schedule if the hoisted program was refused, if hoisting
+    * dropped an occupancy tier or increased spills on M5 compute, or if
+    * hoisting pushed an AGX3B vertex/fragment shader into spilling where
+    * unhoisting strictly reduces spills without regressing occupancy. */
+   const unsigned max_threads_hoist =
+      agx_occupancy_for_register_count(0).max_threads;
+   const bool check_compute_hoist =
+      hoist_loads && compiled && m5_main &&
+      nir->info.stage == MESA_SHADER_COMPUTE &&
+      (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
+          max_threads_hoist ||
+       agx_spill_ops(&out->stats) > 0);
    const bool retry_unhoist_spill =
       hoist_loads && compiled && agx3b_main &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
-   if ((hoist_loads && !compiled) || retry_unhoist_spill) {
+   if ((hoist_loads && !compiled) || check_compute_hoist ||
+       retry_unhoist_spill) {
       struct util_dynarray trial = {0};
       bool ok = true;
       if (prefix) {
@@ -23198,15 +23242,29 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       bool shifted = false;
       ok = ok && agx_compile_function_nir(
          nir, impl, &trial_key, &trial, &info, &offset, 0,
-         AGX_SAMPLED_CAP_TIGHT, opt_select_shifted_half, &shifted, 0, false,
+         AGX_SAMPLED_CAP_DENSE, opt_select_shifted_half, &shifted, 0, false,
          AGX_M5_SAMPLE_SCHED_DEFAULT, false);
-      const bool take_unhoist =
-         ok &&
-         (!compiled ||
-          (agx_m5_sampled_sched_better(out, &info) &&
-           (!m5_fragment ||
-            info.stats.texture_operations == out->stats.texture_operations) &&
-           info.stats.carriers <= out->stats.carriers));
+      bool take_unhoist = ok && !compiled;
+      if (ok && compiled) {
+         if (check_compute_hoist) {
+            const unsigned hoisted_threads =
+               agx_occupancy_for_register_count(out->nr_gprs).max_threads;
+            const unsigned unhoisted_threads =
+               agx_occupancy_for_register_count(info.nr_gprs).max_threads;
+            const unsigned hoisted_spills = agx_spill_ops(&out->stats);
+            const unsigned unhoisted_spills = agx_spill_ops(&info.stats);
+            take_unhoist =
+               unhoisted_threads > hoisted_threads ||
+               (unhoisted_threads == hoisted_threads &&
+                unhoisted_spills < hoisted_spills);
+         } else {
+            take_unhoist =
+               agx_m5_sampled_sched_better(out, &info) &&
+               (!m5_fragment ||
+                info.stats.texture_operations == out->stats.texture_operations) &&
+               info.stats.carriers <= out->stats.carriers;
+         }
+      }
       if (take_unhoist) {
          util_dynarray_fini(binary);
          *binary = trial;
@@ -23334,7 +23392,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             (target == 0 && agx3b_gfx_spill_remat) ? false : hoist_loads;
          const bool ok = agx_compile_function_nir(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
-            target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_TIGHT,
+            target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
             opt_select_shifted_half, &shifted, target, split_remat,
             trials[i].pressure_first ? AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST
                                      : selected_sched_mode,

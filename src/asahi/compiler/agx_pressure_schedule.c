@@ -3262,28 +3262,13 @@ agx_ilp_effective_register_budget(agx_context *ctx)
          return MIN2(budget, AGX_AGX3B_RT_REGISTER_BUDGET);
    }
 
-   unsigned sampled_cap = 0;
-   unsigned level = ctx->sampled_cap_level;
-   if (level == AGX_SAMPLED_CAP_TIGHT) {
-      sampled_cap = agx_sampled_compute_register_cap_tight(&ctx->key->dev);
-      if (!sampled_cap)
-         level = AGX_SAMPLED_CAP_LOOSE;
-   }
-   if (level == AGX_SAMPLED_CAP_LOOSE)
-      sampled_cap = agx_sampled_compute_register_cap(&ctx->key->dev);
-
-   if (sampled_cap && !ctx->ra_budget_cut && level < AGX_SAMPLED_CAP_OFF &&
-       ctx->key->has_scratch && ctx->key->optional_spills &&
-       !(ctx->out && ctx->out->uses_ray_traversal) && sampled_cap < budget) {
-      unsigned samples = 0;
-      agx_foreach_instr_global(ctx, I) {
-         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
-             I->op == AGX_OPCODE_TEXTURE_LOAD) {
-            if (++samples >= 4)
-               return sampled_cap;
-         }
-      }
-   }
+   /* Keep the ILP scheduler budget at TIGHT (144) rather than DENSE (136) so
+    * load hoisting is not prematurely throttled before RA checks if the shader
+    * fits at 136 halves. */
+   unsigned level = MAX2(ctx->sampled_cap_level, AGX_SAMPLED_CAP_TIGHT);
+   unsigned sampled_cap = agx_sampled_compute_cap_for_ctx(ctx, &level);
+   if (sampled_cap && sampled_cap < budget)
+      return sampled_cap;
 
    return budget;
 }
@@ -4627,8 +4612,11 @@ hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3)
     * (AGX3 emits scoped_barrier_agx3 instead), which has a non-NONE schedule
     * class and stops hoisting there. A bare threadgroup_barrier orders only
     * workgroup execution and local memory. */
-   if (P->op == AGX_OPCODE_THREADGROUP_BARRIER ||
-       P->op == AGX_OPCODE_LOCAL_LOAD || P->op == AGX_OPCODE_LOCAL_STORE)
+   if (P->op == AGX_OPCODE_THREADGROUP_BARRIER)
+      return instr->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+             instr->op != AGX_OPCODE_TEXTURE_LOAD &&
+             instr->op != AGX_OPCODE_IMAGE_LOAD;
+   if (P->op == AGX_OPCODE_LOCAL_LOAD || P->op == AGX_OPCODE_LOCAL_STORE)
       return true;
 
    /* On AGX3, same-base non-coherent loads stay in ascending address order so
@@ -4655,6 +4643,21 @@ hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3)
        (P->sr == AGX_SR_INPUT_SAMPLE_MASK || P->sr == AGX_SR_COVERAGE_MASK))
       return false;
 
+   /* On AGX3 straight-line fragment shaders, pixel-transaction entry is
+    * emitted before the first texture sample and must stay after coefficient
+    * interpolation. Never hoist a texture/image read across interpolation. */
+   if (P->op == AGX_OPCODE_ITER || P->op == AGX_OPCODE_ITERPROJ ||
+       P->op == AGX_OPCODE_INTERP_AGX3 ||
+       P->op == AGX_OPCODE_RHW_INTERP_AGX3 ||
+       P->op == AGX_OPCODE_ITRCOORDS_AGX3 ||
+       P->op == AGX_OPCODE_PERSP_MUL_AGX3 ||
+       P->op == AGX_OPCODE_PERSP_RCP_AGX3 || P->op == AGX_OPCODE_LDCF) {
+      if (instr->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          instr->op == AGX_OPCODE_TEXTURE_LOAD ||
+          instr->op == AGX_OPCODE_IMAGE_LOAD)
+         return false;
+   }
+
    const struct agx_opcode_info *info = &agx_opcodes_info[P->op];
    return info->schedule_class == AGX_SCHEDULE_CLASS_NONE &&
           info->can_reorder && info->can_eliminate;
@@ -4664,6 +4667,15 @@ static bool
 hoist_is_pure_addr_producer(const agx_instr *P)
 {
    if (P->op == AGX_OPCODE_PHI || P->op == AGX_OPCODE_PRELOAD ||
+       P->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+       P->op == AGX_OPCODE_TEXTURE_LOAD ||
+       P->op == AGX_OPCODE_IMAGE_LOAD ||
+       P->op == AGX_OPCODE_ITER || P->op == AGX_OPCODE_ITERPROJ ||
+       P->op == AGX_OPCODE_INTERP_AGX3 ||
+       P->op == AGX_OPCODE_RHW_INTERP_AGX3 ||
+       P->op == AGX_OPCODE_ITRCOORDS_AGX3 ||
+       P->op == AGX_OPCODE_PERSP_MUL_AGX3 ||
+       P->op == AGX_OPCODE_PERSP_RCP_AGX3 || P->op == AGX_OPCODE_LDCF ||
        P->nr_dests == 0)
       return false;
 
@@ -4689,20 +4701,42 @@ hoist_is_pure_addr_producer(const agx_instr *P)
    return true;
 }
 
+static bool
+hoist_is_explicit_lod_sample(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+          (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+           I->lod_mode == AGX_LOD_MODE_LOD_MIN_UNIFORM ||
+           I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
+           I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN);
+}
+
 void
 agx_hoist_loads(agx_context *ctx)
 {
    const bool agx3 = ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
+   const bool agx3c = ctx->key &&
+                      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                      !ctx->key->dev.emit_agx3d;
+   const bool hoist_tex = agx3c && !ctx->is_preamble;
+   const unsigned chain_limit = agx3c ? 8u : 4u;
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block_safe(block, I) {
          if (instr_after_logical_end(I))
             break;
 
-         if (I->op != AGX_OPCODE_DEVICE_LOAD || I->coherent)
+         const bool is_dev_load =
+            I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent;
+         const bool is_tex_load =
+            hoist_tex && !I->coherent &&
+            (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+             I->op == AGX_OPCODE_IMAGE_LOAD ||
+             hoist_is_explicit_lod_sample(I));
+         if (!is_dev_load && !is_tex_load)
             continue;
 
-         agx_instr *chain[4];
+         agx_instr *chain[8];
          unsigned chain_len = 1;
          chain[0] = I;
 
@@ -4725,7 +4759,7 @@ agx_hoist_loads(agx_context *ctx)
             }
 
             if (dep) {
-               if (chain_len < ARRAY_SIZE(chain) &&
+               if (chain_len < chain_limit &&
                    hoist_is_pure_addr_producer(P)) {
                   chain[chain_len++] = P;
                   continue;

@@ -2372,7 +2372,11 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
        !agx3_tex_plain_reg(I->dest[0]) ||
        (I->dest[0].size != AGX_SIZE_16 &&
         I->dest[0].size != AGX_SIZE_32) ||
-       agx_channels(I->dest[0]) != (I->sparse ? 8u : 4u) ||
+       (agx_channels(I->dest[0]) != (I->sparse ? 8u : 4u) &&
+        !(m5 && !g18g && !I->sparse &&
+          I->dest[0].size == AGX_SIZE_32 &&
+          agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
+          util_bitcount(I->mask) >= 1 && util_bitcount(I->mask) <= 3)) ||
        I->dest[0].value >= (m5 ? 256 : 128) ||
        I->dest[0].value + agx_index_size_16(I->dest[0]) > 256 ||
        (I->dest[0].size == AGX_SIZE_32 && (I->dest[0].value & 1)) ||
@@ -4690,7 +4694,12 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
         I->dest[0].size != AGX_SIZE_32) ||
        /* Sparse residency widens only the destination reservation: the extra
         * register the instruction writes after its masked channels. */
-       agx_channels(I->dest[0]) != (I->sparse ? 8u : 4u) ||
+       (agx_channels(I->dest[0]) != (I->sparse ? 8u : 4u) &&
+        !(enc == AGX_ISA_ENCODING_AGX3C && !g18g &&
+          agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
+          I->dest[0].size == AGX_SIZE_32 &&
+          !I->sparse && !query_lod && !gather &&
+          util_bitcount(I->mask) >= 1 && util_bitcount(I->mask) <= 3)) ||
        I->dest[0].value >= (enc == AGX_ISA_ENCODING_AGX3C ? 256 : 128) ||
        I->dest[0].value + agx_index_size_16(I->dest[0]) > 256 ||
        (I->dest[0].size == AGX_SIZE_32 && (I->dest[0].value & 1)) ||
@@ -14376,10 +14385,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (ctx->is_preamble)
                e->prefer_join = true;
          }
-         if (agx_isa_is_agx3(enc) && !ctx->key->dev.emit_agx3d &&
-             !ctx->is_preamble &&
-             (ctx->stage == MESA_SHADER_VERTEX ||
-              ctx->stage == MESA_SHADER_FRAGMENT) &&
+         if (((agx_isa_is_agx3(enc) &&
+               (ctx->stage == MESA_SHADER_VERTEX ||
+                ctx->stage == MESA_SHADER_FRAGMENT)) ||
+              (enc == AGX_ISA_ENCODING_AGX3C &&
+               ctx->stage == MESA_SHADER_COMPUTE)) &&
+             !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
              I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent)
             agx3_fill_slot_load_order(enc, I, &e->load_order);
          /* Native query-once +0x5fc reads the traversal completion byte on

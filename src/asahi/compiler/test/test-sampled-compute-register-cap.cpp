@@ -588,3 +588,108 @@ TEST(SampledComputeRegisterCap, ModerateSpillsKeepTightCap)
    free(part.binary);
    ralloc_free(nir);
 }
+
+/* Texture-dense AGX3C compute shaders (>= 6 texture ops or loop-nested
+ * texture ops with <= 80 weighted instructions per weighted sample) try the
+ * 136-half (768-thread) dense cap first, falling back to 144 halves when 136
+ * spills too heavily. */
+TEST(SampledComputeRegisterCap, DenseTextureShaderUses136HalfCap)
+{
+   nir_shader *nir = build_agx3c_sampled_compute_nir(8, 72);
+   ASSERT_NE(nir, nullptr);
+
+   agx_shader_part part = {};
+   ASSERT_NO_FATAL_FAILURE(compile_g17c_sampled(nir, &part));
+   EXPECT_LE(part.info.nr_gprs, 136u);
+   EXPECT_EQ(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+             768u);
+
+   free(part.binary);
+   ralloc_free(nir);
+}
+
+/* A dense shader carrying a >8-half SSA vector (e.g. a 6-component 3D
+ * textureGrad gradient, requiring 16-half file alignment) must skip the
+ * 8-half-aligned 136-half tier and fall through to 144 halves rather than
+ * tripping the demand <= max_possible_regs invariant when demand is 129..136. */
+TEST(SampledComputeRegisterCap, DenseCapSkips136When16HalfAlignmentRequired)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17C;
+   key.has_scratch = true;
+   key.optional_spills = true;
+   b->shader->key = &key;
+   b->shader->out = rzalloc(mem, struct agx_shader_info);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 32;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+   b->shader->sampled_cap_level = AGX_SAMPLED_CAP_DENSE;
+
+   /* 6 texture loads (dense eligible) + 6-component 32-bit (12-half) vector +
+    * live 32-bit values pushing raw demand into 129..136 halves. */
+   agx_index texels[6] = {};
+   for (unsigned i = 0; i < 6; ++i) {
+      texels[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 1);
+      agx_index x = agx_mov(b, agx_uniform(8 + 4 * i, AGX_SIZE_32));
+      agx_index y = agx_mov(b, agx_uniform(10 + 4 * i, AGX_SIZE_32));
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *collect = agx_collect_to(b, coords, 2);
+      collect->src[0] = x;
+      collect->src[1] = y;
+      agx_texture_load_to(b, texels[i], coords, agx_immediate(0),
+                          agx_immediate(0), agx_immediate(0), agx_immediate(0),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1,
+                          false, false);
+   }
+
+   /* 6-component 32-bit vector -> 16-half RA alignment; 59 live 32-bit values
+    * push raw demand into (128, 136] halves so an unaligned 136-half cap would
+    * trip demand <= max_possible_regs. */
+   agx_index wide = agx_vec_temp(b->shader, AGX_SIZE_32, 6);
+   agx_instr *wcol = agx_collect_to(b, wide, 6);
+   for (unsigned c = 0; c < 6; ++c)
+      wcol->src[c] = texels[c];
+
+   agx_index vals[59];
+   agx_index prev = agx_uniform(160, AGX_SIZE_32);
+   for (unsigned i = 0; i < 59; ++i) {
+      vals[i] = agx_fadd(b, prev, agx_uniform(32 + 2 * i, AGX_SIZE_32));
+      prev = vals[i];
+   }
+   agx_unit_test(b, wide);
+   for (unsigned i = 0; i < 59; ++i)
+      agx_unit_test(b, vals[i]);
+
+   agx_compute_liveness(b->shader);
+   const unsigned raw_demand = agx_calc_register_demand(b->shader, false);
+   ASSERT_GT(raw_demand, 128u);
+   ASSERT_LE(raw_demand, 136u);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_TRUE(b->shader->sampled_cap_applied);
+   EXPECT_EQ(b->shader->sampled_cap_applied_level, AGX_SAMPLED_CAP_TIGHT);
+   EXPECT_LE(b->shader->max_reg, 144u);
+   ralloc_free(mem);
+
+   /* G18G (AGX3C + emit_agx3d) skips the 136-half dense tier and reports
+    * AGX_SAMPLED_CAP_TIGHT so a retry advances directly to LOOSE (160). */
+   {
+      void *g18_mem = ralloc_context(NULL);
+      agx_builder *gb = NULL;
+      agx_shader_key gkey = {};
+      build_sampled_compute_air(g18_mem, &gb, &gkey, AGX_ISA_ENCODING_AGX3C,
+                                AGX_CHIP_G18G, true, 0, AGX_SAMPLED_CAP_DENSE,
+                                true, 4, 80);
+      unsigned lvl = AGX_SAMPLED_CAP_DENSE;
+      EXPECT_EQ(agx_sampled_compute_cap_for_ctx(gb->shader, &lvl), 144u);
+      EXPECT_EQ(lvl, AGX_SAMPLED_CAP_TIGHT);
+      ralloc_free(g18_mem);
+   }
+}

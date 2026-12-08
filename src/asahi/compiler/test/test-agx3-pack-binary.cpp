@@ -22220,7 +22220,7 @@ TEST_F(AGX3PackBinary, M5SameBaseLoadOrderingWaitsInScoreboard)
    };
 
    for (mesa_shader_stage stage :
-        {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+        {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
       /* Ascending same-base pair: zero wait on second load. */
       {
          agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
@@ -22342,10 +22342,11 @@ TEST_F(AGX3PackBinary, M5SameBaseLoadOrderingWaitsInScoreboard)
       }
    }
 
-   /* Compute keeps its existing schedule without adding same-base waits. */
+   /* Preambles keep their existing schedule without adding same-base waits. */
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
       b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->is_preamble = true;
       agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
                          agx_uniform(0, AGX_SIZE_64),
                          agx_immediate(4), AGX_FORMAT_I32, 1, 0, false);
@@ -22452,5 +22453,91 @@ TEST_F(AGX3PackBinary, SplitWaitCarrierProtectsInflightR0)
       EXPECT_EQ(
          std::search(code.begin(), code.end(), unsafe, unsafe + unsafe_len),
          code.end());
+   }
+}
+
+TEST_F(AGX3PackBinary, AGX3CCompactMaskedTextureDestinations)
+{
+   /* AGX3C (non-G18G) allows 1..3-channel 32-bit destinations on masked
+    * texture_sample, texture_load, and image_load when channels == popcount(mask). */
+   const unsigned masks[] = {0x1, 0x8, 0x5, 0x7};
+   for (unsigned mask : masks) {
+      const unsigned chans = util_bitcount(mask);
+      for (enum agx_opcode op : {AGX_OPCODE_TEXTURE_SAMPLE,
+                                 AGX_OPCODE_TEXTURE_LOAD,
+                                 AGX_OPCODE_IMAGE_LOAD}) {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         key.dev.chip = AGX_CHIP_G17C;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->max_reg = 63;
+
+         agx_index dest = agx_register(16, AGX_SIZE_32);
+         dest.channels_m1 = chans - 1;
+         agx_index coord = agx_register(0, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         if (op == AGX_OPCODE_TEXTURE_SAMPLE) {
+            auto *I = agx_texture_sample_to(
+               b, dest, coord, agx_immediate(0), agx_immediate(0),
+               agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+               AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE,
+               false);
+            I->mask = mask;
+         } else if (op == AGX_OPCODE_TEXTURE_LOAD) {
+            auto *I = agx_texture_load_to(
+               b, dest, coord, agx_immediate(0), agx_immediate(0),
+               agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+               AGX_LOD_MODE_LOD_MIN, 0, false, false);
+            I->mask = mask;
+         } else {
+            auto *I = agx_image_load_to(
+               b, dest, coord, agx_immediate(0), agx_immediate(0),
+               agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+               AGX_LOD_MODE_LOD_MIN, 0, false, false, false);
+            I->mask = mask;
+         }
+         agx_stop(b);
+
+         const auto code = pack(b);
+         EXPECT_FALSE(code.empty()) << "op=" << op << " mask=" << mask
+                                    << " err=" << agx3_last_pack_refusal();
+      }
+   }
+
+   /* Mismatched channel count vs popcount(mask) must be refused. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G17C;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 63;
+      agx_index dest = agx_register(16, AGX_SIZE_32);
+      dest.channels_m1 = 0; /* 1 channel */
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      auto *I = agx_texture_sample_to(
+         b, dest, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+         false, false, false, AGX_GATHER_NONE, false);
+      I->mask = 0x3; /* 2 bits */
+      agx_stop(b);
+      EXPECT_TRUE(pack(b, false).empty());
+   }
+
+   /* AGX3B must still refuse compact destinations. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 63;
+      agx_index dest = agx_register(16, AGX_SIZE_32);
+      dest.channels_m1 = 0;
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      auto *I = agx_texture_sample_to(
+         b, dest, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+         false, false, false, AGX_GATHER_NONE, false);
+      I->mask = 0x1;
+      agx_stop(b);
+      EXPECT_TRUE(pack(b, false).empty());
    }
 }
