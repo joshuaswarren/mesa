@@ -1462,6 +1462,9 @@ void agx_opt_promote_m5_float_constants(agx_context *ctx);
 void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
 void agx_hoist_loads(agx_context *ctx);
+bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
+                                 int64_t *end_out, unsigned *total_shift_out);
+bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
 void agx_ilp_schedule(agx_context *ctx);
 int agx_ilp_m5_device_load_cap(int program_peak);
 unsigned agx3_register_budget(agx_context *ctx);

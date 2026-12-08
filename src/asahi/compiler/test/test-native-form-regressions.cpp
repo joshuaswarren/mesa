@@ -9785,3 +9785,109 @@ TEST(NativeForms, SplitTextureCoordRespectsLow128UnderPressure)
    EXPECT_LT(sample->src[0].value, 128u);
    ralloc_free(mem);
 }
+
+TEST(NativeForms, AGX3CDeviceLoadByteRangeAndOrdering)
+{
+   /* 1. Verify shared byte-range comparison on mixed-mask register-indexed
+    * loads, overlapping ranges, and mismatched shifts. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index idx = agx_preload(b, agx_register(2, AGX_SIZE_32));
+
+      agx_instr *lo = agx_device_load_to(
+         b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), base, idx, AGX_FORMAT_I32,
+         0xf, 2, false);
+      lo->memory_byte_offset = 32;
+
+      agx_instr *hi = agx_device_load_to(
+         b, agx_vec_temp(b->shader, AGX_SIZE_32, 2), base, idx, AGX_FORMAT_I32,
+         0x3, 2, false);
+      hi->memory_byte_offset = 48;
+
+      agx_instr *overlap = agx_device_load_to(
+         b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), base, idx, AGX_FORMAT_I32,
+         0xf, 2, false);
+      overlap->memory_byte_offset = 40;
+
+      agx_instr *diff_shift = agx_device_load_to(
+         b, agx_vec_temp(b->shader, AGX_SIZE_32, 2), base, idx, AGX_FORMAT_I32,
+         0x3, 0, false);
+      diff_shift->memory_byte_offset = 64;
+
+      int64_t lo_s = 0, lo_e = 0, hi_s = 0, hi_e = 0;
+      unsigned lo_shift = 0, hi_shift = 0;
+      ASSERT_TRUE(agx3_device_load_byte_range(lo, &lo_s, &lo_e, &lo_shift));
+      ASSERT_TRUE(agx3_device_load_byte_range(hi, &hi_s, &hi_e, &hi_shift));
+      EXPECT_EQ(lo_s, 32);
+      EXPECT_EQ(lo_e, 48);
+      EXPECT_EQ(lo_shift, 4u);
+      EXPECT_EQ(hi_s, 48);
+      EXPECT_EQ(hi_e, 56);
+      EXPECT_EQ(hi_shift, 4u);
+
+      EXPECT_TRUE(agx3_device_load_strictly_below(lo, hi));
+      EXPECT_FALSE(agx3_device_load_strictly_below(hi, lo));
+      EXPECT_FALSE(agx3_device_load_strictly_below(lo, overlap));
+      EXPECT_FALSE(agx3_device_load_strictly_below(lo, diff_shift));
+      ralloc_free(mem);
+   }
+
+   /* 2. End-to-end AGX3C compute compile with descending register-indexed
+    * loads separated by ALU and by a coherent store boundary. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c ordered loads");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *idx = nir_ishl_imm(&b, nir_load_local_invocation_index(&b), 4);
+
+      nir_def *hi = _nir_build_load_agx(
+         &b, 2, 32, base, nir_iadd_imm(&b, idx, 12),
+         {.access = ACCESS_CAN_REORDER, .base = 2,
+          .format = PIPE_FORMAT_R32G32_UINT});
+      nir_def *alu = nir_imul_imm(&b, idx, 3);
+      alu = nir_iadd_imm(&b, alu, 17);
+      alu = nir_ixor(&b, alu, nir_ushr_imm(&b, alu, 5));
+      nir_def *lo = _nir_build_load_agx(
+         &b, 4, 32, base, nir_iadd_imm(&b, idx, 8),
+         {.access = ACCESS_CAN_REORDER, .base = 2,
+          .format = PIPE_FORMAT_R32G32B32A32_UINT});
+
+      _nir_build_store_agx(
+         &b, alu, base, idx,
+         {.access = ACCESS_COHERENT, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+
+      nir_def *after = _nir_build_load_agx(
+         &b, 4, 32, base, idx,
+         {.access = ACCESS_CAN_REORDER, .base = 2,
+          .format = PIPE_FORMAT_R32G32B32A32_UINT});
+
+      nir_def *sum = nir_iadd(
+         &b, nir_iadd(&b, nir_channel(&b, hi, 0), nir_channel(&b, hi, 1)),
+         nir_iadd(&b, nir_channel(&b, lo, 0), nir_channel(&b, after, 0)));
+      _nir_build_store_agx(
+         &b, sum, base, nir_iadd_imm(&b, idx, 1),
+         {.access = ACCESS_COHERENT, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
+
+      agx_preprocess_nir_m5(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      key.reserved_preamble = 8;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_GE(part.info.device_loads, 3u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
