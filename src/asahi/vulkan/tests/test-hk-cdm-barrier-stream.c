@@ -957,12 +957,24 @@ test_agx3_war_and_layout_barrier_flushes(void)
          assert(!f.cs.pending_ssbo_image_flush);
       }
 
-      /* DRAW_INDIRECT / INDIRECT_COMMAND_READ MUST still emit a strong flush
-       * immediately on every chip. */
+      /* DRAW_INDIRECT / INDIRECT_COMMAND_READ and COPY / TRANSFER_READ/WRITE
+       * stay deferred on G17P (with pending_ssbo_image_flush set so any actual
+       * indirect or transfer dispatch upgrades the barrier in place before
+       * executing), while non-G17P chips and pending transfers/imm_writes still
+       * flush immediately. */
       VkMemoryBarrier2 cs_ind_raw = cs_raw;
+      cs_ind_raw.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                                VK_PIPELINE_STAGE_2_COPY_BIT;
+      cs_ind_raw.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                 VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                                 VK_ACCESS_2_TRANSFER_WRITE_BIT;
       cs_ind_raw.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
-      cs_ind_raw.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+                                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                                VK_PIPELINE_STAGE_2_COPY_BIT;
+      cs_ind_raw.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                 VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                                 VK_ACCESS_2_TRANSFER_READ_BIT;
       const VkDependencyInfo cs_ind_dep = {
          .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
          .memoryBarrierCount = 1,
@@ -971,24 +983,44 @@ test_agx3_war_and_layout_barrier_flushes(void)
       agx3_reset_cs_with_weak_barrier(&f);
       f.cmd.state.cs.cdm_stream_has_images = false;
       hk_CmdPipelineBarrier2(cb, &cs_ind_dep);
+      if (chips[ci].chip == AGX_CHIP_G17P) {
+         assert(f.cs.strong_flush_end == NULL);
+         assert(f.cs.pending_ssbo_barrier_end == f.cs.current);
+         assert(f.cs.pending_ssbo_image_flush);
+      } else {
+         assert(f.cs.strong_flush_end == f.cs.current);
+         assert(f.cs.pending_ssbo_barrier_end == NULL);
+         assert(!f.cs.pending_ssbo_image_flush);
+      }
+
+      /* With pending transfer work, COPY/TRANSFER barrier MUST flush immediately. */
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      f.cmd.sync.xfer_any = &f.cs;
+      hk_CmdPipelineBarrier2(cb, &cs_ind_dep);
       assert(f.cs.strong_flush_end == f.cs.current);
       assert(f.cs.pending_ssbo_barrier_end == NULL);
       assert(!f.cs.pending_ssbo_image_flush);
+      f.cmd.sync.xfer_any = NULL;
 
       /* An unrelated SSBO-only dispatch between a narrowed SSBO barrier and a
-       * later storage-texel/image dispatch MUST retain pending_ssbo_image_flush
-       * so the later image/texel dispatch still emits a strong flush. */
+       * later storage-texel/image or indirect dispatch MUST retain
+       * pending_ssbo_image_flush so the later dispatch still emits a strong
+       * flush. A read-only texture or SSBO-only indirect dispatch flushes
+       * before running (`needs_flush = true`) without poisoning
+       * `cdm_stream_has_images` (`writes_images = false`) for subsequent SSBO
+       * barriers. */
       if (chips[ci].chip == AGX_CHIP_G17P) {
          agx3_reset_cs_with_weak_barrier(&f);
          util_dynarray_clear(&f.cmd.alias_sites);
          f.cs.alias_sites = 0;
          f.cmd.state.cs.cdm_stream_has_images = false;
-         hk_CmdPipelineBarrier2(cb, &cs_raw_dep);
+         hk_CmdPipelineBarrier2(cb, &cs_ind_dep);
          assert(f.cs.strong_flush_end == NULL);
          assert(f.cs.pending_ssbo_image_flush);
 
          /* Unrelated SSBO-only dispatch runs and appends its own weak tail. */
-         hk_agx3_prepare_cdm_dispatch(&f.cmd, &f.cs, false);
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, false, false);
          assert(f.cs.strong_flush_end == NULL);
          assert(f.cs.pending_ssbo_barrier_end == NULL);
          assert(f.cs.pending_ssbo_image_flush);
@@ -996,12 +1028,29 @@ test_agx3_war_and_layout_barrier_flushes(void)
          f.cs.weak_barrier_end = f.cs.current;
          f.cs.stats.cmds++;
 
-         /* Later storage-texel/image dispatch triggers the deferred flush. */
+         /* Read-only texture or indirect SSBO-only dispatch flushes pending
+          * SSBO writes before executing, but leaves cdm_stream_has_images false. */
+         hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
+         assert(f.cs.strong_flush_end == f.cs.current);
+         assert(!f.cs.pending_ssbo_image_flush);
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+         assert(f.cs.stats.flushes == 1);
+
+         /* Next SSBO barrier after that read-only/indirect dispatch stays weak. */
+         f.cs.current = f.stream + 192;
+         f.cs.weak_barrier_end = f.cs.current;
+         f.cs.stats.cmds++;
+         hk_CmdPipelineBarrier2(cb, &cs_ind_dep);
+         assert(f.cs.strong_flush_end != f.cs.current);
+         assert(f.cs.pending_ssbo_image_flush);
+
+         /* Later storage-image-writing dispatch triggers the deferred flush
+          * AND sets cdm_stream_has_images so the following barrier flushes. */
          hk_agx3_prepare_cdm_dispatch(&f.cmd, &f.cs, true);
          assert(f.cs.strong_flush_end == f.cs.current);
          assert(!f.cs.pending_ssbo_image_flush);
          assert(f.cmd.state.cs.cdm_stream_has_images);
-         assert(f.cs.stats.flushes == 1);
+         assert(f.cs.stats.flushes == 2);
 
          /* Closing a stream with an unfulfilled pending_ssbo_image_flush also
           * flushes at stream end so later streams/merges see the writes. */

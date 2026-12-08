@@ -2128,17 +2128,26 @@ hk_agx3_shader_uses_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                    const struct hk_linked_shader *linked)
 {
    return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-          s->info.reads_images || s->b.info.texture_state_count != 0 ||
+          s->info.reads_images || s->info.writes_images ||
+          s->b.info.texture_state_count != 0 ||
           s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
           s->b.info.uses_txf || s->b.info.uses_ray_traversal ||
           (linked && linked->b.uses_txf);
 }
 
-void
-hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                             bool uses_images)
+__attribute__((hot)) static bool
+hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
+                                     const struct hk_shader *s)
 {
-   if (uses_images) {
+   return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+          s->info.writes_images || s->b.info.uses_ray_traversal;
+}
+
+void
+hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                bool needs_flush, bool writes_images)
+{
+   if (needs_flush) {
       if (cs->current == cs->pending_ssbo_barrier_end ||
           cs->pending_ssbo_image_flush) {
          struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -2151,10 +2160,17 @@ hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             hk_cdm_note_alias_site(cmd, cs);
          cs->pending_ssbo_image_flush = false;
       }
-      if (cs == cmd->current_cs.cs)
-         cmd->state.cs.cdm_stream_has_images = true;
    }
+   if (writes_images && cs == cmd->current_cs.cs)
+      cmd->state.cs.cdm_stream_has_images = true;
    cs->pending_ssbo_barrier_end = NULL;
+}
+
+void
+hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             bool uses_images)
+{
+   hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, uses_images, uses_images);
 }
 
 void
@@ -2832,10 +2848,12 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_cmd_buffer_retain_bo(cmd, s->bo);
 
    if (!cmd->m5_rt_capture) {
-      const bool uses_images =
+      const bool needs_flush =
          agx_is_indirect(grid) || internal ||
          hk_agx3_shader_uses_images_for_cdm(cmd, s, linked);
-      hk_agx3_prepare_cdm_dispatch(cmd, cs, uses_images);
+      const bool writes_images =
+         internal || hk_agx3_shader_writes_images_for_cdm(cmd, s);
+      hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, needs_flush, writes_images);
    }
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
@@ -3386,10 +3404,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            HK_G17P_MAX_PENDING_INDIRECT))
       hk_flush_pending_indirect(cmd, cs);
 
-   hk_agx3_prepare_cdm_dispatch(
+   hk_agx3_prepare_cdm_dispatch_ex(
       cmd, cs,
       indirect || internal_graphics ||
-         hk_agx3_shader_uses_images_for_cdm(cmd, s, linked));
+         hk_agx3_shader_uses_images_for_cdm(cmd, s, linked),
+      internal_graphics || hk_agx3_shader_writes_images_for_cdm(cmd, s));
 
    if (batch_indirect) {
       struct hk_g17p_compute_program_ref helper_program;
