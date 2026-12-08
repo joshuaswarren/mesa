@@ -62,14 +62,14 @@ struct drm_asahi_cmd_compute_with_prior;
 #define HK_M5_RT_SERIAL_CTRL  UINT64_C(0x8000018000000000)
 #define HK_M5_RT_DEFAULT_CTRL UINT64_C(0x0000016000000000)
 
-/* Per-clique (32-lane) section-10 driver payload (16 KiB per clique = 512 B
+/* Per-clique (32-lane) section-10 driver payload (4 KiB per clique = 128 B
  * per resident ray), laid out warp-contiguously (SoA across the 32 lanes of a
  * clique) so header, committed hit, and each candidate slot coalesce into
  * 512 B / 1024 B blocks and untouched candidate slots consume zero cache lines:
- *   warp_base = stacks_end + (tid & ~31u) * 512u,  lane = tid & 31u
+ *   warp_base = stacks_end + (tid & ~31u) * 128u,  lane = tid & 31u
  *   +0x0000..+0x01ff  header (32 x 16 B): {committed_t, status, ray_flags, tmin}
  *                     +0x00 committed_t (binary32, initialized to tmax)
- *                     +0x04 status: bits 0..7 cand_count (0..14), bit 8 overflow,
+ *                     +0x04 status: bits 0..7 cand_count (0..2), bit 8 overflow,
  *                           bit 9 suspended, bit 16 committed_valid,
  *                           bit 17 new_committed (written in current HW batch),
  *                           bits 24..31 (+0x07) reserved zero (dedicated byte
@@ -78,13 +78,16 @@ struct drm_asahi_cmd_compute_with_prior;
  *                     +0x0c tmin (binary32)
  *   +0x0200..+0x05ff  committed opaque triangle hit (32 x 32 B):
  *                     {t, u, v, prim}, {geom, frontface, inst_lo, inst_hi}
- *   +0x0600..+0x3dff  14 candidate slots x (32 x 32 B = 1024 B):
+ *   +0x0600..+0x0dff  2 candidate slots x (32 x 32 B = 1024 B):
  *                     {t, u, v, prim}, {geom, cflags, inst_lo, inst_hi}
  *                     cflags: bit 0 frontface, bit 1 is_aabb, bit 2 opaque.
  * With max_parallel_leaves_log2 = 0 (1 leaf/ray, at most 2 hits/wave),
- * suspending whenever cand_count > 12 guarantees 12 + 2 = 14 <= MAX_CANDS
- * (zero candidate overflow). */
-#define HK_M5_RT_S10_STRIDE_B        512u
+ * suspending immediately on any non-opaque/AABB hit (cand_count > 0) lets
+ * shadow rays terminate and closest-hit rays tighten tmax before traversing
+ * deeper foliage, while guaranteeing 0 + 2 <= MAX_CANDS (zero overflow) in a
+ * 4x smaller 128 B/thread driver payload. */
+#define HK_M5_RT_S10_STRIDE_B        128u
+#define HK_M5_RT_S10_STRIDE_SHIFT    7u
 #define HK_M5_RT_S10_CLIQUE_B        (32u * HK_M5_RT_S10_STRIDE_B)
 #define HK_M5_RT_S10_HDR_B           0x0000u
 #define HK_M5_RT_S10_HDR_STRIDE_B    16u
@@ -98,8 +101,8 @@ struct drm_asahi_cmd_compute_with_prior;
 #define HK_M5_RT_S10_CANDS_B         0x0600u
 #define HK_M5_RT_S10_CAND_STRIDE_B   32u
 #define HK_M5_RT_S10_CAND_SLOT_B     (32u * HK_M5_RT_S10_CAND_STRIDE_B)
-#define HK_M5_RT_S10_MAX_CANDS       14u
-#define HK_M5_RT_S10_SUSPEND_THRESH  12u
+#define HK_M5_RT_S10_MAX_CANDS       2u
+#define HK_M5_RT_S10_SUSPEND_THRESH  0u
 #define HK_M5_RT_S10_MAX_WAVE_HITS   2u
 static_assert(HK_M5_RT_S10_SUSPEND_THRESH + HK_M5_RT_S10_MAX_WAVE_HITS <=
                  HK_M5_RT_S10_MAX_CANDS,
@@ -136,11 +139,11 @@ static_assert(HK_M5_RT_S10_CANDS_B +
 #define HK_M5_RT_CODE_ALIGN 64u
 
 /* Shipped per-USC SCS clique count for compute ray queries: 40 cliques
- * (1280 thread slots, ~3.4 MiB per USC, up ~67% from 24 cliques). A single
- * USC executes at most 1024 resident threads (32 cliques), so the 8 extra
- * cliques give headroom for overlapping dispatches and Stage-B callback waves
- * while allowing every fixed-size compute workgroup (up to 1024 threads) on
- * hardware. Empirically tuned across 32..80 cliques on J714s (M5 Pro, 48 MiB
+ * (1280 thread slots, ~2.9 MiB per USC with the 128 B driver payload). A
+ * single USC executes at most 1024 resident threads (32 cliques), so the 8
+ * extra cliques give headroom for overlapping dispatches and Stage-B callback
+ * waves while allowing every fixed-size compute workgroup (up to 1024 threads)
+ * on hardware. Empirically tuned across 32..80 cliques on J714s (M5 Pro, 48 MiB
  * SLC); this value applies to all M5 parts.
  * On M5 compute shaders, the hardware intersector requires each workgroup's
  * clique count (ceil(wg_threads / 32)) to fit inside the declared SCS clique

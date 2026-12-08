@@ -92,8 +92,9 @@ rt_s6_base(nir_builder *b, nir_def *tid, const struct hk_m5_rt *rt)
 static nir_def *
 rt_s10_warp_base(nir_builder *b, nir_def *tid, const struct hk_m5_rt *rt)
 {
-   return nir_iadd_imm(b, nir_ishl_imm(b, nir_iand_imm(b, tid, ~31u), 9),
-                       rt->stacks_end);
+   return nir_iadd_imm(
+      b, nir_ishl_imm(b, nir_iand_imm(b, tid, ~31u), HK_M5_RT_S10_STRIDE_SHIFT),
+      rt->stacks_end);
 }
 
 static nir_def *
@@ -1032,8 +1033,9 @@ hk_m5_rt_init(struct hk_device *dev)
 
    /* One instance level (a TLAS over BLASes). The stack covers the deepest
     * node chain the M5 planner builds, seven pending siblings per level.
-    * The 512-byte driver payload holds the per-ray query state, committed
-    * opaque hit, and up to 14 non-opaque/AABB candidates. */
+    * The 128-byte driver payload holds the per-ray query state, committed
+    * opaque hit, and up to 2 non-opaque/AABB candidates (Stage-B suspends on
+    * the first non-opaque/AABB leaf hit). */
    rt->layout = (struct hk_m5_rt_layout){
       .cliques = HK_M5_RT_SHIPPED_CLIQUES,
       .depth = 232,
