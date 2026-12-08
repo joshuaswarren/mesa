@@ -453,6 +453,30 @@ test_g17p_native_compute_join(void)
    CHECK(memcmp(strong_standalone + AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE,
                 expected_standalone + AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE, 4) != 0);
 
+   /* Bare indirect launch omits the trailing barrier word (24 bytes only). */
+   uint8_t bare_bytes[AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE + 2];
+   memset(bare_bytes, 0x4d, sizeof(bare_bytes));
+   struct agx3_compute_dispatch_sink bare_sink = {
+      .data = bare_bytes,
+      .capacity = sizeof(bare_bytes),
+      .length = 1,
+   };
+   CHECK(agx3_g17p_native_indirect_compute_launch_append_bare(
+      &indirect_program, indirect.geometry_va, &bare_sink));
+   CHECK(bare_sink.length == 1 + AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE);
+   CHECK(bare_bytes[0] == 0x4d && bare_bytes[bare_sink.length] == 0x4d);
+   CHECK(memcmp(bare_bytes + 1, expected_standalone,
+                AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE) == 0);
+
+   uint8_t bare_tight[AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE - 1];
+   struct agx3_compute_dispatch_sink bare_tight_sink = {
+      .data = bare_tight,
+      .capacity = sizeof(bare_tight),
+   };
+   CHECK(!agx3_g17p_native_indirect_compute_launch_append_bare(
+      &indirect_program, indirect.geometry_va, &bare_tight_sink));
+   CHECK(bare_tight_sink.length == 0);
+
    /* Every refusal leaves the sink untouched: a misaligned or out-of-range
     * geometry address, a zero one, and a sink one byte short. */
    static const uint64_t bad_geometry[] = {

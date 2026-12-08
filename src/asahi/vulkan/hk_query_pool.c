@@ -347,6 +347,8 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * updates) do not set imm_writes_need_flush and avoid the redundant flush.
     */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (unlikely(cs->pending_indirect.size))
+      hk_flush_pending_indirect(cmd, cs);
    /* Detach the queued writes before emitting so recursive lookups or error
     * paths cannot re-enter or double-drain this stream. */
    struct util_dynarray writes = cs->imm_writes;

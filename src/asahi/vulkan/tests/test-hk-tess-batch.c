@@ -635,6 +635,14 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 void
+hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
 hk_sync_note_xfer_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;

@@ -535,6 +535,25 @@ agx3_g17p_native_indirect_compute_launch_append(
 }
 
 bool
+agx3_g17p_native_indirect_compute_launch_append_bare(
+   const struct agx3_compute_program *program, uint64_t geometry_va,
+   struct agx3_compute_dispatch_sink *sink)
+{
+   if (!sink || (sink->capacity != 0 && !sink->data) ||
+       sink->length > sink->capacity ||
+       AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE > sink->capacity - sink->length)
+      return false;
+
+   uint8_t staged[AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE];
+   if (!agx3_g17p_native_indirect_launch_pack(program, geometry_va, staged))
+      return false;
+
+   memcpy(sink->data + sink->length, staged, sizeof(staged));
+   sink->length += sizeof(staged);
+   return true;
+}
+
+bool
 agx3_g17p_native_indirect_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_g17p_native_indirect_dispatch *dispatch,

@@ -162,6 +162,7 @@ hk_compute_pair_stream_eligible(const struct hk_cs *cs)
           cs->pack_dispatches == 1 && !cs->stream_linked &&
           !cs->calls_stream && !cs->sib_indirect &&
           !cs->uses_global_atomics && !cs->imm_writes.size &&
+          !cs->pending_indirect.size &&
           !cs->query_access && !cs->query_access_untracked &&
           !cs->query_access_ranges.size && !cs->imm_write_query_untracked &&
           !cs->imm_write_query_ranges.size && !cs->query_reset_pending &&
@@ -269,6 +270,7 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
        cs->timestamp.end.handle ||
        (cs->g17p_timestamp_query && !query_reset) ||
        cs->gen1_native_rq || cs->as_build || cs->imm_writes.size ||
+       cs->pending_indirect.size ||
        cs->g18_dispatch_sealed || cs->cdm_barrier_split)
       return NULL;
 
