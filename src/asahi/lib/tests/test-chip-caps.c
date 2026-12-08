@@ -34,7 +34,7 @@ static const unsigned all_caps =
    AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_SPARSE_BINDING |
    AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG |
    AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_VARYING_OUTPUT_128 |
-   AGX_CAP_GEN9_INTERCHANGE;
+   AGX_CAP_GEN9_INTERCHANGE | AGX_CAP_CDM_BATCHED_INDIRECT;
 
 /* Each chip of AGX_CHIPS has exactly one row, and the rows are in its
  * order. */
@@ -232,6 +232,20 @@ test_varying_output_128(void)
    }
 }
 
+/* AGX_CAP_CDM_BATCHED_INDIRECT is enabled on G15S and G17P where batched
+ * indirect compute grid-helper launches have been hardware-qualified; other
+ * chips stay off until verified. */
+static void
+test_cdm_batched_indirect(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_BATCHED_INDIRECT) ==
+                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G17P),
+                 c);
+   }
+}
+
 int
 main(void)
 {
@@ -245,6 +259,7 @@ main(void)
    test_pbe_queued_buffer_copy();
    test_gen9_interchange();
    test_varying_output_128();
+   test_cdm_batched_indirect();
 
    if (failures) {
       fprintf(stderr, "agx_chip_caps: %u of %u checks failed\n", failures,
