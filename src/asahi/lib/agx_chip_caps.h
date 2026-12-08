@@ -60,6 +60,13 @@ enum agx_chip_cap {
    /* Compressed DRM_FORMAT_MOD_APPLE_INTERCHANGE 2D scanout (in both Gallium
     * and Borealis) is enabled on this chip. */
    AGX_CAP_GEN9_INTERCHANGE = 1u << 8,
+
+   /* Consecutive indirect compute dispatches within one CDM stream may batch
+    * their 1-thread grid helpers before emitting a single barrier/flush and
+    * the mode-2 indirect launches (hk_flush_pending_indirect()). Qualified on
+    * G17P and G15S; other chips stay on per-dispatch indirect launches until
+    * verified on hardware. */
+   AGX_CAP_CDM_BATCHED_INDIRECT = 1u << 9,
 };
 
 /* What the admitted AGX2 chips (G13G, G13X, G14G, G14X) share. */
@@ -73,7 +80,7 @@ enum agx_chip_cap {
 #define AGX_CAPS_G17P                                                          \
    (AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |   \
     AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |                   \
-    AGX_CAP_VARYING_OUTPUT_128)
+    AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_CDM_BATCHED_INDIRECT)
 
 /* What the M5 parts (G17G, G17S, G17C, G17D) share. */
 #define AGX_CAPS_M5                                                            \
@@ -97,7 +104,8 @@ enum agx_chip_cap {
    X(G15S,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \
         AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
-        AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY,           \
+        AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
+        AGX_CAP_CDM_BATCHED_INDIRECT,                                          \
      __VA_ARGS__)                                                              \
    X(G15C, AGX_CAPS_NATIVE, __VA_ARGS__)                                       \
    X(G15D, 0, __VA_ARGS__)                                                     \

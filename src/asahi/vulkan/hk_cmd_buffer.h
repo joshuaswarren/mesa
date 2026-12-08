@@ -4318,6 +4318,12 @@ static inline void hk_flush_oq_pending(struct hk_cmd_buffer *cmd);
 static inline void hk_cs_destroy(struct hk_cs *cs);
 static void hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
                                                struct hk_cs **ptr);
+static inline bool
+hk_agx3_can_batch_indirect_compute(enum agx_chip chip)
+{
+   return agx_chip_has_cap(chip, AGX_CAP_CDM_BATCHED_INDIRECT);
+}
+
 void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
