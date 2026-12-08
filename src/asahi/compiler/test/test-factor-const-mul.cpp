@@ -368,3 +368,44 @@ TEST(FactorConstMul, ValueEquivalenceSymmetricGaussian32)
    ralloc_free(orig);
    ralloc_free(b.shader);
 }
+
+TEST(FactorConstMul, SignedOppositeAndIsubValueEquivalence32)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "factor-signed-isub-32");
+
+   nir_def *vals[5];
+   for (unsigned i = 0; i < 5; ++i)
+      vals[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, i * 4),
+                                       .range = 4);
+
+   /* 100 + 6*v0 - 6*v1 + (-11)*v2 - 11*v3 + (-6)*v4
+    * -> factors magnitude 6 (v0 - v1 - v4) and magnitude 11 (-(v2 + v3)). */
+   nir_def *acc = nir_imm_int(&b, 100);
+   acc = nir_iadd(&b, acc, nir_imul_imm(&b, vals[0], 6));
+   acc = nir_isub(&b, acc, nir_imul_imm(&b, vals[1], 6));
+   acc = nir_iadd(&b, acc, nir_imul_imm(&b, vals[2], -11));
+   acc = nir_isub(&b, acc, nir_imul_imm(&b, vals[3], 11));
+   acc = nir_iadd(&b, acc, nir_imul_imm(&b, vals[4], -6));
+   nir_store_global(&b, acc, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   nir_shader *orig = nir_shader_clone(NULL, b.shader);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 5u);
+   EXPECT_TRUE(agx_nir_opt_factor_const_mul(b.shader));
+   nir_opt_dce(b.shader);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 2u);
+
+   const uint32_t cases[][5] = {
+      {0u, 0u, 0u, 0u, 0u},
+      {1u, 2u, 3u, 4u, 5u},
+      {0x80000000u, 0xffffffffu, 0x12345678u, 0x7fffffffu, 0xfedcba98u},
+   };
+   for (const auto &v : cases) {
+      EXPECT_EQ(eval_push_const_u32(b.shader, v, 5),
+                eval_push_const_u32(orig, v, 5));
+   }
+
+   nir_validate_shader(b.shader, "factor-signed-isub-32");
+   ralloc_free(orig);
+   ralloc_free(b.shader);
+}
