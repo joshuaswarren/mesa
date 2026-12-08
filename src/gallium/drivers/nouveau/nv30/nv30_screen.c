@@ -208,7 +208,7 @@ nv30_init_screen_caps(struct nv30_screen *screen)
    caps->polygon_offset_clamp = false;
    caps->multisample_z_resolve = false;
    caps->resource_from_user_memory = false;
-   caps->device_reset_status_query = false;
+   caps->device_reset_status_query = true;
    caps->max_shader_patch_varyings = 0;
    caps->texture_float_linear = false;
    caps->texture_half_float_linear = false;

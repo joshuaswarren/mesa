@@ -51,6 +51,7 @@ struct nouveau_device {
    uint64_t gart_size;
    uint64_t vram_limit;
    uint64_t gart_limit;
+   bool device_lost;
 
    /* only pci info, class ids and and device type are set */
    struct nv_device_info info;

@@ -719,6 +719,8 @@ nouveau_bo_new(struct nouveau_device *dev, uint32_t flags, uint32_t align, uint6
 
    ret = drmCommandWriteRead(drm->fd, DRM_NOUVEAU_GEM_NEW, &req, sizeof(req));
    if (ret) {
+      if (unlikely(ret == -ENODEV))
+         p_atomic_set(&dev->device_lost, true);
       free(nvbo);
       return ret;
    }
@@ -934,6 +936,8 @@ nouveau_bo_wait(struct nouveau_bo *bo, uint32_t access, struct nouveau_client *c
    ret = drmCommandWrite(drm->fd, DRM_NOUVEAU_GEM_CPU_PREP, &req, sizeof(req));
    if (ret == 0)
       nvbo->access = 0;
+   else if (unlikely(ret == -ENODEV))
+      p_atomic_set(&bo->device->device_lost, true);
    return ret;
 }
 
@@ -1163,8 +1167,11 @@ pushbuf_submit(struct nouveau_pushbuf *push, struct nouveau_object *chan)
    if (chan->oclass != NOUVEAU_FIFO_CHANNEL_CLASS)
       return -EINVAL;
 
+   if (unlikely(p_atomic_read(&dev->device_lost)))
+      return -ENODEV;
+
    if (push->kick_notify && !push->kick_notify(push))
-      return -EINVAL;
+      return p_atomic_read(&dev->device_lost) ? -ENODEV : -EINVAL;
 
    nouveau_pushbuf_data(push, NULL, 0, 0);
 
@@ -1187,16 +1194,18 @@ pushbuf_submit(struct nouveau_pushbuf *push, struct nouveau_object *chan)
          pushbuf_dump(dev, krec, krec_id++, channel);
 
       ret = drmCommandWriteRead(drm->fd, DRM_NOUVEAU_GEM_PUSHBUF, &req, sizeof(req));
-      nvpb->suffix0 = req.suffix0;
-      nvpb->suffix1 = req.suffix1;
-      dev->vram_limit = (req.vram_available * nouveau_device(dev)->vram_limit_percent) / 100;
-      dev->gart_limit = (req.gart_available * nouveau_device(dev)->gart_limit_percent) / 100;
-
       if (ret) {
+         if (unlikely(ret == -ENODEV))
+            p_atomic_set(&dev->device_lost, true);
          err("kernel rejected pushbuf: %s\n", strerror(-ret));
          pushbuf_dump(dev, krec, krec_id++, channel);
          break;
       }
+
+      nvpb->suffix0 = req.suffix0;
+      nvpb->suffix1 = req.suffix1;
+      dev->vram_limit = (req.vram_available * nouveau_device(dev)->vram_limit_percent) / 100;
+      dev->gart_limit = (req.gart_available * nouveau_device(dev)->gart_limit_percent) / 100;
 
       kref = krec->buffer;
       for (i = 0; i < krec->nr_buffer; i++, kref++) {
@@ -1237,9 +1246,9 @@ pushbuf_flush(struct nouveau_pushbuf *push)
    kref = krec->buffer;
    for (i = 0; i < krec->nr_buffer; i++, kref++) {
       struct nouveau_bo *bo = (void *)(unsigned long)kref->user_priv;
-      ret = cli_kref_set(push->client, bo, NULL, NULL);
-      if (ret)
-         return ret;
+      int kret = cli_kref_set(push->client, bo, NULL, NULL);
+      if (kret)
+         return kret;
       nouveau_bo_ref(NULL, &bo);
    }
 
@@ -1693,8 +1702,9 @@ nouveau_pushbuf_data(struct nouveau_pushbuf *push, struct nouveau_bo *bo, uint64
 int
 nouveau_pushbuf_kick(struct nouveau_pushbuf *push)
 {
-   pushbuf_flush(push);
-   return pushbuf_validate(push, false);
+   int ret = pushbuf_flush(push);
+   int vret = pushbuf_validate(push, false);
+   return ret ? ret : vret;
 }
 
 int
@@ -1748,15 +1758,31 @@ nouveau_pushbuf_space(struct nouveau_pushbuf *push, uint32_t dwords, uint32_t re
        krec->nr_reloc + relocs >= NOUVEAU_GEM_MAX_RELOCS ||
        krec->nr_push + pushes >= NOUVEAU_GEM_MAX_PUSH) {
       if (nvpb->bo && krec->nr_buffer)
-         pushbuf_flush(push);
+         ret = pushbuf_flush(push);
       flushed = true;
    }
 
    /* if necessary, switch to new buffer */
    if (bo) {
-      ret = nouveau_bo_map(bo, NOUVEAU_BO_WR, push->client);
-      if (ret)
-         return ret;
+      int mret = nouveau_bo_map(bo, NOUVEAU_BO_WR, push->client);
+      if (mret) {
+         nouveau_bo_ref(NULL, &bo);
+         /* On device loss, nothing is executing from nvpb->bo; rewind into the
+          * still-mapped buffer so callers that ignore PUSH_SPACE failure cannot
+          * write past push->end. On a live device, earlier accepted batches in
+          * nvpb->bo may still be in flight regardless of the latest submit
+          * result, so only rewind once nouveau_bo_wait confirms nvpb->bo is idle.
+          */
+         if (nvpb->bo && nvpb->ptr &&
+             (p_atomic_read(&client->device->device_lost) ||
+              nouveau_bo_wait(nvpb->bo, NOUVEAU_BO_WR, push->client) == 0 ||
+              p_atomic_read(&client->device->device_lost))) {
+            nvpb->bgn = nvpb->ptr;
+            push->cur = nvpb->ptr;
+            pushbuf_kref(push, nvpb->bo, push->flags);
+         }
+         return ret ? ret : mret;
+      }
 
       nouveau_pushbuf_data(push, NULL, 0, 0);
       nouveau_bo_ref(bo, &nvpb->bo);
@@ -1770,7 +1796,11 @@ nouveau_pushbuf_space(struct nouveau_pushbuf *push, uint32_t dwords, uint32_t re
    }
 
    pushbuf_kref(push, nvpb->bo, push->flags);
-   return flushed ? pushbuf_validate(push, false) : 0;
+   if (flushed) {
+      int vret = pushbuf_validate(push, false);
+      return ret ? ret : vret;
+   }
+   return ret;
 }
 
 int

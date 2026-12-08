@@ -422,10 +422,9 @@ nvc0_hw_get_query_result_resource(struct nvc0_context *nvc0,
     */
    if (hq->is64bit) {
       if (!nouveau_fence_next_if_current(&nvc0->base, hq->fence)) {
-         NOUVEAU_ERR("Could not allocate new fence. Aborting!");
-
-         /* TODO: report dead context instead */
-         os_abort();
+         NOUVEAU_ERR("Could not allocate new fence.\n");
+         nouveau_context_mark_device_lost(&nvc0->base);
+         return;
       }
    }
 
@@ -650,10 +649,9 @@ nvc0_hw_query_fifo_wait(struct nvc0_context *nvc0, struct nvc0_query *q)
    /* ensure the query's fence has been emitted */
    if (hq->is64bit) {
       if (!nouveau_fence_next_if_current(&nvc0->base, hq->fence)) {
-         NOUVEAU_ERR("Could not allocate new fence. Aborting!");
-
-         /* TODO: report dead context instead */
-         os_abort();
+         NOUVEAU_ERR("Could not allocate new fence.\n");
+         nouveau_context_mark_device_lost(&nvc0->base);
+         return;
       }
    }
 

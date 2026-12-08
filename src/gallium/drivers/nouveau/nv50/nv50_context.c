@@ -185,6 +185,9 @@ nv50_destroy(struct pipe_context *pipe)
 {
    struct nv50_context *nv50 = nv50_context(pipe);
 
+   memset(&nv50->base.device_reset_callback, 0,
+          sizeof(nv50->base.device_reset_callback));
+
    simple_mtx_lock(&nv50->screen->state_lock);
    if (nv50->screen->cur_ctx == nv50) {
       nv50->screen->cur_ctx = NULL;

@@ -151,6 +151,9 @@ nv30_context_destroy(struct pipe_context *pipe)
 {
    struct nv30_context *nv30 = nv30_context(pipe);
 
+   memset(&nv30->base.device_reset_callback, 0,
+          sizeof(nv30->base.device_reset_callback));
+
    if (nv30->blitter)
       util_blitter_destroy(nv30->blitter);
 
