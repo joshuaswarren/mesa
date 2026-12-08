@@ -1423,6 +1423,7 @@ nir_shader *hk_build_task_mesh_object(enum agx_chip chip);
 
 /* Lower provably non-overflowing 32-bit scalar uadd_sat(term, k) to iadd.nuw. */
 bool hk_nir_lower_aligned_uadd_sat(nir_shader *nir);
+bool hk_nir_merge_bounded_scalar_stores(nir_shader *nir);
 
 /* Lower naturally aligned robust2 UBO loads via 64-byte record (or vec4
  * element) bounds checks. */
