@@ -38,9 +38,11 @@
 #include <unistd.h>
 #include <utime.h>
 
+#include "c11/threads.h"
 #include "util/detect_os.h"
 #include "util/disk_cache_os.h"
 #include "util/disk_cache.h"
+#include "util/hash_table.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
 #include "util/ralloc.h"
@@ -1519,5 +1521,277 @@ TEST_F(Cache, DeleteOldCache)
    unlink(file_name);
    rmdir(cache_dir_name);
    rmdir(dir_name);
+#endif
+}
+
+#ifdef ENABLE_SHADER_CACHE
+struct in_flight_blocker {
+   mtx_t lock;
+   cnd_t entered_cnd;
+   cnd_t release_cnd;
+   unsigned entered;
+   bool release;
+};
+
+static void
+in_flight_blocker_execute(void *job, void *gdata, int thread_index)
+{
+   struct in_flight_blocker *b = (struct in_flight_blocker *)job;
+
+   mtx_lock(&b->lock);
+   b->entered++;
+   cnd_signal(&b->entered_cnd);
+   while (!b->release)
+      cnd_wait(&b->release_cnd, &b->lock);
+   mtx_unlock(&b->lock);
+}
+
+static uint32_t
+in_flight_entry_count(struct disk_cache *cache)
+{
+   uint32_t count = 0;
+
+   simple_mtx_lock(&cache->in_flight_lock);
+   if (cache->in_flight_table)
+      count = _mesa_hash_table_num_entries(cache->in_flight_table);
+   simple_mtx_unlock(&cache->in_flight_lock);
+
+   return count;
+}
+#endif
+
+TEST_F(Cache, InFlightPutAndGet)
+{
+#ifndef ENABLE_SHADER_CACHE
+   GTEST_SKIP() << "ENABLE_SHADER_CACHE not defined.";
+#elif DETECT_OS_ANDROID
+   GTEST_SKIP() << "Android uses blob callbacks instead of disk files.";
+#else
+   os_set_option("MESA_SHADER_CACHE_DISABLE", "false", true);
+   os_set_option("MESA_DISK_CACHE_SINGLE_FILE", "false", true);
+   os_set_option("MESA_DISK_CACHE_DATABASE", "false", true);
+   os_set_option("MESA_DISK_CACHE_MULTI_FILE", "true", true);
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "1M", true);
+   os_set_option("MESA_SHADER_CACHE_DIR", CACHE_TEST_TMP "/in-flight", true);
+
+   struct disk_cache *cache = disk_cache_create("in_flight_test", "make_check", 0);
+   ASSERT_NE(cache, nullptr);
+   ASSERT_EQ(cache->type, DISK_CACHE_MULTI_FILE);
+   EXPECT_EQ(in_flight_entry_count(cache), 0u);
+
+   /* Park all queue worker threads so subsequent puts stay in flight until we
+    * release them, proving disk_cache_get() serves them before the files exist. */
+   util_queue_adjust_num_threads(&cache->cache_queue,
+                                 cache->cache_queue.max_threads, false);
+   const unsigned nthreads = cache->cache_queue.num_threads;
+   ASSERT_GT(nthreads, 0u);
+
+   struct InFlightBlockerGuard {
+      struct in_flight_blocker blocker = {};
+      struct util_queue_fence *fences = nullptr;
+      unsigned nthreads = 0;
+      bool released = false;
+
+      InFlightBlockerGuard(struct util_queue *q, unsigned n) : nthreads(n) {
+         mtx_init(&blocker.lock, mtx_plain);
+         cnd_init(&blocker.entered_cnd);
+         cnd_init(&blocker.release_cnd);
+         fences = (struct util_queue_fence *)calloc(n, sizeof(*fences));
+         if (fences) {
+            for (unsigned i = 0; i < n; i++) {
+               util_queue_fence_init(&fences[i]);
+               util_queue_add_job(q, &blocker, &fences[i],
+                                  in_flight_blocker_execute, NULL, 0);
+            }
+            mtx_lock(&blocker.lock);
+            while (blocker.entered < n)
+               cnd_wait(&blocker.entered_cnd, &blocker.lock);
+            mtx_unlock(&blocker.lock);
+         }
+      }
+
+      void release() {
+         if (released)
+            return;
+         released = true;
+         if (fences) {
+            mtx_lock(&blocker.lock);
+            blocker.release = true;
+            cnd_broadcast(&blocker.release_cnd);
+            mtx_unlock(&blocker.lock);
+            for (unsigned i = 0; i < nthreads; i++) {
+               util_queue_fence_wait(&fences[i]);
+               util_queue_fence_destroy(&fences[i]);
+            }
+            free(fences);
+            fences = nullptr;
+         }
+         cnd_destroy(&blocker.release_cnd);
+         cnd_destroy(&blocker.entered_cnd);
+         mtx_destroy(&blocker.lock);
+      }
+
+      ~InFlightBlockerGuard() { release(); }
+   };
+
+   const char blob1[] = "in-flight put payload one";
+   const char blob2[] = "in-flight nocopy payload two";
+   const char blob3_v1[] = "in-flight overwrite version one";
+   const char blob3_v2[] = "in-flight overwrite version two (newer)";
+   const char blob4[] = "in-flight removed payload";
+   uint8_t key1[BLAKE3_KEY_LEN];
+   uint8_t key2[BLAKE3_KEY_LEN];
+   uint8_t key3[BLAKE3_KEY_LEN];
+   uint8_t key4[BLAKE3_KEY_LEN];
+   disk_cache_compute_key(cache, blob1, sizeof(blob1), key1);
+   disk_cache_compute_key(cache, blob2, sizeof(blob2), key2);
+   disk_cache_compute_key(cache, blob3_v1, sizeof(blob3_v1), key3);
+   disk_cache_compute_key(cache, blob4, sizeof(blob4), key4);
+
+   char *filename1 = disk_cache_get_cache_filename(cache, key1);
+   char *filename2 = disk_cache_get_cache_filename(cache, key2);
+   ASSERT_NE(filename1, nullptr);
+   ASSERT_NE(filename2, nullptr);
+
+   struct stat st;
+   size_t size = 0;
+   char *result = nullptr;
+   {
+      InFlightBlockerGuard guard(&cache->cache_queue, nthreads);
+      ASSERT_NE(guard.fences, nullptr);
+
+      /* 1. disk_cache_put() followed by immediate disk_cache_get() before write. */
+      disk_cache_put(cache, key1, blob1, sizeof(blob1), NULL);
+      EXPECT_NE(stat(filename1, &st), 0) << "file should not exist before worker runs";
+
+      size = 0;
+      result = (char *)disk_cache_get(cache, key1, &size);
+      ASSERT_NE(result, nullptr);
+      EXPECT_EQ(size, sizeof(blob1));
+      EXPECT_STREQ(result, blob1);
+      free(result);
+
+      /* 2. disk_cache_put_nocopy() followed by immediate disk_cache_get(). */
+      char *nocopy_buf = (char *)malloc(sizeof(blob2));
+      ASSERT_NE(nocopy_buf, nullptr);
+      memcpy(nocopy_buf, blob2, sizeof(blob2));
+      disk_cache_put_nocopy(cache, key2, nocopy_buf, sizeof(blob2), NULL);
+      EXPECT_NE(stat(filename2, &st), 0) << "file should not exist before worker runs";
+
+      size = 0;
+      result = (char *)disk_cache_get(cache, key2, &size);
+      ASSERT_NE(result, nullptr);
+      EXPECT_EQ(size, sizeof(blob2));
+      EXPECT_STREQ(result, blob2);
+      free(result);
+
+      /* 3. Overwriting an in-flight key returns the latest put's data. */
+      disk_cache_put(cache, key3, blob3_v1, sizeof(blob3_v1), NULL);
+      disk_cache_put(cache, key3, blob3_v2, sizeof(blob3_v2), NULL);
+      size = 0;
+      result = (char *)disk_cache_get(cache, key3, &size);
+      ASSERT_NE(result, nullptr);
+      EXPECT_EQ(size, sizeof(blob3_v2));
+      EXPECT_STREQ(result, blob3_v2);
+      free(result);
+
+      /* 4. disk_cache_remove() drops an in-flight entry and cancels its write. */
+      disk_cache_put(cache, key4, blob4, sizeof(blob4), NULL);
+      EXPECT_EQ(in_flight_entry_count(cache), 4u);
+      disk_cache_remove(cache, key4);
+      EXPECT_EQ(in_flight_entry_count(cache), 3u);
+      size = 0;
+      result = (char *)disk_cache_get(cache, key4, &size);
+      EXPECT_EQ(result, nullptr);
+      EXPECT_EQ(size, 0u);
+   }
+
+   disk_cache_wait_for_idle(cache);
+
+   /* Once the async put jobs finish, all in-flight entries must be gone. */
+   EXPECT_EQ(in_flight_entry_count(cache), 0u);
+   EXPECT_EQ(stat(filename1, &st), 0) << "file1 should exist on disk after idle";
+   EXPECT_EQ(stat(filename2, &st), 0) << "file2 should exist on disk after idle";
+
+   /* Removed in-flight entry must not be written to disk after unblocking. */
+   size = 0;
+   result = (char *)disk_cache_get(cache, key4, &size);
+   EXPECT_EQ(result, nullptr);
+   EXPECT_EQ(size, 0u);
+
+   /* Superseded in-flight entry must not overwrite the newer payload on disk. */
+   size = 0;
+   result = (char *)disk_cache_get(cache, key3, &size);
+   ASSERT_NE(result, nullptr);
+   EXPECT_EQ(size, sizeof(blob3_v2));
+   EXPECT_STREQ(result, blob3_v2);
+   free(result);
+
+   /* Disk hits must succeed and must NOT repopulate the in-flight table. */
+   size = 0;
+   result = (char *)disk_cache_get(cache, key1, &size);
+   ASSERT_NE(result, nullptr);
+   EXPECT_EQ(size, sizeof(blob1));
+   EXPECT_STREQ(result, blob1);
+   free(result);
+
+   size = 0;
+   result = (char *)disk_cache_get(cache, key2, &size);
+   ASSERT_NE(result, nullptr);
+   EXPECT_EQ(size, sizeof(blob2));
+   EXPECT_STREQ(result, blob2);
+   free(result);
+
+   EXPECT_EQ(in_flight_entry_count(cache), 0u)
+      << "disk hits must not populate in-flight table";
+
+   /* Removing the on-disk file directly must cause a miss, proving no copy
+    * lingered in memory after job completion. */
+   EXPECT_EQ(unlink(filename1), 0);
+   size = 0;
+   result = (char *)disk_cache_get(cache, key1, &size);
+   EXPECT_EQ(result, nullptr);
+   EXPECT_EQ(size, 0u);
+
+   /* Exercise concurrent puts, nocopy puts, gets, and removes with live workers. */
+   for (unsigned i = 0; i < 64; i++) {
+      char payload[64];
+      int len = snprintf(payload, sizeof(payload), "concurrent-item-%u", i);
+      ASSERT_GT(len, 0);
+      uint8_t k[BLAKE3_KEY_LEN];
+      disk_cache_compute_key(cache, payload, (size_t)len + 1, k);
+      if (i % 2 == 0) {
+         disk_cache_put(cache, k, payload, (size_t)len + 1, NULL);
+      } else {
+         char *copy = (char *)malloc((size_t)len + 1);
+         ASSERT_NE(copy, nullptr);
+         memcpy(copy, payload, (size_t)len + 1);
+         disk_cache_put_nocopy(cache, k, copy, (size_t)len + 1, NULL);
+      }
+      size = 0;
+      result = (char *)disk_cache_get(cache, k, &size);
+      ASSERT_NE(result, nullptr);
+      EXPECT_EQ(size, (size_t)len + 1);
+      EXPECT_STREQ(result, payload);
+      free(result);
+      if (i % 4 == 3)
+         disk_cache_remove(cache, k);
+   }
+   disk_cache_wait_for_idle(cache);
+   EXPECT_EQ(in_flight_entry_count(cache), 0u);
+
+   free(filename1);
+   free(filename2);
+   disk_cache_destroy(cache);
+
+   os_unset_option("MESA_SHADER_CACHE_DIR");
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+   os_unset_option("MESA_DISK_CACHE_MULTI_FILE");
+   os_unset_option("MESA_DISK_CACHE_DATABASE");
+   os_unset_option("MESA_DISK_CACHE_SINGLE_FILE");
+   os_unset_option("MESA_SHADER_CACHE_DISABLE");
+
+   int err = rmrf_local(CACHE_TEST_TMP);
+   EXPECT_EQ(err, 0) << "Removing " CACHE_TEST_TMP;
 #endif
 }
