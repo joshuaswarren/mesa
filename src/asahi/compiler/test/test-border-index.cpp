@@ -95,6 +95,26 @@ TEST(BorderIndex, MatchesOnlyRelatedImmutableDescriptorFields)
       nir_get_scalar(bad_ior, 0),
       nir_get_scalar(dyn_load(ptr, dyn, 34, false, false), 0), 8));
 
+   /* Vectorized 16x2 load: component 1 at offset 40 equals scalar offset 42. */
+   nir_def *vec_orig = nir_load_global_constant(
+      &b, 2, 16, nir_iadd(&b, ptr, nir_u2u64(&b, nir_ior_imm(&b, pow2_dyn, 40))),
+      .access = ACCESS_CAN_SPECULATE, .align_mul = 4);
+   EXPECT_TRUE(hk_nir_border_indices_same_descriptor(
+      nir_get_scalar(vec_orig, 1), nir_get_scalar(ior_unb, 0), 8));
+   EXPECT_FALSE(hk_nir_border_indices_same_descriptor(
+      nir_get_scalar(vec_orig, 0), nir_get_scalar(ior_unb, 0), 8));
+
+   /* Widened 32-bit load unpacked to 16-bit high half at offset 40 -> 42. */
+   nir_def *wide_orig = nir_load_global_constant(
+      &b, 1, 32, nir_iadd(&b, ptr, nir_u2u64(&b, nir_ior_imm(&b, pow2_dyn, 40))),
+      .access = ACCESS_CAN_SPECULATE, .align_mul = 4);
+   EXPECT_TRUE(hk_nir_border_indices_same_descriptor(
+      nir_get_scalar(nir_unpack_32_2x16_split_y(&b, wide_orig), 0),
+      nir_get_scalar(ior_unb, 0), 8));
+   EXPECT_FALSE(hk_nir_border_indices_same_descriptor(
+      nir_get_scalar(nir_unpack_32_2x16_split_x(&b, wide_orig), 0),
+      nir_get_scalar(ior_unb, 0), 8));
+
    nir_validate_shader(b.shader, "border descriptor provenance");
    ralloc_free(b.shader);
 }

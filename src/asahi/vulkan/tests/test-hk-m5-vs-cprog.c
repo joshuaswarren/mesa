@@ -182,8 +182,10 @@ check_policy(void)
 
       struct agx_shader_info res_info = rt_info;
       res_info.uses_resource_info_query = true;
-      CHECK(!hk_agx3_compute_cprog_supported(
+      CHECK(hk_agx3_compute_cprog_supported(
          chip, true, MESA_SHADER_COMPUTE, &hk_info, &res_info, max_spill_B));
+      CHECK(!hk_agx3_compute_cprog_supported(
+         chip, false, MESA_SHADER_COMPUTE, &hk_info, &res_info, max_spill_B));
 
       struct agx_shader_info unqualified = rt_info;
       unqualified.agx3_preamble_tps_inputs = false;

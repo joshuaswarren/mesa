@@ -366,6 +366,8 @@ for s in range(1, 5):
         (imsub(a, b, ('ishl(is_used_once)', c, s)), ('imsubshl_agx', a, b, c, s)),
 
         # The above but after the below shift lowering
+        (('iadd', a, ('imadshl_agx(is_used_once)', 0, 1, c, s)), iaddshl(a, c, s)),
+        (('isub', a, ('imadshl_agx(is_used_once)', 0, 1, c, s)), isubshl(a, c, s)),
         (imad(a, b, ('imadshl_agx(is_used_once)', 0, 1, c, s)), ('imadshl_agx', a, b, c, s)),
         (imsub(a, b, ('imadshl_agx(is_used_once)', 0, 1, c, s)), ('imsubshl_agx', a, b, c, s)),
 
