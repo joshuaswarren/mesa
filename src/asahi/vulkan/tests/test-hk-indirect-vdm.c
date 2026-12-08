@@ -311,13 +311,14 @@ test_chip_gating(void)
 
 static uint32_t
 reference_coalesce(const struct libagx_indirect_cmd_u32 *in, uint32_t count,
-                   struct libagx_indirect_cmd_u32 *out)
+                   bool allow_merge, struct libagx_indirect_cmd_u32 *out)
 {
    uint32_t n = 0u;
    for (uint32_t i = 0; i < count; ++i) {
       if (!libagx_indirect_cmd_nonempty(in[i]))
          continue;
-      if (n > 0u && libagx_indirect_cmd_can_merge(out[n - 1u], in[i]))
+      if (allow_merge && n > 0u &&
+          libagx_indirect_cmd_can_merge(out[n - 1u], in[i]))
          out[n - 1u].instance_count += in[i].instance_count;
       else
          out[n++] = in[i];
@@ -326,9 +327,10 @@ reference_coalesce(const struct libagx_indirect_cmd_u32 *in, uint32_t count,
 }
 
 static void
-run_coalesce_case(enum agx_chip chip, bool indexed, bool republishes,
-                  bool with_count, uint32_t max_draws, uint32_t runtime_count,
-                  uint32_t in_stride, const struct libagx_indirect_cmd_u32 *cmds)
+run_coalesce_case(enum agx_chip chip, bool indexed, bool allow_merge,
+                  bool republishes, bool with_count, uint32_t max_draws,
+                  uint32_t runtime_count, uint32_t in_stride,
+                  const struct libagx_indirect_cmd_u32 *cmds)
 {
    const uint32_t cmd_size = indexed ? 20u : 16u;
    const uint32_t param_off = indexed ? 12u : 8u;
@@ -462,7 +464,9 @@ run_coalesce_case(enum agx_chip chip, bool indexed, bool republishes,
       .coalesced_cmds_out = (uintptr_t)out_cmds,
       .sub_vdm_compact = sub_vdm_compact_base,
       .chunk_vdm_stride_B = chunk_vdm_stride_B,
-      .indexed = indexed ? 1u : 0u,
+      .indexed =
+         (indexed ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED : 0u) |
+         (allow_merge ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE : 0u),
    };
    if (republishes) {
       desc.base.relocs[0] = (struct libagx_indirect_ioto_reloc){
@@ -509,10 +513,12 @@ run_coalesce_case(enum agx_chip chip, bool indexed, bool republishes,
 
       uint32_t num_runs = 0u;
       if (num_nonempty > 0u) {
+         const bool desc_allow_merge =
+            (desc.indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE) != 0u;
          for (uint32_t lid = 0; lid < num_nonempty; ++lid) {
             uint32_t is_start = 0u, is_end = 0u;
             libagx_indirect_vdm_coalesce_chunk_classify(
-               sh_cmd, lid, num_nonempty, &is_start, &is_end);
+               sh_cmd, lid, num_nonempty, desc_allow_merge, &is_start, &is_end);
             const uint32_t run_id = num_runs;
             if (is_start) {
                sh_run_start[run_id] = (uint16_t)lid;
@@ -545,8 +551,10 @@ run_coalesce_case(enum agx_chip chip, bool indexed, bool republishes,
             ? MIN2(LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE, eff_count - wg_start)
             : 0u;
       const uint32_t exp_runs =
-         wg_len ? reference_coalesce(cmds + wg_start, wg_len, expected_chunk)
-                : 0u;
+         wg_len
+            ? reference_coalesce(cmds + wg_start, wg_len, allow_merge,
+                                 expected_chunk)
+            : 0u;
       CHECK(wg_runs[wg] == exp_runs);
 
       for (uint32_t r = 0; r < exp_runs; ++r) {
@@ -634,24 +642,27 @@ test_gpu_vdm_coalescer(void)
    CHECK(buf);
    for (uint32_t i = 0; i < 1024u; ++i)
       buf[i] = (struct libagx_indirect_cmd_u32){6u, 1u, 0u, 0u, i};
-   run_coalesce_case(AGX_CHIP_G16G, false, true, false, 1024u, 0u, 16u, buf);
-   run_coalesce_case(AGX_CHIP_G17P, true, true, false, 1024u, 0u, 24u, buf);
-   run_coalesce_case(AGX_CHIP_G17S, false, false, true, 1024u, 700u, 20u, buf);
+   run_coalesce_case(AGX_CHIP_G16G, false, true, true, false, 1024u, 0u, 16u, buf);
+   run_coalesce_case(AGX_CHIP_G17P, true, true, true, false, 1024u, 0u, 24u, buf);
+   run_coalesce_case(AGX_CHIP_G17S, false, true, false, true, 1024u, 700u, 20u, buf);
+   /* Empty-draw compaction with run merging disabled (allow_merge = false). */
+   run_coalesce_case(AGX_CHIP_G17P, true, false, true, false, 1024u, 0u, 20u, buf);
    /* Runtime count == 0 jumps directly to return_compact from chunk 0. */
-   run_coalesce_case(AGX_CHIP_G16G, false, true, true, 1024u, 0u, 16u, buf);
+   run_coalesce_case(AGX_CHIP_G16G, false, true, true, true, 1024u, 0u, 16u, buf);
 
    /* 2. All empty draws and alternating empty/non-empty chunks. */
    for (uint32_t i = 0; i < 1024u; ++i)
       buf[i] = (struct libagx_indirect_cmd_u32){(i & 1u) ? 0u : 6u,
                                                 (i & 1u) ? 1u : 0u, 0u, 0u, i};
-   run_coalesce_case(AGX_CHIP_G16G, false, true, false, 512u, 0u, 16u, buf);
-   run_coalesce_case(AGX_CHIP_G16G, true, true, true, 512u, 0u, 20u, buf);
+   run_coalesce_case(AGX_CHIP_G16G, false, true, true, false, 512u, 0u, 16u, buf);
+   run_coalesce_case(AGX_CHIP_G16G, true, true, true, true, 512u, 0u, 20u, buf);
    /* Chunk 0 and chunk 2 completely empty; chunks 1 and 3 populated. */
    for (uint32_t i = 256u; i < 512u; ++i)
       buf[i] = (struct libagx_indirect_cmd_u32){6u, 1u, 0u, 0u, i};
    for (uint32_t i = 768u; i < 900u; ++i)
       buf[i] = (struct libagx_indirect_cmd_u32){12u, 2u, 3u, 1u, (i - 768u) * 2u};
-   run_coalesce_case(AGX_CHIP_G16G, true, true, false, 1024u, 0u, 20u, buf);
+   run_coalesce_case(AGX_CHIP_G16G, true, true, true, false, 1024u, 0u, 20u, buf);
+   run_coalesce_case(AGX_CHIP_G17P, true, false, true, false, 1024u, 0u, 20u, buf);
 
    /* 3. Mixed culled/live runs, interior splits, non-contiguous firstInstance,
     * varying vertex/bias, and u32 wraparound/overflow boundaries. */
@@ -672,10 +683,11 @@ test_gpu_vdm_coalescer(void)
    buf[2046] = (struct libagx_indirect_cmd_u32){6u, 0x80u, 0u, 0u, 0xffffff00u};
    buf[2047] = (struct libagx_indirect_cmd_u32){6u, 0x100u, 0u, 0u, 0xffffff80u};
 
-   run_coalesce_case(AGX_CHIP_G16G, false, true, false, 2048u, 0u, 16u, buf);
-   run_coalesce_case(AGX_CHIP_G16G, true, true, false, 2048u, 0u, 28u, buf);
-   run_coalesce_case(AGX_CHIP_G17P, false, true, true, 2048u, 2048u, 16u, buf);
-   run_coalesce_case(AGX_CHIP_G17S, true, false, true, 2048u, 1234u, 20u, buf);
+   run_coalesce_case(AGX_CHIP_G16G, false, true, true, false, 2048u, 0u, 16u, buf);
+   run_coalesce_case(AGX_CHIP_G16G, true, true, true, false, 2048u, 0u, 28u, buf);
+   run_coalesce_case(AGX_CHIP_G17P, false, true, true, true, 2048u, 2048u, 16u, buf);
+   run_coalesce_case(AGX_CHIP_G17P, true, false, true, true, 2048u, 1234u, 20u, buf);
+   run_coalesce_case(AGX_CHIP_G17S, true, true, false, true, 2048u, 1234u, 20u, buf);
 
    /* 4. Boundary draw counts + cull_mdi shape (4096 visible of 16384 max). */
    const uint32_t edge_counts[] = {2u, 255u, 256u, 257u, 16384u};
@@ -693,11 +705,11 @@ test_gpu_vdm_coalescer(void)
             inst += ic;
          }
       }
-      run_coalesce_case(AGX_CHIP_G16G, (e & 1u) != 0u, true, false, n, 0u,
+      run_coalesce_case(AGX_CHIP_G16G, (e & 1u) != 0u, true, true, false, n, 0u,
                         (e & 1u) ? 20u : 16u, buf);
    }
-   run_coalesce_case(AGX_CHIP_G16G, true, true, true, 16384u, 4096u, 20u, buf);
-   run_coalesce_case(AGX_CHIP_G16G, true, true, true, 16384u, 99999u, 20u, buf);
+   run_coalesce_case(AGX_CHIP_G16G, true, true, true, true, 16384u, 4096u, 20u, buf);
+   run_coalesce_case(AGX_CHIP_G16G, true, true, true, true, 16384u, 99999u, 20u, buf);
 
    free(buf);
 }
