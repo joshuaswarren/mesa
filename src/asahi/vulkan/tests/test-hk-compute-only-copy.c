@@ -33,6 +33,10 @@ static unsigned vk_meta_resolve_calls;
 static unsigned vk_meta_blit_calls;
 static uint32_t last_copy_image_blocksize_B;
 static enum agx_barrier last_copy_image_barrier;
+static unsigned last_copy_image_idx;
+static struct agx_grid last_copy_image_grid;
+static struct libagx_copy_image_args last_copy_image_args;
+static unsigned copy_image_dispatches;
 static enum agx_barrier last_copy_uint4_barrier;
 static unsigned copy_uint4_dispatches;
 
@@ -102,6 +106,10 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       const struct libagx_copy_image_args *args = data;
       last_copy_image_blocksize_B = args->blocksize_B;
       last_copy_image_barrier = barrier;
+      last_copy_image_idx = idx;
+      last_copy_image_grid = grid;
+      last_copy_image_args = *args;
+      copy_image_dispatches++;
    } else if (idx == LIBAGX_COPY_UINT4) {
       last_copy_uint4_barrier = barrier;
       copy_uint4_dispatches++;
@@ -295,6 +303,10 @@ reset_counters(void)
    vk_meta_blit_calls = 0;
    last_copy_image_blocksize_B = 0;
    last_copy_image_barrier = AGX_BARRIER_NONE;
+   last_copy_image_idx = 0;
+   memset(&last_copy_image_grid, 0, sizeof(last_copy_image_grid));
+   memset(&last_copy_image_args, 0, sizeof(last_copy_image_args));
+   copy_image_dispatches = 0;
    last_copy_uint4_barrier = AGX_BARRIER_NONE;
    copy_uint4_dispatches = 0;
    fill_dispatch_count = 0;
@@ -365,6 +377,7 @@ test_chip(enum agx_chip chip)
    pdev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_ONLY;
    pdev->vk.properties.maxImageDimension3D = 2048;
    pdev->vk.properties.maxComputeWorkGroupCount[0] = 65535;
+   pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
    const VkSampleCountFlags sc =
       VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT |
       (agx_chip_g17_m5(chip) ? VK_SAMPLE_COUNT_8_BIT : 0);
@@ -1348,6 +1361,200 @@ test_zero_init_compressed_transition(enum agx_chip chip)
    free(pdev);
 }
 
+static void
+test_copy_image_3d_dispatch(enum agx_chip chip)
+{
+   struct hk_instance instance = {0};
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(pdev && dev && pool && cmd);
+
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   instance.vk.base.client_visible = true;
+   list_inithead(&instance.vk.debug_utils.callbacks);
+   list_inithead(&instance.vk.debug_report.callbacks);
+   vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev->vk.instance = &instance.vk;
+   pdev->dev.chip = chip;
+   pdev->vk.properties.maxImageDimension3D = 2048;
+   pdev->vk.properties.maxComputeWorkGroupCount[0] = 65535;
+   pdev->vk.properties.maxComputeWorkGroupCount[1] = 65535;
+   pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
+   pdev->vk.properties.framebufferColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+   pdev->vk.properties.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+   pdev->vk.properties.framebufferStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   assert(hk_device_init_meta(dev) == VK_SUCCESS);
+   VkDevice device = hk_device_to_handle(dev);
+
+   /* 1. Multi-slice BC7 (16 B/block) 2D-array B2I collapses to one 3D dispatch
+    *    with exact 64-bit slice strides and aligned width variant > 0. */
+   VkImageCreateInfo bc_ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_BC7_UNORM_BLOCK,
+      .extent = { 64, 64, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 8,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImage bc_handle = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &bc_ci, NULL, &bc_handle) == VK_SUCCESS);
+   struct hk_image *bc_img = hk_image_from_handle(bc_handle);
+   bc_img->planes[0].addr = 0x20000000ull;
+
+   struct hk_buffer buf = {0};
+   vk_object_base_init(&dev->vk, &buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+   buf.vk.size = 64 * 64 * 8;
+   buf.vk.device_address = 0x10000000ull;
+
+   VkBufferImageCopy2 reg = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+      .bufferOffset = 0,
+      .imageSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 8,
+      },
+      .imageExtent = { 64, 64, 1 },
+   };
+   VkCopyBufferToImageInfo2 b2i = {
+      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+      .srcBuffer = hk_buffer_to_handle(&buf),
+      .dstImage = bc_handle,
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = &reg,
+   };
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(copy_image_dispatches == 1);
+   assert(last_copy_image_grid.count[2] == 8);
+   assert(last_copy_image_args.slice_count == 8);
+   assert(last_copy_image_args.dest_slice_stride_B ==
+          bc_img->planes[0].layout.layer_stride_B);
+   assert(last_copy_image_args.src_slice_stride_B == 16 * 16 * 16);
+   assert(last_copy_image_idx != LIBAGX_COPY_IMAGE_0);
+
+   /* 2. slice_count > maxComputeWorkGroupCount[2] falls back to per-slice
+    *    dispatches cleanly. */
+   pdev->vk.properties.maxComputeWorkGroupCount[2] = 4;
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(copy_image_dispatches == 8);
+   assert(last_copy_image_grid.count[2] == 1);
+   pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
+
+   /* 3. Multi-slice sub-region raw 3D image-to-image copy collapses to one 3D
+    *    dispatch with exact first-slice offsets and layer strides (sub-rect
+    *    disables linear_slice_B). */
+   VkImageCreateInfo img3d_ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_3D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 64, 64, 8 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImage src3d_h = VK_NULL_HANDLE, dst3d_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &img3d_ci, NULL, &src3d_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &img3d_ci, NULL, &dst3d_h) == VK_SUCCESS);
+   struct hk_image *src3d = hk_image_from_handle(src3d_h);
+   struct hk_image *dst3d = hk_image_from_handle(dst3d_h);
+   src3d->planes[0].addr = 0x30000000ull;
+   dst3d->planes[0].addr = 0x40000000ull;
+
+   VkImageCopy2 ic = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .srcOffset = { 4, 4, 1 },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .dstOffset = { 8, 8, 2 },
+      .extent = { 32, 32, 5 },
+   };
+   VkCopyImageInfo2 ci2 = {
+      .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+      .srcImage = src3d_h,
+      .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .dstImage = dst3d_h,
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = &ic,
+   };
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &ci2);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(copy_image_dispatches == 1);
+   assert(last_copy_image_grid.count[2] == 5);
+   assert(last_copy_image_args.slice_count == 5);
+   assert(last_copy_image_args.src_slice_stride_B ==
+          src3d->planes[0].layout.layer_stride_B);
+   assert(last_copy_image_args.dest_slice_stride_B ==
+          dst3d->planes[0].layout.layer_stride_B);
+   assert(last_copy_image_args.src ==
+          src3d->planes[0].addr + ail_get_layer_level_B(&src3d->planes[0].layout, 1, 0));
+   assert(last_copy_image_args.dest ==
+          dst3d->planes[0].addr + ail_get_layer_level_B(&dst3d->planes[0].layout, 2, 0));
+
+   /* 4. Misaligned slice stride (e.g. non-multiple-of-16 base or stride) forces
+    *    width variant 0 when slice_count > 1. */
+   VkImageCreateInfo bc_lin_ci = bc_ci;
+   bc_lin_ci.arrayLayers = 4;
+   bc_lin_ci.extent = (VkExtent3D){ 16, 16, 1 };
+   VkImage bc2_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &bc_lin_ci, NULL, &bc2_h) == VK_SUCCESS);
+   struct hk_image *bc2 = hk_image_from_handle(bc2_h);
+   bc2->planes[0].addr = 0x50000000ull;
+   /* Make destination layer_stride_B misaligned to 16B to verify slice-stride
+    * alignment downgrade in hk_dispatch_raw_image_copy(). */
+   bc2->planes[0].layout.layer_stride_B += 8;
+   reg.imageSubresource.layerCount = 4;
+   reg.imageExtent = (VkExtent3D){ 16, 16, 1 };
+   b2i.dstImage = bc2_h;
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(copy_image_dispatches == 1);
+   assert(last_copy_image_idx == LIBAGX_COPY_IMAGE_0);
+
+   hk_DestroyImage(device, bc2_h, NULL);
+   hk_DestroyImage(device, dst3d_h, NULL);
+   hk_DestroyImage(device, src3d_h, NULL);
+   hk_DestroyImage(device, bc_handle, NULL);
+   vk_object_base_finish(&buf.vk.base);
+   vk_object_base_finish(&cmd->vk.base);
+   vk_object_base_finish(&pool->vk.base);
+   hk_device_finish_meta(dev);
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   vk_object_base_finish(&instance.vk.base);
+   free(cmd);
+   free(pool);
+   free(dev);
+   free(pdev);
+}
+
 int
 main(void)
 {
@@ -1370,6 +1577,7 @@ main(void)
    test_zero_init_compressed_transition(AGX_CHIP_G14G);
    test_zero_init_compressed_transition(AGX_CHIP_G17P);
    test_zero_init_compressed_transition(AGX_CHIP_G17S);
+   test_copy_image_3d_dispatch(AGX_CHIP_G17P);
 
    return 0;
 }
