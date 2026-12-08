@@ -87,6 +87,27 @@ test_maps(void)
 }
 
 static void
+assert_fd_parity(uintptr_t start, uintptr_t end, enum hk_host_map_class expected)
+{
+   int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+   assert(fd >= 0);
+   assert(hk_host_maps_classify_fd(fd, start, end) == expected);
+   close(fd);
+
+   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+   assert(fd >= 0);
+   assert(hk_host_maps_classify_fd_text(fd, start, end) == expected);
+   close(fd);
+
+   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+   assert(fd >= 0);
+   enum hk_host_map_class ioctl_cls = HK_HOST_MAP_OTHER;
+   if (hk_host_maps_classify_fd_procmap(fd, start, end, &ioctl_cls))
+      assert(ioctl_cls == expected);
+   close(fd);
+}
+
+static void
 test_self(void)
 {
    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
@@ -99,28 +120,72 @@ test_self(void)
    uint8_t *anon = mmap(NULL, size, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
    assert(anon != MAP_FAILED);
-   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-   assert(hk_host_maps_classify_fd(fd, (uintptr_t)anon,
-                                   (uintptr_t)anon + size) ==
-          HK_HOST_MAP_PRIVATE_ANON);
-   close(fd);
+   assert_fd_parity((uintptr_t)anon, (uintptr_t)anon + size,
+                    HK_HOST_MAP_PRIVATE_ANON);
+
+   /* Split into two adjacent private anonymous VMAs with different perms. */
+   assert(!mprotect(anon + 2 * page, 2 * page, PROT_READ));
+   assert_fd_parity((uintptr_t)anon, (uintptr_t)anon + size,
+                    HK_HOST_MAP_PRIVATE_ANON);
+   assert(!mprotect(anon + 2 * page, 2 * page, PROT_READ | PROT_WRITE));
 
    uint8_t *shared = mmap(NULL, size, PROT_READ | PROT_WRITE,
                           MAP_SHARED | MAP_ANONYMOUS, -1, 0);
    assert(shared != MAP_FAILED);
-   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-   assert(hk_host_maps_classify_fd(fd, (uintptr_t)shared,
-                                   (uintptr_t)shared + size) ==
-          HK_HOST_MAP_OTHER);
-   close(fd);
+   assert_fd_parity((uintptr_t)shared, (uintptr_t)shared + size,
+                    HK_HOST_MAP_OTHER);
+
+   /* Private and shared mappings of a regular file. */
+   char tmpl[] = "/tmp/hk-host-alias-XXXXXX";
+   int tfd = mkstemp(tmpl);
+   if (tfd >= 0) {
+      unlink(tmpl);
+      assert(ftruncate(tfd, (off_t)size) == 0);
+      uint8_t *fpriv = mmap(NULL, size, PROT_READ, MAP_PRIVATE, tfd, 0);
+      uint8_t *fshr = mmap(NULL, size, PROT_READ, MAP_SHARED, tfd, 0);
+      assert(fpriv != MAP_FAILED && fshr != MAP_FAILED);
+      assert_fd_parity((uintptr_t)fpriv, (uintptr_t)fpriv + size,
+                       HK_HOST_MAP_PRIVATE);
+      assert_fd_parity((uintptr_t)fshr, (uintptr_t)fshr + size,
+                       HK_HOST_MAP_OTHER);
+      munmap(fpriv, size);
+      munmap(fshr, size);
+      close(tfd);
+   }
+
+   /* /dev/zero private mapping must classify as OTHER. */
+   int zfd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
+   if (zfd >= 0) {
+      uint8_t *zmap = mmap(NULL, size, PROT_READ, MAP_PRIVATE, zfd, 0);
+      if (zmap != MAP_FAILED) {
+         assert_fd_parity((uintptr_t)zmap, (uintptr_t)zmap + size,
+                          HK_HOST_MAP_OTHER);
+         munmap(zmap, size);
+      }
+      close(zfd);
+   }
+
+   /* Stack variable sits in [stack] -> OTHER. */
+   volatile uint8_t stack_var = 0;
+   const uintptr_t sp_page = (uintptr_t)&stack_var & ~(uintptr_t)(page - 1);
+   assert_fd_parity(sp_page, sp_page + page, HK_HOST_MAP_OTHER);
 
    /* A hole punched into the private mapping. */
    assert(!munmap(anon + page, page));
-   fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-   assert(hk_host_maps_classify_fd(fd, (uintptr_t)anon,
-                                   (uintptr_t)anon + size) ==
-          HK_HOST_MAP_OTHER);
-   close(fd);
+   assert_fd_parity((uintptr_t)anon, (uintptr_t)anon + size,
+                    HK_HOST_MAP_OTHER);
+
+   /* Non-procfs fd falls back from PROCMAP_QUERY to text parsing cleanly. */
+   int pipefd[2];
+   assert(pipe(pipefd) == 0);
+   assert(write(pipefd[1], maps, sizeof(maps) - 1) == (ssize_t)(sizeof(maps) - 1));
+   close(pipefd[1]);
+   enum hk_host_map_class dummy_cls = HK_HOST_MAP_OTHER;
+   assert(!hk_host_maps_classify_fd_procmap(pipefd[0], 0xb0000000, 0xb0100000,
+                                           &dummy_cls));
+   assert(hk_host_maps_classify_fd(pipefd[0], 0xb0000000, 0xb0100000) ==
+          HK_HOST_MAP_PRIVATE_ANON);
+   close(pipefd[0]);
 
    munmap(anon, size);
    munmap(shared, size);
@@ -372,6 +437,12 @@ check_null_guards(void)
    assert(hk_host_maps_classify_text(NULL, 0, 0x1000, 0x2000) ==
           HK_HOST_MAP_OTHER);
    assert(hk_host_maps_classify_fd(-1, 0x1000, 0x2000) == HK_HOST_MAP_OTHER);
+   assert(hk_host_maps_classify_fd_text(-1, 0x1000, 0x2000) ==
+          HK_HOST_MAP_OTHER);
+   enum hk_host_map_class out_cls = HK_HOST_MAP_PRIVATE;
+   assert(!hk_host_maps_classify_fd_procmap(-1, 0x1000, 0x2000, &out_cls));
+   assert(!hk_host_maps_classify_fd_procmap(0, 0x1000, 0x2000, NULL));
+   assert(!hk_host_maps_classify_fd_procmap(0, 0x2000, 0x1000, &out_cls));
 
    assert(!hk_host_import_aliases(NULL));
 
