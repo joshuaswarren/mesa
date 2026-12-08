@@ -11736,18 +11736,89 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
       .loop_uniform_copies = ctx->loop_uniform_copies,
    };
 
-   /* Count instructions */
-   agx_foreach_instr_global(ctx, I) {
-      stats->instrs++;
-      stats->texture_operations += I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
-                                   I->op == AGX_OPCODE_TEXTURE_LOAD ||
-                                   I->op == AGX_OPCODE_IMAGE_LOAD;
+   /* Count instructions and register-allocator spill/fill placement. */
+   ctx->out->ra_spill_ops = 0;
+   ctx->out->innermost_loop_ra_spill_ops = 0;
+   ctx->out->ra_spill_bytes =
+      ctx->scratch_size_B > ctx->spill_base_B
+         ? ctx->scratch_size_B - ctx->spill_base_B
+         : 0;
 
-      if (I->op == AGX_OPCODE_STACK_STORE)
-         stats->spills++;
-      else if (I->op == AGX_OPCODE_STACK_LOAD)
-         stats->fills++;
+   unsigned nr_blocks = 0;
+   bool *in_innermost_loop = NULL;
+   if (ctx->loop_count > 0 && ctx->out->ra_spill_bytes > 0) {
+      agx_foreach_block(ctx, block)
+         nr_blocks = MAX2(nr_blocks, block->index + 1);
+      in_innermost_loop =
+         nr_blocks ? rzalloc_array(ctx, bool, nr_blocks) : NULL;
    }
+   if (in_innermost_loop) {
+      unsigned *loop_last = rzalloc_array(ctx, unsigned, nr_blocks);
+      bool *has_loop_backedge = rzalloc_array(ctx, bool, nr_blocks);
+      if (loop_last && has_loop_backedge) {
+         agx_foreach_block(ctx, header) {
+            if (!header->loop_header)
+               continue;
+            unsigned last = header->index;
+            bool has_backedge = false;
+            agx_foreach_predecessor(header, pred) {
+               if ((*pred)->index >= header->index) {
+                  last = MAX2(last, (*pred)->index);
+                  has_backedge = true;
+               }
+            }
+            if (has_backedge) {
+               loop_last[header->index] = last;
+               has_loop_backedge[header->index] = true;
+            }
+         }
+         /* In structured AGX CF each loop spans [h, last]; it is innermost iff
+          * the next loop header after h lies past last (O(nr_blocks)). */
+         unsigned next_header = nr_blocks;
+         for (unsigned h = nr_blocks; h-- > 0;) {
+            if (!has_loop_backedge[h])
+               continue;
+            const unsigned last = MIN2(loop_last[h], nr_blocks - 1);
+            if (next_header > last) {
+               for (unsigned i = h; i <= last; ++i)
+                  in_innermost_loop[i] = true;
+            }
+            next_header = h;
+         }
+      }
+      ralloc_free(loop_last);
+      ralloc_free(has_loop_backedge);
+   }
+
+   agx_foreach_block(ctx, block) {
+      const bool innermost =
+         in_innermost_loop && block->index < nr_blocks &&
+         in_innermost_loop[block->index];
+      agx_foreach_instr_in_block(block, I) {
+         stats->instrs++;
+         stats->texture_operations += I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                                      I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                                      I->op == AGX_OPCODE_IMAGE_LOAD;
+
+         if (I->op == AGX_OPCODE_STACK_STORE ||
+             I->op == AGX_OPCODE_STACK_LOAD) {
+            const bool is_store = I->op == AGX_OPCODE_STACK_STORE;
+            if (is_store)
+               stats->spills++;
+            else
+               stats->fills++;
+
+            const agx_index off = I->src[is_store ? 1 : 0];
+            if (off.type == AGX_INDEX_IMMEDIATE &&
+                off.value >= ctx->spill_base_B) {
+               ctx->out->ra_spill_ops++;
+               if (innermost)
+                  ctx->out->innermost_loop_ra_spill_ops++;
+            }
+         }
+      }
+   }
+   ralloc_free(in_innermost_loop);
 
    /* The UVS relocation list, when there is one, follows the main program. */
    const unsigned end = ctx->out->agx3_uvs_reloc_count
@@ -23948,6 +24019,42 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    return true;
 }
 
+/* When a narrower (or un-unrolled) AGX3B compile uses the same nr_gprs as the
+ * wider unroll (same occupancy and Dynamic Caching register footprint), trading
+ * away runtime loop unrolling only pays if it either eliminates RA spilling
+ * altogether, or reduces RA spills inside an innermost loop (the loops runtime
+ * unrolling transforms) alongside a smaller spill frame (so merely duplicating
+ * an existing loop-body spill across unrolled iterations does not defeat
+ * unrolling). Cold spills outside innermost loops -- e.g. evicting outer values
+ * across spill-free unrolled inner loops -- are the allocator trading cold
+ * traffic to keep the hot unrolled loops spill-free. */
+bool
+agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
+                                const struct agx_shader_info *cand)
+{
+   if (!base || !cand)
+      return false;
+
+   const unsigned base_spills = base->ra_spill_ops;
+   const unsigned cand_spills = cand->ra_spill_ops;
+   const unsigned base_scratch = base->ra_spill_bytes;
+   const unsigned cand_scratch = cand->ra_spill_bytes;
+
+   if (cand_spills > base_spills || cand_scratch > base_scratch)
+      return false;
+
+   if ((base_spills > 0 || base_scratch > 0) &&
+       cand_spills == 0 && cand_scratch == 0)
+      return true;
+
+   if (base->innermost_loop_ra_spill_ops > 0 &&
+       cand->innermost_loop_ra_spill_ops < base->innermost_loop_ra_spill_ops &&
+       (cand->innermost_loop_ra_spill_ops == 0 || cand_scratch < base_scratch))
+      return true;
+
+   return false;
+}
+
 /* M5 unrolls short run-time-counted loops by up to 8 (see agx_optimize_nir).
  * More iterations per test never pays for fewer resident threads: when the
  * wider unroll leaves the shader below the occupancy of a register-light
@@ -24026,10 +24133,7 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
            (agx3b_over_half && narrow_occ >= first &&
             (!ok || narrow.info.nr_gprs < out->info.nr_gprs ||
              (narrow.info.nr_gprs == out->info.nr_gprs &&
-              (agx_spill_ops(&narrow.info.stats) < agx_spill_ops(&out->info.stats) ||
-               (agx_spill_ops(&narrow.info.stats) == agx_spill_ops(&out->info.stats) &&
-                agx_effective_scratch_B(&narrow.info) <
-                   agx_effective_scratch_B(&out->info)))))))) {
+              agx_unroll_tie_prefers_narrower(&out->info, &narrow.info)))))) {
          if (ok)
             free(out->binary);
          *out = narrow;
@@ -24073,10 +24177,7 @@ agx_compile_shader_nir_unroll_choice(nir_shader *nir,
              shifted_index_fired) &&
           (!ok || compact.info.nr_gprs < out->info.nr_gprs ||
            (compact.info.nr_gprs == out->info.nr_gprs &&
-            (agx_spill_ops(&compact.info.stats) < agx_spill_ops(&out->info.stats) ||
-             (agx_spill_ops(&compact.info.stats) == agx_spill_ops(&out->info.stats) &&
-              agx_effective_scratch_B(&compact.info) <
-                 agx_effective_scratch_B(&out->info)))))) {
+            agx_unroll_tie_prefers_narrower(&out->info, &compact.info)))) {
          if (ok)
             free(out->binary);
          *out = compact;
