@@ -208,12 +208,16 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
    case AGX_OPCODE_TEXTURE_LOAD:
    case AGX_OPCODE_TEXTURE_SAMPLE:
       /* Even when masked out, these clobber 4 registers, except the compact
-       * AGX3C forms that reserve exactly their masked 32-bit channels.
+       * AGX3B and non-G18G AGX3C forms that reserve exactly their masked
+       * 32-bit channels.
        *
        * TODO: Figure out the sparse interaction.
        */
-      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          !agx_is_g18g(&ctx->key->dev) && !I->sparse && !I->query_lod &&
+      if (ctx->key &&
+          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            !agx_is_g18g(&ctx->key->dev))) &&
+          !I->sparse && !I->query_lod &&
           I->gather == AGX_GATHER_NONE && I->dest[d].size == AGX_SIZE_32 &&
           agx_channels(I->dest[d]) >= 1 && agx_channels(I->dest[d]) <= 3 &&
           agx_channels(I->dest[d]) == util_bitcount(I->mask))
