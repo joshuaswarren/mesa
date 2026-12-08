@@ -24,6 +24,7 @@
 #include "hk_event.h"
 #include "hk_instance.h"
 #include "hk_native_sampler.h"
+#include "hk_nir_lower_mesh.h"
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -124,7 +125,10 @@ hk_upload_rodata(struct hk_device *dev)
    /* Background reloads use the same two native texel-fetch selectors as
     * ordinary shaders: staged multisample reads name entry one. */
    const unsigned sampler_count = agx_chip_native_agx3(dev->dev.chip) ? 2 : 1;
-   const size_t rodata_size = align(sampler_count * sampler_size, sizeof(uint64_t));
+   const size_t mesh_launch_offs =
+      align(sampler_count * sampler_size, sizeof(uint64_t));
+   const size_t rodata_size =
+      mesh_launch_offs + HK_MESH_LAUNCHES_MAX * sizeof(uint32_t);
    dev->rodata.bo =
       agx_bo_create(&dev->dev, rodata_size, 0, 0, "Read only data");
 
@@ -158,6 +162,14 @@ hk_upload_rodata(struct hk_device *dev)
    for (unsigned i = 0; i < sampler_count; ++i)
       memcpy(map + offs + i * sampler_size, &txf, sampler_size);
    offs += sampler_count * sampler_size;
+
+   offs = align(offs, sizeof(uint64_t));
+   assert(offs == mesh_launch_offs);
+   uint32_t *launch_indices = (uint32_t *)(map + offs);
+   for (unsigned i = 0; i < HK_MESH_LAUNCHES_MAX; ++i)
+      launch_indices[i] = i;
+   dev->rodata.mesh_launch_indices = dev->rodata.bo->va->addr + offs;
+   offs += HK_MESH_LAUNCHES_MAX * sizeof(uint32_t);
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
       const uint64_t pointers[2] = {

@@ -45,9 +45,11 @@ extern "C" {
  * Sobel + Canny NMS payload. AGX3 and classic move to 56 / 43 for the
  * optional depth-only fragment main, and to 57 / 44 when payloads carry
  * the compute root prefix (AGX2 moves to 41). AGX3 moves to 58 when M5
- * shaders carry lazy sparse-buffer specialization state in variant_flags4. */
-#define HK_AGX3_SHADER_BINARY_VERSION 58u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 44u
+ * shaders carry lazy sparse-buffer specialization state in variant_flags4.
+ * AGX3 and classic move to 59 / 45 when GEN1 mesh shaders read mesh_launch
+ * from rodata at (agx3_root_uniform - 4) and enable mesh uniform DMA. */
+#define HK_AGX3_SHADER_BINARY_VERSION 59u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 45u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, and the compute
  * root prefix. */

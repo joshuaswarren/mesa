@@ -11550,6 +11550,11 @@ hk_shader_ensure_link_ht_locked(struct hk_shader *shader)
    return shader->linked.ht != NULL;
 }
 
+/* Sentinel load_preamble base emitted by hk_mesh_launch_index() before
+ * hk_compile_nir_impl() knows the final root uniform offset, rewritten to
+ * (root - 4) in lower_uniforms(). */
+#define HK_MESH_LAUNCH_PREAMBLE_SENTINEL 0xfff0u
+
 static bool
 lower_uniforms(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -11557,6 +11562,13 @@ lower_uniforms(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    unsigned *root_ = data;
    unsigned root = *root_;
    unsigned sets = root + 4;
+
+   if (intr->intrinsic == nir_intrinsic_load_preamble &&
+       nir_intrinsic_base(intr) == HK_MESH_LAUNCH_PREAMBLE_SENTINEL) {
+      assert(root >= 4);
+      nir_intrinsic_set_base(intr, root - 4);
+      return true;
+   }
 
    if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
        intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
@@ -13788,6 +13800,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        hk_nir_has_m5_ray_traversal(nir)) ? 40 : 0;
    if (sw_stage != MESA_SHADER_VERTEX || !shader->info.agx3_gen1_fragment_rq)
       root += texture_uniform_base;
+   if (agx_chip_gen1_mesh(dev->dev.chip) && sw_stage == MESA_SHADER_MESH)
+      root += 4;
    shader->info.set_count = set_count;
    shader->info.agx3_root_uniform = root;
 
@@ -14008,9 +14022,13 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    const bool fs_dma = backend_key.no_preamble &&
                        sw_stage == MESA_SHADER_FRAGMENT &&
                        nir->info.stage == MESA_SHADER_FRAGMENT;
-   if ((agx_chip_native_agx3(dev->dev.chip) && (fs_dma || vs_dma || cs_dma)) ||
+   const bool ms_dma = backend_key.no_preamble &&
+                       sw_stage == MESA_SHADER_MESH && hw &&
+                       nir->info.stage == MESA_SHADER_MESH;
+   if ((agx_chip_native_agx3(dev->dev.chip) &&
+        (fs_dma || vs_dma || cs_dma || ms_dma)) ||
        (agx_chip_g17_m5(dev->dev.chip) &&
-        (fs_dma || vs_dma || (cs_dma && m5_compute_cprog)))) {
+        (fs_dma || vs_dma || ms_dma || (cs_dma && m5_compute_cprog)))) {
       backend_key.g17p_uniform_dma = true;
       backend_key.g17p_dma_root = root;
       if (vs_dma)
@@ -15904,10 +15922,7 @@ hk_task_whole(nir_builder *b, nir_def *max_children, nir_def *tasks)
 static nir_def *
 hk_mesh_launch_index(nir_builder *b)
 {
-   return nir_load_global_constant(b, 1, 32,
-      nir_iadd_imm(b, nir_load_root_agx(b),
-                   hk_root_descriptor_offset(mesh_launch)),
-      .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+   return nir_load_preamble(b, 1, 32, .base = HK_MESH_LAUNCH_PREAMBLE_SENTINEL);
 }
 
 static bool
