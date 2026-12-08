@@ -755,6 +755,16 @@ agx3b_native_float_uniform(const agx_context *ctx, const agx_instr *I)
 }
 
 bool
+agx3_float_native_uniform(const agx_context *ctx, const agx_instr *I)
+{
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
+      return m5_native_float_uniform(ctx, I);
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)
+      return agx3b_native_float_uniform(ctx, I);
+   return false;
+}
+
+bool
 agx3b_float_accepts_uniform(const agx_context *ctx, const agx_instr *I,
                             unsigned s, unsigned uniform, enum agx_size size)
 {

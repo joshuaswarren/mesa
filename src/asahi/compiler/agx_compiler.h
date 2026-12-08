@@ -1376,6 +1376,7 @@ bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
 /* Whether an M5 main-program FADD/FMUL/FFMA is a native uniform-operand form
  * (agx3_uniform_float_encode). */
 bool agx3_m5_float_native_uniform(const agx_context *ctx, const agx_instr *I);
+bool agx3_float_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 /* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
  * `uniform` gives a native uniform-operand form (agx3_uniform_float_encode). */

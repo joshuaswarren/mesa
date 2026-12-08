@@ -360,15 +360,15 @@ m5_fcmpsel_best_mask(const agx_context *ctx, const agx_instr *I,
    return best;
 }
 
-/* Native M5 FMA admits R*U+U and R.neg*U+U (agx3_uniform_float_encode).
+/* Native AGX3 FMA admits R*U+U and R.neg*U+U (agx3_uniform_float_encode).
  * Probing either constant alone fails for R.neg*C1+C2, so probe the pair
- * together just like m5_constant_mad_pair(). */
+ * together just like agx3_constant_mad_pair(). */
 static bool
 m5_constant_fma_pair(agx_context *ctx, const agx_instr *I,
                      const BITSET_WORD *is_immediate, unsigned uniform,
-                     unsigned *multiplier)
+                     bool block_in_loop, unsigned *multiplier)
 {
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || ctx->is_preamble ||
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble ||
        I->op != AGX_OPCODE_FFMA || I->nr_srcs != 3 || uniform > 508 ||
        I->src[0].type != AGX_INDEX_NORMAL ||
        I->src[1].type != AGX_INDEX_NORMAL ||
@@ -380,6 +380,11 @@ m5_constant_fma_pair(agx_context *ctx, const agx_instr *I,
    if (a == b)
       return false;
    *multiplier = a ? 0 : 1;
+   if (agx3b_avoids_half_float_uniform_in_loop(
+          ctx, I, I->src[*multiplier].size, block_in_loop) ||
+       agx3b_avoids_half_float_uniform_in_loop(ctx, I, I->src[2].size,
+                                                block_in_loop))
+      return false;
    agx_instr candidate = *I;
    agx_index sources[3];
    memcpy(sources, I->src, sizeof(sources));
@@ -388,7 +393,7 @@ m5_constant_fma_pair(agx_context *ctx, const agx_instr *I,
       sources[*multiplier], agx_uniform(uniform, I->src[*multiplier].size));
    sources[2] = agx_replace_index(sources[2],
                                   agx_uniform(uniform + 2, I->src[2].size));
-   return agx3_m5_float_native_uniform(ctx, &candidate);
+   return agx3_float_native_uniform(ctx, &candidate);
 }
 
 /* Reuse the packer's full instruction-domain proof for AGX3 integer operands.
@@ -470,8 +475,9 @@ agx3_constant_mad_pair(agx_context *ctx, const agx_instr *I,
  * unpromoted constants untouched in their shared mov_imm. */
 static bool
 agx3_effective_float_const(const agx_context *ctx, const agx_instr *I,
-                           unsigned s, uint64_t raw_imm, uint64_t *val_out,
-                           enum agx_size *size_out, bool *clear_mod_out)
+                           unsigned s, uint64_t raw_imm, bool block_in_loop,
+                           uint64_t *val_out, enum agx_size *size_out,
+                           bool *clear_mod_out)
 {
    *val_out = raw_imm;
    *size_out = I->src[s].size;
@@ -497,7 +503,10 @@ agx3_effective_float_const(const agx_context *ctx, const agx_instr *I,
       (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
        (I->op == AGX_OPCODE_FFMA && (s == 2 || has_mod)) ||
        (fcmp && has_mod));
-   if (!widen_m5 && !(op.size == AGX_SIZE_32 && has_mod))
+   const bool widen_agx3b =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && is_h16 &&
+      ((falu && (block_in_loop || has_mod)) || (fcmp && has_mod));
+   if (!widen_m5 && !widen_agx3b && !(op.size == AGX_SIZE_32 && has_mod))
       return false;
 
    float fval = is_h16 ? _mesa_half_to_float((uint16_t)raw_imm)
@@ -607,7 +616,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
          } else if (late_m5_float) {
             unsigned multiplier;
             if (m5_constant_fma_pair(ctx, I, is_immediate, pair_probe,
-                                     &multiplier)) {
+                                     block_in_loop, &multiplier)) {
                record_use(memctx, constants, values[I->src[multiplier].value],
                           I->src[multiplier].size, weight);
                record_use(memctx, constants, values[I->src[2].value],
@@ -626,7 +635,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             if (agx3_constant_mad_pair(ctx, I, is_immediate, probe_uniform,
                                        &multiplier) ||
                 m5_constant_fma_pair(ctx, I, is_immediate, probe_uniform,
-                                     &multiplier)) {
+                                     block_in_loop, &multiplier)) {
                record_use(memctx, constants, values[I->src[multiplier].value],
                           I->src[multiplier].size, weight);
                record_use(memctx, constants, values[I->src[2].value],
@@ -739,7 +748,8 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                if (constant_use_accepts_uniform(ctx, I, s, probe_uniform, sz,
                                                 block_in_loop)) {
                   record_use(memctx, constants, val, sz, weight);
-               } else if (agx3_effective_float_const(ctx, I, s, val, &val, &sz,
+               } else if (agx3_effective_float_const(ctx, I, s, val,
+                                                     block_in_loop, &val, &sz,
                                                      &clear_mod) &&
                           constant_use_accepts_uniform_effective(
                              ctx, I, s, probe_uniform, sz, clear_mod,
@@ -882,7 +892,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
          if (late_m5_float) {
             unsigned multiplier;
             if (m5_constant_fma_pair(ctx, I, is_immediate, pair_probe,
-                                     &multiplier)) {
+                                     block_in_loop, &multiplier)) {
                struct constant_info *m = _mesa_hash_table_u64_search(
                   constants, values[I->src[multiplier].value]);
                struct constant_info *c = _mesa_hash_table_u64_search(
@@ -897,7 +907,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                      agx_uniform(m->uniform, I->src[multiplier].size));
                   sources[2] = agx_replace_index(
                      sources[2], agx_uniform(c->uniform, I->src[2].size));
-                  if (agx3_m5_float_native_uniform(ctx, &candidate)) {
+                  if (agx3_float_native_uniform(ctx, &candidate)) {
                      agx_replace_src(
                         I, multiplier,
                         agx_uniform(m->uniform, I->src[multiplier].size));
@@ -977,7 +987,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             }
          }
          if (m5_constant_fma_pair(ctx, I, is_immediate, probe_uniform,
-                                  &multiplier)) {
+                                  block_in_loop, &multiplier)) {
             struct constant_info *m = _mesa_hash_table_u64_search(
                constants, values[I->src[multiplier].value]);
             struct constant_info *c = _mesa_hash_table_u64_search(
@@ -992,7 +1002,7 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
                   agx_uniform(m->uniform, I->src[multiplier].size));
                sources[2] = agx_replace_index(
                   sources[2], agx_uniform(c->uniform, I->src[2].size));
-               if (agx3_m5_float_native_uniform(ctx, &candidate)) {
+               if (agx3_float_native_uniform(ctx, &candidate)) {
                   agx_replace_src(
                      I, multiplier,
                      agx_uniform(m->uniform, I->src[multiplier].size));
@@ -1129,8 +1139,8 @@ pass(agx_context *ctx, void *memctx, bool late_m5_float)
             uint64_t eff_val;
             enum agx_size eff_sz;
             bool clear_mod;
-            if (agx3_effective_float_const(ctx, I, s, raw_val, &eff_val,
-                                           &eff_sz, &clear_mod)) {
+            if (agx3_effective_float_const(ctx, I, s, raw_val, block_in_loop,
+                                           &eff_val, &eff_sz, &clear_mod)) {
                struct constant_info *einfo =
                   _mesa_hash_table_u64_search(constants, eff_val);
                if (einfo && einfo->promoted &&
