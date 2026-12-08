@@ -5,6 +5,7 @@
 #include "hk_private.h"
 #include "hk_queue.h"
 #include "hk_nir_lower_mesh.h"
+#include "vk_graphics_state.h"
 
 #undef NDEBUG
 #include <assert.h>
@@ -245,6 +246,91 @@ main(void)
       assert(hk_cdm_alias_scope(&hkdev) == scope[i].scoped);
       hkdev.may_alias_memory = true;
       assert(hk_cdm_alias_scope(&hkdev));
+   }
+
+   /* On devices without advancedBlendCoherentOperations (the default for
+    * non-CTS workloads), static-equation pipelines must not have
+    * CB_BLEND_ADVANCED forced dynamic: both pipeline fragment prelinking and
+    * static blend_op restoration after a dynamic vkCmdSetColorBlendAdvancedEXT
+    * rely on CB_BLEND_ADVANCED staying static unless COLOR_BLEND_ADVANCED_EXT
+    * or COLOR_BLEND_EQUATION_EXT was requested dynamic. */
+   for (unsigned coherent = 0; coherent < 2; ++coherent) {
+      struct vk_device vdev = {0};
+      vdev.enabled_features.advancedBlendCoherentOperations = coherent != 0;
+
+      BITSET_DECLARE(dyn_static, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+      vk_get_dynamic_graphics_states(dyn_static, NULL, &vdev);
+      assert(!BITSET_TEST(dyn_static, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED));
+      assert(!BITSET_TEST(dyn_static, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS));
+
+      const VkDynamicState full_cb_states[] = {
+         VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT,
+         VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
+         VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
+      };
+      const VkPipelineDynamicStateCreateInfo full_cb_info = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+         .dynamicStateCount = ARRAY_SIZE(full_cb_states),
+         .pDynamicStates = full_cb_states,
+      };
+      BITSET_DECLARE(dyn_full_cb, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+      vk_get_dynamic_graphics_states(dyn_full_cb, &full_cb_info, &vdev);
+      if (!coherent) {
+         assert(BITSET_TEST(dyn_full_cb, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED));
+         assert(BITSET_TEST(dyn_full_cb, MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT));
+      } else {
+         assert(!BITSET_TEST(dyn_full_cb, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED));
+         assert(!BITSET_TEST(dyn_full_cb, MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT));
+      }
+
+      /* Simulate P0 (dynamic COLOR_BLEND_ADVANCED_EXT, static CB_BLEND_EQUATIONS)
+       * -> vkCmdSetColorBlendAdvancedEXT(MULTIPLY) -> bind P0 (preserves
+       * MULTIPLY) -> bind P1 (ordinary static ADD pipeline, restores ADD). */
+      const VkDynamicState adv_states[] = {
+         VK_DYNAMIC_STATE_COLOR_BLEND_ADVANCED_EXT,
+      };
+      const VkPipelineDynamicStateCreateInfo adv_info = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+         .dynamicStateCount = ARRAY_SIZE(adv_states),
+         .pDynamicStates = adv_states,
+      };
+      BITSET_DECLARE(dyn_p0, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+      vk_get_dynamic_graphics_states(dyn_p0, &adv_info, &vdev);
+      assert(BITSET_TEST(dyn_p0, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED));
+      assert(!BITSET_TEST(dyn_p0, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS));
+
+      struct vk_dynamic_graphics_state cmd_dyn, p0_dyn, p1_dyn;
+      vk_dynamic_graphics_state_init(&cmd_dyn);
+      vk_dynamic_graphics_state_init(&p0_dyn);
+      vk_dynamic_graphics_state_init(&p1_dyn);
+
+      p0_dyn.cb.attachment_count = 1;
+      p0_dyn.cb.attachments[0].color_blend_op = VK_BLEND_OP_ADD;
+      p0_dyn.cb.attachments[0].alpha_blend_op = VK_BLEND_OP_ADD;
+      BITSET_SET(p0_dyn.set, MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT);
+      BITSET_SET(p0_dyn.set, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS);
+      /* CB_BLEND_ADVANCED is dynamic in P0, so unset in p0_dyn.set. */
+
+      p1_dyn.cb.attachment_count = 1;
+      p1_dyn.cb.attachments[0].color_blend_op = VK_BLEND_OP_ADD;
+      p1_dyn.cb.attachments[0].alpha_blend_op = VK_BLEND_OP_ADD;
+      BITSET_SET(p1_dyn.set, MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT);
+      BITSET_SET(p1_dyn.set, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS);
+      if (!BITSET_TEST(dyn_static, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED))
+         BITSET_SET(p1_dyn.set, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED);
+
+      cmd_dyn.cb.attachment_count = 1;
+      cmd_dyn.cb.attachments[0].color_blend_op = VK_BLEND_OP_MULTIPLY_EXT;
+      cmd_dyn.cb.attachments[0].alpha_blend_op = VK_BLEND_OP_MULTIPLY_EXT;
+      BITSET_SET(cmd_dyn.set, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED);
+
+      vk_dynamic_graphics_state_copy(&cmd_dyn, &p0_dyn);
+      assert(cmd_dyn.cb.attachments[0].color_blend_op == VK_BLEND_OP_MULTIPLY_EXT);
+      assert(cmd_dyn.cb.attachments[0].alpha_blend_op == VK_BLEND_OP_MULTIPLY_EXT);
+
+      vk_dynamic_graphics_state_copy(&cmd_dyn, &p1_dyn);
+      assert(cmd_dyn.cb.attachments[0].color_blend_op == VK_BLEND_OP_ADD);
+      assert(cmd_dyn.cb.attachments[0].alpha_blend_op == VK_BLEND_OP_ADD);
    }
 
    puts("native feature defaults: ok");
