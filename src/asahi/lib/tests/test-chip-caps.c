@@ -232,7 +232,7 @@ test_varying_output_128(void)
    }
 }
 
-/* AGX_CAP_CDM_BATCHED_INDIRECT is enabled on G15S and G17P where batched
+/* AGX_CAP_CDM_BATCHED_INDIRECT is enabled on G15S, G16G, and G17P where batched
  * indirect compute grid-helper launches have been hardware-qualified; other
  * chips stay off until verified. */
 static void
@@ -241,7 +241,7 @@ test_cdm_batched_indirect(void)
    for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_CDM_BATCHED_INDIRECT) ==
-                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G17P),
+                    (c == AGX_CHIP_G15S || c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
                  c);
    }
 }
