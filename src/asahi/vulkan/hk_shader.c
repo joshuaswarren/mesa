@@ -1476,6 +1476,82 @@ m5_offset_bits_zero(nir_scalar term, uint32_t mask, unsigned depth)
           (low.value & mask) == 0;
 }
 
+/* Sound 32-bit unsigned upper bound extending nir_unsigned_upper_bound() with
+ * nir_op_amul, nir_op_uadd_sat, and nir_op_usub_sat (which NIR's generic UUB
+ * pass leaves at UINT32_MAX). Every tightening holds under full modular 32-bit
+ * arithmetic (even if an application wraps an address multiplication). */
+static uint32_t
+m5_offset_upper_bound(nir_shader *nir, struct hash_table *ranges,
+                      nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return (uint32_t)nir_scalar_as_uint(s);
+
+   uint32_t ub = nir_unsigned_upper_bound(nir, ranges, s);
+   if (!depth || !nir_scalar_is_alu(s) || s.def->bit_size != 32)
+      return ub;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_amul: {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      uint32_t u0 = m5_offset_upper_bound(nir, ranges, s0, depth - 1);
+      uint32_t u1 = m5_offset_upper_bound(nir, ranges, s1, depth - 1);
+      if (u0 == 0 || u1 <= UINT32_MAX / u0)
+         ub = MIN2(ub, u0 * u1);
+      uint32_t c = 0;
+      if (nir_scalar_is_const(s0))
+         c = (uint32_t)nir_scalar_as_uint(s0);
+      else if (nir_scalar_is_const(s1))
+         c = (uint32_t)nir_scalar_as_uint(s1);
+      if (c && util_is_power_of_two_nonzero(c))
+         ub = MIN2(ub, UINT32_MAX & ~(c - 1u));
+      break;
+   }
+   case nir_op_uadd_sat: {
+      uint32_t u0 = m5_offset_upper_bound(nir, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint32_t u1 = m5_offset_upper_bound(nir, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
+      uint64_t sum = (uint64_t)u0 + u1;
+      ub = MIN2(ub, sum > UINT32_MAX ? UINT32_MAX : (uint32_t)sum);
+      break;
+   }
+   case nir_op_usub_sat: {
+      uint32_t u0 = m5_offset_upper_bound(nir, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(s1)) {
+         uint32_t c = (uint32_t)nir_scalar_as_uint(s1);
+         ub = MIN2(ub, u0 > c ? u0 - c : 0u);
+      } else {
+         ub = MIN2(ub, u0);
+      }
+      break;
+   }
+   case nir_op_iadd: {
+      uint32_t u0 = m5_offset_upper_bound(nir, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+      uint32_t u1 = m5_offset_upper_bound(nir, ranges, nir_scalar_chase_alu_src(s, 1), depth - 1);
+      if ((uint64_t)u0 + u1 <= UINT32_MAX)
+         ub = MIN2(ub, u0 + u1);
+      break;
+   }
+   case nir_op_ishl: {
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(s1)) {
+         unsigned sh = (unsigned)nir_scalar_as_uint(s1) & 31u;
+         uint32_t u0 = m5_offset_upper_bound(nir, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
+         if (util_last_bit(u0) + sh <= 32)
+            ub = MIN2(ub, u0 << sh);
+         if (sh)
+            ub = MIN2(ub, UINT32_MAX & ~((1u << sh) - 1u));
+      }
+      break;
+   }
+   default:
+      break;
+   }
+   return ub;
+}
+
 /* Whether term + k cannot wrap 32-bit unsigned arithmetic: either the low
  * bits guarantee zero carry past 2^bits or range analysis bounds term below
  * UINT32_MAX - k. */
@@ -1493,7 +1569,7 @@ m5_offset_add_no_wrap_ex(nir_shader *nir, struct hash_table *ranges,
       return true;
    }
    if (nir && ranges) {
-      uint32_t ub = nir_unsigned_upper_bound(nir, ranges, term);
+      uint32_t ub = m5_offset_upper_bound(nir, ranges, term, depth);
       if ((uint64_t)ub + k <= UINT32_MAX)
          return true;
    }
@@ -1910,6 +1986,59 @@ m5_word_reads_adjacent(const struct m5_word_read *a, const struct m5_word_read *
  *   loop induction phis, and masked/bounded offsets).
  * - Explicit iadd.nuw on the highest lane matching r[0] + span (or shared-base
  *   iadd.nuw(base, k0) and iadd.nuw(base, k0 + span)). */
+/* Whether last_def == first_def + delta without 32-bit unsigned wrap, proved
+ * directly from iadd.nuw provenance on first_def / last_def. */
+static bool
+m5_offset_pair_nuw_delta(nir_def *first_def, nir_def *last_def, uint32_t delta)
+{
+   if (delta == 0)
+      return true;
+   nir_scalar last = nir_scalar_resolved(last_def, 0);
+   if (!is_op(last, nir_op_iadd) ||
+       !nir_instr_as_alu(nir_def_instr(last.def))->no_unsigned_wrap)
+      return false;
+
+   nir_scalar a = nir_scalar_chase_alu_src(last, 0);
+   nir_scalar b = nir_scalar_chase_alu_src(last, 1);
+   nir_scalar last_base;
+   uint32_t last_k;
+   if (nir_scalar_is_const(b)) {
+      last_base = a;
+      last_k = nir_scalar_as_uint(b);
+   } else if (nir_scalar_is_const(a)) {
+      last_base = b;
+      last_k = nir_scalar_as_uint(a);
+   } else {
+      return false;
+   }
+
+   nir_scalar first = nir_scalar_resolved(first_def, 0);
+   if (nir_scalar_equal(last_base, first) && last_k == delta)
+      return true;
+
+   if (is_op(first, nir_op_iadd) &&
+       nir_instr_as_alu(nir_def_instr(first.def))->no_unsigned_wrap) {
+      nir_scalar fa = nir_scalar_chase_alu_src(first, 0);
+      nir_scalar fb = nir_scalar_chase_alu_src(first, 1);
+      nir_scalar first_base;
+      uint32_t first_k;
+      if (nir_scalar_is_const(fb)) {
+         first_base = fa;
+         first_k = nir_scalar_as_uint(fb);
+      } else if (nir_scalar_is_const(fa)) {
+         first_base = fb;
+         first_k = nir_scalar_as_uint(fa);
+      } else {
+         return false;
+      }
+      if (nir_scalar_equal(last_base, first_base) &&
+          first_k <= UINT32_MAX - delta &&
+          last_k == first_k + delta)
+         return true;
+   }
+   return false;
+}
+
 static bool
 m5_word_group_no_wrap(nir_shader *nir, struct hash_table *ranges,
                       const struct m5_word_read *r, unsigned count,
@@ -1963,50 +2092,8 @@ m5_word_group_no_wrap(nir_shader *nir, struct hash_table *ranges,
     * iadd.nuw(r[0].offset_def, span), or if r[0] and r[count - 1] are
     * iadd.nuw(base, k0) and iadd.nuw(base, k0 + span) on the same base, then
     * r[0].offset_def + span cannot wrap, and neither can any earlier lane. */
-   nir_scalar last = nir_scalar_resolved(r[count - 1].offset_def, 0);
-   if (is_op(last, nir_op_iadd) &&
-       nir_instr_as_alu(nir_def_instr(last.def))->no_unsigned_wrap) {
-      nir_scalar a = nir_scalar_chase_alu_src(last, 0);
-      nir_scalar b = nir_scalar_chase_alu_src(last, 1);
-      nir_scalar last_base;
-      uint32_t last_k;
-      if (nir_scalar_is_const(b)) {
-         last_base = a;
-         last_k = nir_scalar_as_uint(b);
-      } else if (nir_scalar_is_const(a)) {
-         last_base = b;
-         last_k = nir_scalar_as_uint(a);
-      } else {
-         return false;
-      }
-
-      nir_scalar first = nir_scalar_resolved(r[0].offset_def, 0);
-      if (nir_scalar_equal(last_base, first) && last_k == span)
-         return true;
-
-      if (is_op(first, nir_op_iadd) &&
-          nir_instr_as_alu(nir_def_instr(first.def))->no_unsigned_wrap) {
-         nir_scalar fa = nir_scalar_chase_alu_src(first, 0);
-         nir_scalar fb = nir_scalar_chase_alu_src(first, 1);
-         nir_scalar first_base;
-         uint32_t first_k;
-         if (nir_scalar_is_const(fb)) {
-            first_base = fa;
-            first_k = nir_scalar_as_uint(fb);
-         } else if (nir_scalar_is_const(fa)) {
-            first_base = fb;
-            first_k = nir_scalar_as_uint(fa);
-         } else {
-            return false;
-         }
-         if (nir_scalar_equal(last_base, first_base) &&
-             first_k <= UINT32_MAX - span &&
-             last_k == first_k + span)
-            return true;
-      }
-   }
-
-   return false;
+   return m5_offset_pair_nuw_delta(r[0].offset_def, r[count - 1].offset_def,
+                                   span);
 }
 
 /* Match a 64-bit address base + u2u64(offset) with a 32-bit offset. */
@@ -2142,13 +2229,18 @@ m5_load_uniform_windows(struct m5_word_read *r, unsigned g, unsigned g_end,
 /* Whether adding `delta` to r's 32-bit offset cannot wrap 2^32. */
 static bool
 m5_word_read_delta_no_wrap(nir_shader *nir, struct hash_table *ranges,
-                           const struct m5_word_read *r, uint32_t delta)
+                           const struct m5_word_read *r,
+                           const struct m5_word_read *other, uint32_t delta)
 {
    if (delta == 0)
       return true;
    if (m5_offset_is_const(&r->offset))
       return r->offset.constant <= UINT32_MAX - delta;
-   return m5_offset_add_no_wrap_ex(nir, ranges, r->unsat_base, delta, 12);
+   if (m5_offset_add_no_wrap_ex(nir, ranges, r->unsat_base, delta, 12))
+      return true;
+   if (other && m5_offset_pair_nuw_delta(r->offset_def, other->offset_def, delta))
+      return true;
+   return false;
 }
 
 static void
@@ -2373,82 +2465,125 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                const unsigned covered_end =
                   units[nr_units - 1].start + units[nr_units - 1].count;
 
-               unsigned first_merged = nr_units;
-               for (unsigned u = 0; u < nr_units; u++) {
-                  if (units[u].count > 1) {
-                     first_merged = u;
-                     break;
+               const bool is_const = m5_offset_is_const(&r[units[0].start].offset);
+               const bool has_bound = r[units[0].start].bound != NULL;
+
+               /* Partition units[0..nr_units) into greedy <=255-byte windows
+                * that share a single remaining-bytes computation
+                * rem = usub_sat(bound, x_anchor) whenever the window contains
+                * at least one merged vector unit (including scalar units
+                * preceding the first merged pair and additional windows past
+                * 255 bytes). Purely scalar windows are left as
+                * load_global_bounded so soft-fault lowering can hoist the
+                * uniform usub_sat(bound, elem_B - 1) limit into the preamble. */
+               struct {
+                  unsigned anchor;
+                  unsigned earliest;
+                  unsigned users;
+                  bool has_merged;
+                  nir_def *rem;
+               } wins[ARRAY_SIZE(units)];
+               int8_t unit_win[ARRAY_SIZE(units)];
+               memset(unit_win, -1, sizeof(unit_win));
+               unsigned nr_wins = 0;
+
+               if (has_bound && !is_const) {
+                  for (unsigned w0 = 0; w0 < nr_units; w0++) {
+                     if (unit_win[w0] >= 0)
+                        continue;
+                     const unsigned anc = units[w0].start;
+                     const uint32_t sat_k_anc =
+                        r[anc].offset.constant - r[anc].unsat_const;
+                     unsigned w_idx = nr_wins;
+                     wins[w_idx].anchor = anc;
+                     wins[w_idx].earliest = anc;
+                     wins[w_idx].users = 0;
+                     wins[w_idx].has_merged = false;
+                     wins[w_idx].rem = NULL;
+
+                     for (unsigned u = w0; u < nr_units; u++) {
+                        if (unit_win[u] >= 0)
+                           continue;
+                        const unsigned i = units[u].start, count = units[u].count;
+                        const uint32_t delta =
+                           r[i].offset.constant - r[anc].offset.constant;
+                        if (delta > 255u - elem_B * count)
+                           break;
+                        bool share = false;
+                        if (u == w0) {
+                           share = true;
+                        } else if (units[u].same_sat_base ||
+                                   (count == 1 &&
+                                    r[i].offset.constant != r[i].unsat_const)) {
+                           share =
+                              nir_scalar_equal(r[i].unsat_base, r[anc].unsat_base) &&
+                              r[i].unsat_const == r[anc].unsat_const;
+                        } else if (sat_k_anc == 0 &&
+                                   r[i].offset.constant == r[i].unsat_const) {
+                           share = m5_word_read_delta_no_wrap(nir, ranges,
+                                                              &r[anc], &r[i],
+                                                              delta);
+                        }
+                        if (share) {
+                           unit_win[u] = (int8_t)w_idx;
+                           for (unsigned j = i; j < i + count; j++) {
+                              if (wins[w_idx].users == 0 && j == i)
+                                 wins[w_idx].earliest = j;
+                              else if (r[j].load->instr.index <
+                                       r[wins[w_idx].earliest].load->instr.index)
+                                 wins[w_idx].earliest = j;
+                           }
+                           wins[w_idx].users++;
+                           if (count > 1)
+                              wins[w_idx].has_merged = true;
+                        }
+                     }
+                     if (wins[w_idx].users >= 2 && wins[w_idx].has_merged) {
+                        nr_wins++;
+                     } else {
+                        for (unsigned u = w0; u < nr_units; u++) {
+                           if (unit_win[u] == (int8_t)w_idx)
+                              unit_win[u] = -1;
+                        }
+                     }
                   }
                }
-               if (first_merged == nr_units) {
+
+               bool any_unit_work = nr_wins > 0;
+               for (unsigned u = 0; !any_unit_work && u < nr_units; u++) {
+                  if (units[u].count > 1)
+                     any_unit_work = true;
+               }
+               if (!any_unit_work) {
                   cg = covered_end;
                   continue;
                }
 
-               const unsigned anchor = units[first_merged].start;
-               const uint32_t sat_k_anchor =
-                  r[anchor].offset.constant - r[anchor].unsat_const;
-               const bool is_const = m5_offset_is_const(&r[anchor].offset);
-
-               bool unit_shares_rem[ARRAY_SIZE(units)] = {false};
-               unsigned rem_min_users = 0;
-               unsigned rem_earliest = anchor;
-               if (r[anchor].bound && !is_const) {
-                  for (unsigned u = first_merged; u < nr_units; u++) {
-                     const unsigned i = units[u].start, count = units[u].count;
-                     const uint32_t delta =
-                        r[i].offset.constant - r[anchor].offset.constant;
-                     if (delta > 255u - elem_B * count)
-                        continue;
-                     bool share = false;
-                     if (u == first_merged) {
-                        share = true;
-                     } else if (units[u].same_sat_base ||
-                                (count == 1 &&
-                                 r[i].offset.constant != r[i].unsat_const)) {
-                        share =
-                           nir_scalar_equal(r[i].unsat_base, r[anchor].unsat_base) &&
-                           r[i].unsat_const == r[anchor].unsat_const;
-                     } else if (sat_k_anchor == 0 &&
-                                r[i].offset.constant == r[i].unsat_const) {
-                        share = m5_word_read_delta_no_wrap(nir, ranges,
-                                                           &r[anchor], delta);
-                     }
-                     if (share) {
-                        unit_shares_rem[u] = true;
-                        for (unsigned j = i; j < i + count; j++) {
-                           if (rem_min_users == 0 && j == i)
-                              rem_earliest = j;
-                           else if (r[j].load->instr.index <
-                                    r[rem_earliest].load->instr.index)
-                              rem_earliest = j;
-                        }
-                        rem_min_users++;
-                     }
-                  }
-               }
-
-               nir_builder b = nir_builder_at(
-                  nir_before_instr(&r[rem_earliest].load->instr));
-               nir_def *rem_min = NULL;
-               if (rem_min_users >= 2) {
-                  nir_def *x_min = nir_mov_scalar(&b, r[rem_earliest].unsat_base);
-                  if (!nir_scalar_equal(r[rem_earliest].unsat_base,
-                                        r[anchor].unsat_base)) {
-                     const uint32_t adj = (uint32_t)(r[anchor].unsat_const -
-                                                     r[rem_earliest].unsat_const);
+               for (unsigned w = 0; w < nr_wins; w++) {
+                  const unsigned anc = wins[w].anchor;
+                  const unsigned earliest = wins[w].earliest;
+                  const uint32_t sat_k_anc =
+                     r[anc].offset.constant - r[anc].unsat_const;
+                  nir_builder wb = nir_builder_at(
+                     nir_before_instr(&r[earliest].load->instr));
+                  nir_def *x_min = nir_mov_scalar(&wb, r[earliest].unsat_base);
+                  if (!nir_scalar_equal(r[earliest].unsat_base,
+                                        r[anc].unsat_base)) {
+                     const uint32_t adj = (uint32_t)(r[anc].unsat_const -
+                                                     r[earliest].unsat_const);
                      if (adj)
-                        x_min = nir_iadd_imm(&b, x_min, adj);
+                        x_min = nir_iadd_imm(&wb, x_min, adj);
                   }
-                  if (sat_k_anchor)
-                     x_min = nir_uadd_sat(&b, x_min, nir_imm_int(&b, sat_k_anchor));
-                  rem_min = nir_usub_sat(&b, r[anchor].bound, x_min);
+                  if (sat_k_anc)
+                     x_min = nir_uadd_sat(&wb, x_min, nir_imm_int(&wb, sat_k_anc));
+                  wins[w].rem = nir_usub_sat(&wb, r[anc].bound, x_min);
                }
 
-               for (unsigned u = first_merged; u < nr_units; u++) {
+               for (unsigned u = 0; u < nr_units; u++) {
                   const unsigned i = units[u].start;
                   unsigned count = units[u].count;
-                  if (count < 2 && !(rem_min && unit_shares_rem[u]))
+                  const int8_t w = unit_win[u];
+                  if (count < 2 && w < 0)
                      continue;
 
                   unsigned first = i;
@@ -2456,7 +2591,8 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                      if (r[j].load->instr.index < r[first].load->instr.index)
                         first = j;
                   }
-                  b.cursor = nir_before_instr(&r[first].load->instr);
+                  nir_builder b = nir_builder_at(
+                     nir_before_instr(&r[first].load->instr));
 
                   nir_intrinsic_instr *low = r[i].load;
                   const unsigned align_mul = nir_intrinsic_align_mul(low);
@@ -2505,10 +2641,10 @@ hk_nir_merge_buffer_words(nir_shader *nir)
                   nir_def *rem = NULL;
                   uint32_t rem_base = 0;
                   if (r[i].bound && !is_const) {
-                     if (rem_min && unit_shares_rem[u]) {
-                        rem = rem_min;
+                     if (w >= 0 && wins[w].rem) {
+                        rem = wins[w].rem;
                         rem_base =
-                           r[i].offset.constant - r[anchor].offset.constant;
+                           r[i].offset.constant - r[wins[w].anchor].offset.constant;
                      } else {
                         rem = nir_usub_sat(&b, r[i].bound, x);
                      }
