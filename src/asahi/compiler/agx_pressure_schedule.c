@@ -3125,8 +3125,10 @@ agx_ilp_agx3b_compute_granule_cap(signed peak)
 #define AGX_ILP_AGX3B_SAMPLE_GRANULE_FWD (AGX_ILP_AGX3B_GRANULE_HALVES - 6)
 
 /* Keep AGX3B vertex-loop load/SFU ILP strictly inside the shader's current
- * 48-half / 96-half granule and occupancy step (with AGX_ILP_M5_OCCUPANCY_MARGIN
- * headroom for RA alignment) so vertex register occupancy never regresses. */
+ * occupancy step: preserve the 48-half Dynamic Caching granule while
+ * program_peak + margin <= 48, otherwise use the real 104-half 1024-thread
+ * occupancy step (eliminating the 41..48 and 89..96 dead zones) and never
+ * cross an occupancy boundary. */
 static signed
 agx_ilp_agx3b_vertex_cap(signed program_peak, unsigned budget)
 {
@@ -3138,17 +3140,36 @@ agx_ilp_agx3b_vertex_cap(signed program_peak, unsigned budget)
 
    const signed step_top =
       agx_occupancy_for_register_count(program_peak).max_registers;
-   const signed granule_top =
-      program_peak <= AGX_ILP_AGX3B_GRANULE_HALVES
-         ? AGX_ILP_AGX3B_GRANULE_HALVES
-      : program_peak <= 2 * AGX_ILP_AGX3B_GRANULE_HALVES
-         ? 2 * AGX_ILP_AGX3B_GRANULE_HALVES
-         : step_top;
-   const signed bound = MIN2(MIN2(step_top, granule_top), max_halves);
+   signed bound = MIN2(step_top, max_halves);
+   if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <=
+       AGX_ILP_AGX3B_GRANULE_HALVES)
+      bound = MIN2(bound, AGX_ILP_AGX3B_GRANULE_HALVES);
    if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > bound)
       return 0;
 
    return bound - AGX_ILP_M5_OCCUPANCY_MARGIN;
+}
+
+static signed
+agx_ilp_agx3b_vertex_ra_cap(signed program_peak, signed program_ra_peak,
+                            unsigned budget)
+{
+   const signed max_halves =
+      MIN2((signed)budget, AGX_ILP_AGX3B_MAX_HALVES);
+   if (program_ra_peak < 0 || program_ra_peak + 4 > max_halves)
+      return 0;
+
+   const signed step_top =
+      agx_occupancy_for_register_count(program_ra_peak).max_registers;
+   signed bound = MIN2(step_top, max_halves);
+   if (program_peak >= 0 &&
+       program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <=
+          AGX_ILP_AGX3B_GRANULE_HALVES)
+      bound = MIN2(bound, AGX_ILP_AGX3B_GRANULE_HALVES);
+   if (program_ra_peak + 4 > bound)
+      return 0;
+
+   return bound - 4;
 }
 static int
 agx_ilp_agx3b_fragment_max_halves(const agx_context *ctx)
@@ -3416,7 +3437,7 @@ agx_ilp_schedule(agx_context *ctx)
    signed program_step_ra_peak = 0;
    const bool measure_peak =
       m5_compute || shared_compute_loads || geometry_copy || m5_fragment ||
-      agx3b_fragment_ilp;
+      agx3b_fragment_ilp || agx3b_vertex_ilp;
    if (measure_peak || ctx->is_preamble) {
       size16 = rzalloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
       ra_size16 = rzalloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
@@ -3895,9 +3916,20 @@ agx_ilp_schedule(agx_context *ctx)
                if (agx3b_vertex_ilp) {
                   const signed vtx_cap =
                      agx_ilp_agx3b_vertex_cap(program_peak, budget);
-                  if (vtx_cap > peak) {
-                     load_growth = MIN2(vtx_cap - peak, AGX_ILP_FS_SAMPLE_HALVES);
-                     gfx_fwd_cap = MIN2(AGX_ILP_FS_SAMPLE_HALVES, vtx_cap);
+                  const signed vtx_ra_cap = agx_ilp_agx3b_vertex_ra_cap(
+                     program_peak, program_ra_peak, budget);
+                  if (vtx_cap > peak && ra_size16 && vtx_ra_cap > 0) {
+                     const signed ra_peak =
+                        ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                     if (vtx_ra_cap > ra_peak) {
+                        load_growth = MIN2(MIN2(vtx_cap - peak,
+                                                vtx_ra_cap - ra_peak),
+                                           AGX_ILP_FS_SAMPLE_HALVES);
+                        gfx_fwd_cap = MIN2(AGX_ILP_FS_SAMPLE_HALVES, vtx_cap);
+                        gfx_hard_cap = vtx_ra_cap;
+                        gfx_cap_sizes = ra_size16;
+                        gfx_strict_ra = true;
+                     }
                   }
                } else if (m5_fragment_ilp && !dynamic) {
                   if (m5_ra_cap > 0 && ra_size16) {
