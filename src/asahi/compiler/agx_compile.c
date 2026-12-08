@@ -23183,13 +23183,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const bool m5_vertex =
       agx3b_main && nir->info.stage == MESA_SHADER_VERTEX;
    const bool m5_hoist =
-      ((m5_main &&
-        (nir->info.stage == MESA_SHADER_VERTEX ||
-         nir->info.stage == MESA_SHADER_FRAGMENT ||
-         nir->info.stage == MESA_SHADER_COMPUTE)) ||
-       (agx3b_main &&
-        (nir->info.stage == MESA_SHADER_VERTEX ||
-         nir->info.stage == MESA_SHADER_FRAGMENT))) &&
+      (m5_main || agx3b_main) &&
+      (nir->info.stage == MESA_SHADER_VERTEX ||
+       nir->info.stage == MESA_SHADER_FRAGMENT ||
+       nir->info.stage == MESA_SHADER_COMPUTE) &&
       !(agx_compiler_debug & AGX_DBG_NOSCHED);
    const bool retry_remat =
       (m5_compute || m5_fragment || m5_vertex) && impl->function->is_entrypoint &&
@@ -23221,7 +23218,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    const unsigned max_threads_hoist =
       agx_occupancy_for_register_count(0).max_threads;
    const bool check_compute_hoist =
-      hoist_loads && compiled && m5_main &&
+      hoist_loads && compiled && (m5_main || agx3b_main) &&
       nir->info.stage == MESA_SHADER_COMPUTE &&
       (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
           max_threads_hoist ||
@@ -23258,8 +23255,22 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                agx_occupancy_for_register_count(info.nr_gprs).max_threads;
             const unsigned hoisted_spills = agx_spill_ops(&out->stats);
             const unsigned unhoisted_spills = agx_spill_ops(&info.stats);
+            bool pushed_out_of_remat_window = false;
+            if (agx3b_main && hoisted_threads == unhoisted_threads &&
+                hoisted_threads < max_threads_hoist && !hoisted_spills &&
+                !unhoisted_spills && info.nr_gprs < out->nr_gprs) {
+               const unsigned next =
+                  agx_max_registers_for_occupancy(hoisted_threads + 1);
+               const unsigned max_delta =
+                  (!info.uses_ray_traversal &&
+                   info.stats.texture_operations == 0) ? 16u : 24u;
+               pushed_out_of_remat_window =
+                  info.nr_gprs > next && info.nr_gprs - next <= max_delta &&
+                  out->nr_gprs - next > max_delta;
+            }
             take_unhoist =
                unhoisted_threads > hoisted_threads ||
+               pushed_out_of_remat_window ||
                (unhoisted_threads == hoisted_threads &&
                 unhoisted_spills < hoisted_spills);
          } else {
@@ -23357,20 +23368,25 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          bool split_remat;
          bool enabled;
          bool pressure_first;
+         bool unhoist;
       } trials[] = {
-         {remat_cap, false, remat_cap != 0 && !spilling, false},
-         {remat_cap, true, remat_cap != 0 && m5_compute, false},
-         {remat_cap, true, try_compute_pf, true},
-         {0, true, compute_spill_remat, false},
+         {remat_cap, false, remat_cap != 0 && !spilling, false, false},
+         {remat_cap, true, remat_cap != 0 && m5_compute, false, false},
+         {remat_cap, true, try_compute_pf, true, false},
+         {remat_cap, false, remat_cap != 0 && !spilling && hoist_loads && agx3b_main, false, true},
+         {remat_cap, true, remat_cap != 0 && m5_compute && hoist_loads && agx3b_main, false, true},
+         {remat_cap, true, try_compute_pf && hoist_loads && agx3b_main, true, true},
+         {0, true, compute_spill_remat, false, false},
+         {0, true, compute_spill_remat && hoist_loads && agx3b_main, false, true},
          {0, true,
           compute_spill_remat &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
-          true},
+          true, false},
          {0, false,
           agx3b_gfx_spill_remat &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
-          true},
-         {remat_cap, false, (m5_fragment || m5_vertex) && remat_cap != 0, true},
+          true, true},
+         {remat_cap, false, (m5_fragment || m5_vertex) && remat_cap != 0, true, false},
       };
 
       bool lifted_tier = false;
@@ -23394,7 +23410,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned offset;
          bool shifted = false;
          const bool trial_hoist_loads =
-            (target == 0 && agx3b_gfx_spill_remat) ? false : hoist_loads;
+            trials[i].unhoist ? false : hoist_loads;
          const bool ok = agx_compile_function_nir(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             target ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
@@ -23463,6 +23479,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                *did_select_shifted_half = shifted;
             if (trials[i].pressure_first)
                selected_sched_mode = AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+            if (trials[i].unhoist)
+               hoist_loads = false;
             if (!trial_hoist_loads)
                hoist_loads = false;
             const bool cleared_spills =
