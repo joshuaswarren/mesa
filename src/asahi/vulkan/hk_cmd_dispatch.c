@@ -1885,11 +1885,10 @@ hk_g17p_indirect_launch_supported(struct hk_device *dev, struct agx_grid grid,
  * helper program is built for the same stream as the launch.
  */
 static __attribute__((hot)) bool
-hk_g17p_append_indirect_launch(
+hk_g17p_prepare_indirect_helper(
    struct hk_cmd_buffer *cmd, struct hk_cs *cs, struct agx_grid grid,
    struct agx_workgroup local_size, uint64_t sparse_map_addr,
-   const struct hk_g17p_compute_program_ref *program,
-   struct agx3_compute_dispatch_sink *sink)
+   struct hk_g17p_compute_program_ref *helper_program, uint64_t *geometry_va)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_shader *helper_s =
@@ -1939,18 +1938,36 @@ hk_g17p_append_indirect_launch(
       helper_ranges[HK_G17P_COMPUTE_MAX_RANGES];
    size_t helper_range_count;
    uint64_t helper_program_va;
-   struct hk_g17p_compute_program_ref helper_program;
    if (!hk_g17p_build_compute_program(
           cmd, cs, helper_s, helper_s->only_linked,
           helper_root_ptr.gpu, 0,
           local_size, false,
           AGX3_G17P_GRID_HELPER_LDSHDR_F1, "grid-helper", helper_ranges,
-          &helper_range_count, &helper_program_va, &helper_program))
+          &helper_range_count, &helper_program_va, helper_program))
+      return false;
+
+   *geometry_va = geometry.gpu;
+   return true;
+}
+
+static __attribute__((hot)) bool
+hk_g17p_append_indirect_launch(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, struct agx_grid grid,
+   struct agx_workgroup local_size, uint64_t sparse_map_addr,
+   const struct hk_g17p_compute_program_ref *program,
+   struct agx3_compute_dispatch_sink *sink)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_g17p_compute_program_ref helper_program;
+   uint64_t geometry_va;
+   if (!hk_g17p_prepare_indirect_helper(cmd, cs, grid, local_size,
+                                        sparse_map_addr, &helper_program,
+                                        &geometry_va))
       return false;
 
    const struct agx3_g17p_native_indirect_dispatch dispatch = {
       .helper_program = &helper_program.launch,
-      .geometry_va = geometry.gpu,
+      .geometry_va = geometry_va,
    };
    if (!hk_agx3_g17p_native_indirect_compute_dispatch_append(
           &program->launch, &dispatch, agx_dev_g15_spill_launch(&dev->dev),
@@ -1960,6 +1977,60 @@ hk_g17p_append_indirect_launch(
    }
 
    return true;
+}
+
+#define HK_G17P_MAX_PENDING_INDIRECT 64u
+
+void
+hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!cs || !cs->pending_indirect.size)
+      return;
+
+   const unsigned count =
+      util_dynarray_num_elements(&cs->pending_indirect,
+                                 struct hk_g17p_pending_indirect);
+   assert(count <= HK_G17P_MAX_PENDING_INDIRECT);
+   struct hk_g17p_pending_indirect entries[HK_G17P_MAX_PENDING_INDIRECT];
+   memcpy(entries, cs->pending_indirect.data,
+          count * sizeof(struct hk_g17p_pending_indirect));
+   util_dynarray_clear(&cs->pending_indirect);
+
+   /* All K grid-helper dispatches have already been emitted and end in a
+    * single weak ordering barrier (cs->weak_barrier_end), so every geometry
+    * block is visible to CDM before the first mode-2 indirect launch below.
+    * Reserve contiguous stream space for the entire batch so a stream link
+    * never separates two bare overlapping launches. Adjacent overlap-eligible
+    * indirect launches omit the weak barrier between them so small/sparse
+    * dispatches overlap across cores. */
+   hk_ensure_cs_has_space(cmd, cs, count * AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   for (unsigned k = 0; k < count; ++k) {
+      struct agx3_compute_dispatch_sink sink = {
+         .data = (uint8_t *)cs->current,
+         .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
+      };
+      const bool elide_barrier =
+         k + 1 < count && entries[k].can_overlap && entries[k + 1].can_overlap;
+      const bool ok = elide_barrier
+         ? agx3_g17p_native_indirect_compute_launch_append_bare(
+              &entries[k].launch, entries[k].geometry_va, &sink)
+         : agx3_g17p_native_indirect_compute_launch_append(
+              &entries[k].launch, entries[k].geometry_va, 0, &sink);
+      if (!ok) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      cs->current = (uint32_t *)((uint8_t *)cs->current + sink.length);
+      if (!elide_barrier)
+         cs->weak_barrier_end = cs->current;
+      else
+         cs->weak_barrier_end = NULL;
+   }
+   cs->app_dispatch_end = entries[count - 1].can_overlap ? cs->current : NULL;
+   cs->overlap_precomp_end = NULL;
 }
 
 static bool
@@ -2140,6 +2211,8 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    struct hk_cs *cs = hk_cmd_buffer_get_cs_general(cmd, target, true);
    if (!cs)
       return;
+   if (unlikely(cs->pending_indirect.size))
+      hk_flush_pending_indirect(cmd, cs);
    if (!(barrier & (AGX_PREGFX | AGX_POSTGFX)))
       cs->render_pack_compute_internal = true;
 
@@ -2307,6 +2380,8 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                       prog->b.workgroup.z);
    if (!cs)
       return;
+   if (unlikely(cs->pending_indirect.size))
+      hk_flush_pending_indirect(cmd, cs);
    if (!(barrier & (AGX_PREGFX | AGX_POSTGFX)))
       cs->render_pack_compute_internal = true;
 
@@ -3298,10 +3373,78 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           "main", ranges, &range_count, &program_va, &program))
       return;
 
+   const bool batch_indirect =
+      indirect && dev->dev.chip == AGX_CHIP_G17P &&
+      !cmd->in_meta && !internal_graphics &&
+      !cmd->state.as_build_recording && !cmd->m5_rt_capture &&
+      !agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+      !HK_PERF(dev, FULLCDMBARRIER);
+   if (unlikely(cs->pending_indirect.size) &&
+       (!batch_indirect ||
+        util_dynarray_num_elements(&cs->pending_indirect,
+                                   struct hk_g17p_pending_indirect) >=
+           HK_G17P_MAX_PENDING_INDIRECT))
+      hk_flush_pending_indirect(cmd, cs);
+
    hk_agx3_prepare_cdm_dispatch(
       cmd, cs,
       indirect || internal_graphics ||
          hk_agx3_shader_uses_images_for_cdm(cmd, s, linked));
+
+   if (batch_indirect) {
+      struct hk_g17p_compute_program_ref helper_program;
+      uint64_t geometry_va;
+      if (!hk_g17p_prepare_indirect_helper(cmd, cs, grid, local_size,
+                                           sparse_map_addr, &helper_program,
+                                           &geometry_va))
+         return;
+
+      hk_ensure_cs_has_space(cmd, cs, 0x2000);
+      if (cs->pending_indirect.size && cs->current == cs->weak_barrier_end) {
+         /* Elide the previous queued grid-helper's weak barrier so all K
+          * 1-thread grid helpers execute in parallel before a single barrier. */
+         cs->current =
+            (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+      }
+      struct agx3_compute_dispatch_sink hsink = {
+         .data = (uint8_t *)cs->current,
+         .capacity = (uint8_t *)cs->end - (uint8_t *)cs->current,
+      };
+      const struct agx3_compute_direct_grid helper_grid = {
+         .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
+         .size = {1, 1, 1},
+         .local_size = {1, 1, 1},
+         .dimensions = 1,
+      };
+      if (!hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
+             &helper_program.launch, &helper_grid, 0,
+             agx_dev_g15_spill_launch(&dev->dev), &hsink)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      cs->current = (uint32_t *)((uint8_t *)cs->current + hsink.length);
+      cs->weak_barrier_end = cs->current;
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
+
+      const bool can_overlap =
+         s && s->info.stage == MESA_SHADER_COMPUTE && linked &&
+         !s->b.info.uses_ray_traversal &&
+         !cmd->state.cs.descriptors.root.cs.trace_rays_addr &&
+         MAX3(s->b.info.scratch_size, linked->b.scratch_size,
+              linked->b.agx3_spectpr_scratch_size) <=
+            HK_M5_OVERLAP_MAX_SCRATCH_B &&
+         agx_chip_elide_app_dispatch_barrier(dev->dev.chip);
+      struct hk_g17p_pending_indirect entry = {
+         .launch = program.launch,
+         .geometry_va = geometry_va,
+         .can_overlap = can_overlap,
+      };
+      util_dynarray_append(&cs->pending_indirect, entry);
+      cs->stats.cmds++;
+      return;
+   }
+
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
       .data = (uint8_t *)cs->current,
@@ -5828,7 +5971,12 @@ dispatch_grid_shader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       grid = agx_grid_indirect(patched);
    }
 
+   const bool indirect_batch_acquire = agx_is_indirect(grid) && !cmd->in_meta;
+   if (indirect_batch_acquire)
+      cmd->state.pending_indirect_recording = true;
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
+   if (indirect_batch_acquire)
+      cmd->state.pending_indirect_recording = false;
    if (!cs)
       return;
 
@@ -7021,6 +7169,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                 cs->app_dispatch_end != cs->current ||
                 cs->weak_barrier_end != cs->current ||
                 cs->g18_dispatch_sealed || cs->imm_writes.size != 0 ||
+                cs->pending_indirect.size != 0 ||
                 hk_cs_has_query_access(cs) ||
                 cs->timestamp.end.handle != 0 ||
                 cmd->sync.epoch != fast->sync_epoch ||

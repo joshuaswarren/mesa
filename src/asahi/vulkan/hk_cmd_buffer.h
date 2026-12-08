@@ -2612,7 +2612,15 @@ struct hk_cs {
    struct util_dynarray oq_stamps;
    /* Query words in kernel-bound timestamp buffers this stream accesses. */
    struct util_dynarray query_access_ranges;
+   /* G17P uncoupled indirect compute launches queued after their helpers. */
+   struct util_dynarray pending_indirect;
    struct util_dynarray scissor, depth_bias;
+};
+
+struct hk_g17p_pending_indirect {
+   struct agx3_compute_program launch;
+   uint64_t geometry_va;
+   bool can_overlap;
 };
 
 static inline unsigned
@@ -2775,6 +2783,7 @@ static inline void
 hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
 {
    assert(a->type == HK_CS_CDM && b->type == HK_CS_CDM);
+   assert(!a->pending_indirect.size && !b->pending_indirect.size);
    hk_cs_invalidate_compute_pair(a);
    assert(!a->timestamp.end.handle);
    a->m5_matrix_ops |= b->m5_matrix_ops;
@@ -3361,6 +3370,8 @@ struct hk_cmd_buffer {
       bool imm_write_recording;
       /* Adding to the pre-graphics stream's pending robust-index repairs. */
       bool robust_index_recording;
+      /* Acquiring the compute stream for a G17P indirect dispatch batch. */
+      bool pending_indirect_recording;
 
       /* An event is set, reset or waited on: the host or another queue can
        * observe this recording before its submission completes. */
@@ -4264,6 +4275,7 @@ hk_cs_create_at(struct hk_cmd_buffer *cmd, bool compute, struct agx_ptr root)
       cs->imm_write_query_ranges = UTIL_DYNARRAY_INIT;
       cs->oq_stamps = UTIL_DYNARRAY_INIT;
       cs->query_access_ranges = UTIL_DYNARRAY_INIT;
+      cs->pending_indirect = UTIL_DYNARRAY_INIT;
       cs->scissor = UTIL_DYNARRAY_INIT;
       cs->depth_bias = UTIL_DYNARRAY_INIT;
    }
@@ -4302,6 +4314,7 @@ static inline void hk_cs_destroy(struct hk_cs *cs);
 static void hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
                                                struct hk_cs **ptr);
 void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 static inline struct hk_cs *
 hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
@@ -4331,6 +4344,13 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (compute && *ptr && unlikely((*ptr)->robust_index_pending.count) &&
        !cmd->state.robust_index_recording) {
       hk_flush_robust_index_pending(cmd, *ptr);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+   }
+
+   if (compute && *ptr && unlikely((*ptr)->pending_indirect.size) &&
+       !cmd->state.pending_indirect_recording) {
+      hk_flush_pending_indirect(cmd, *ptr);
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
    }
@@ -4856,6 +4876,7 @@ hk_cs_destroy(struct hk_cs *cs)
    util_dynarray_fini(&cs->imm_write_query_ranges);
    util_dynarray_fini(&cs->oq_stamps);
    util_dynarray_fini(&cs->query_access_ranges);
+   util_dynarray_fini(&cs->pending_indirect);
 
    free(cs);
 }
@@ -4896,6 +4917,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    hk_cs_recycle_dynarray(&cs->imm_write_query_ranges);
    hk_cs_recycle_dynarray(&cs->oq_stamps);
    hk_cs_recycle_dynarray(&cs->query_access_ranges);
+   hk_cs_recycle_dynarray(&cs->pending_indirect);
    hk_cs_recycle_dynarray(&cs->scissor);
    hk_cs_recycle_dynarray(&cs->depth_bias);
    list_add(&cs->node, &pool->free_cs);
@@ -4952,6 +4974,8 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
             return;
          }
       }
+      if (unlikely(cs->pending_indirect.size))
+         hk_flush_pending_indirect(cmd, cs);
       if (unlikely(cs->query_reset_pending))
          hk_flush_query_resets(cmd, cs);
 

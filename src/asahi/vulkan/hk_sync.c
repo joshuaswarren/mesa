@@ -3616,6 +3616,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
    /* Drain queued immediate writes before choosing the timestamp carrier so a
     * G18G stream rotation during drain cannot leave the end stamp on an
     * earlier stream before the writes execute. */
+   if (cmd->current_cs.cs && unlikely(cmd->current_cs.cs->pending_indirect.size))
+      hk_flush_pending_indirect(cmd, cmd->current_cs.cs);
    if (cmd->current_cs.cs && cmd->current_cs.cs->imm_writes.size)
       hk_dispatch_imm_writes(cmd, cmd->current_cs.cs);
 

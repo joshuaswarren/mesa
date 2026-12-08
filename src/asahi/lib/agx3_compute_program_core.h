@@ -239,6 +239,13 @@ bool agx3_g17p_native_indirect_compute_launch_append(
    const struct agx3_compute_program *program, uint64_t geometry_va,
    uint8_t barrier_flags, struct agx3_compute_dispatch_sink *sink);
 
+/* Append one standalone 24-byte mode-2 indirect launch without a trailing
+ * barrier, allowing back-to-back independent indirect launches to overlap on
+ * G17P just as direct launches do when no Vulkan barrier separates them. */
+bool agx3_g17p_native_indirect_compute_launch_append_bare(
+   const struct agx3_compute_program *program, uint64_t geometry_va,
+   struct agx3_compute_dispatch_sink *sink);
+
 /* Append the helper/indirect-application record pair used by G17P indirect
  * compute.  The caller owns the helper program, its resources, and geometry
  * storage; this encoder only publishes their already-established GPU VAs. */
