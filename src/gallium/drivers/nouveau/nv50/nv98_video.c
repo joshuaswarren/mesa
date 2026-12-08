@@ -41,7 +41,7 @@ nv98_decoder_decode_bitstream(struct pipe_video_codec *decoder,
    union pipe_desc desc;
 
    unsigned vp_caps, is_ref;
-   ASSERTED unsigned ret; /* used in debug checks */
+   unsigned ret;
    struct nouveau_vp3_video_buffer *refs[16] = {};
 
    desc.base = picture;
@@ -53,7 +53,8 @@ nv98_decoder_decode_bitstream(struct pipe_video_codec *decoder,
                           &vp_caps, &is_ref, refs);
 
    /* did we decode bitstream correctly? */
-   assert(ret == 2);
+   if (ret != 2)
+      return;
 
    nv98_decoder_vp(dec, desc, target, comm_seq, vp_caps, is_ref, refs);
    nv98_decoder_ppp(dec, desc, target, comm_seq);
@@ -266,7 +267,10 @@ nv98_create_decoder(struct pipe_context *context,
    dec->comm = (struct comm *)(dec->fence_map + (COMM_OFFSET/sizeof(*dec->fence_map)));
 
    /* So lets test if the fence is working? */
-   PUSH_SPACE_EX(push[0], 16, 1, 0);
+   if (!PUSH_SPACE_EX(push[0], 16, 1, 0)) {
+      ret = -ENOSPC;
+      goto fail;
+   }
    PUSH_REF1 (push[0], dec->fence_bo, NOUVEAU_BO_GART|NOUVEAU_BO_RDWR);
    BEGIN_NV04(push[0], SUBC_BSP(0x240), 3);
    PUSH_DATAh(push[0], dec->fence_bo->offset);
@@ -277,7 +281,10 @@ nv98_create_decoder(struct pipe_context *context,
    PUSH_DATA (push[0], 0);
    PUSH_KICK (push[0]);
 
-   PUSH_SPACE_EX(push[1], 16, 1, 0);
+   if (!PUSH_SPACE_EX(push[1], 16, 1, 0)) {
+      ret = -ENOSPC;
+      goto fail;
+   }
    PUSH_REF1 (push[1], dec->fence_bo, NOUVEAU_BO_GART|NOUVEAU_BO_RDWR);
    BEGIN_NV04(push[1], SUBC_VP(0x240), 3);
    PUSH_DATAh(push[1], (dec->fence_bo->offset + 0x10));
@@ -288,7 +295,10 @@ nv98_create_decoder(struct pipe_context *context,
    PUSH_DATA (push[1], 0);
    PUSH_KICK (push[1]);
 
-   PUSH_SPACE_EX(push[2], 16, 1, 0);
+   if (!PUSH_SPACE_EX(push[2], 16, 1, 0)) {
+      ret = -ENOSPC;
+      goto fail;
+   }
    PUSH_REF1 (push[2], dec->fence_bo, NOUVEAU_BO_GART|NOUVEAU_BO_RDWR);
    BEGIN_NV04(push[2], SUBC_PPP(0x240), 3);
    PUSH_DATAh(push[2], (dec->fence_bo->offset + 0x20));

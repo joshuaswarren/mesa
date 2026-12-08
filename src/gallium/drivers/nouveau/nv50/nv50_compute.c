@@ -522,13 +522,16 @@ nv50_state_validate_cp(struct nv50_context *nv50, uint32_t mask)
    return ret;
 }
 
-static void
+static bool
 nv50_compute_upload_input(struct nv50_context *nv50, const uint32_t *input, uint32_t size)
 {
    struct nv50_screen *screen = nv50->screen;
    struct nouveau_pushbuf *push = nv50->base.pushbuf;
 
    assert(util_is_aligned(size, 0x4));
+
+   if (!PUSH_SPACE(push, 2))
+      return false;
 
    BEGIN_NV04(push, NV50_CP(USER_PARAM_COUNT), 1);
    PUSH_DATA (push, (1 + (size / 4)) << 8);
@@ -548,15 +551,20 @@ nv50_compute_upload_input(struct nv50_context *nv50, const uint32_t *input, uint
       nouveau_pushbuf_bufctx(push, nv50->bufctx);
       PUSH_VAL(push);
 
-      PUSH_SPACE_EX(push, 0, 0, 1);
-
-      BEGIN_NV04(push, NV50_CP(USER_PARAM(1)), size / 4);
-      nouveau_pushbuf_data(push, bo, offset, size);
-
-      nouveau_fence_work(nv50->base.fence, nouveau_mm_free_work, mm);
+      bool ok = PUSH_SPACE_EX(push, 0, 0, 1);
+      if (ok) {
+         BEGIN_NV04(push, NV50_CP(USER_PARAM(1)), size / 4);
+         nouveau_pushbuf_data(push, bo, offset, size);
+         nouveau_fence_work(nv50->base.fence, nouveau_mm_free_work, mm);
+      } else {
+         nouveau_mm_free(mm);
+      }
       nouveau_bo_ref(NULL, &bo);
       nouveau_bufctx_reset(nv50->bufctx, 0);
+      return ok;
    }
+
+   return true;
 }
 
 void
@@ -576,7 +584,10 @@ nv50_launch_grid_with_input(struct pipe_context *pipe, const struct pipe_grid_in
       goto out;
    }
 
-   nv50_compute_upload_input(nv50, input, input_size);
+   if (!nv50_compute_upload_input(nv50, input, input_size)) {
+      NOUVEAU_ERR("Failed to launch grid !\n");
+      goto out;
+   }
 
    BEGIN_NV04(push, NV50_CP(CP_START_ID), 1);
    PUSH_DATA (push, cp->code_base);

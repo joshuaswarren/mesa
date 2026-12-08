@@ -73,7 +73,8 @@ nouveau_vpe_fini(struct nouveau_decoder *dec) {
    if (!dec->cmds)
       return;
 
-   PUSH_SPACE_EX(push, 16, 2, 0);
+   if (!PUSH_SPACE_EX(push, 16, 2, 0))
+      return;
    nouveau_bufctx_reset(dec->bufctx, NV31_VIDEO_BIND_CMD);
 
 #define BCTX_ARGS dec->bufctx, NV31_VIDEO_BIND_CMD, NOUVEAU_BO_RD
@@ -587,7 +588,8 @@ nouveau_create_decoder(struct pipe_context *context,
 #endif
 
    nouveau_pushbuf_bufctx(dec->push, dec->bufctx);
-   PUSH_SPACE_EX(push, 32, 4, 0);
+   if (!PUSH_SPACE_EX(push, 32, 4, 0))
+      goto fail;
 
    BEGIN_NV04(push, SUBC_MPEG(NV01_SUBCHAN_OBJECT), 1);
    PUSH_DATA (push, dec->mpeg->handle);
