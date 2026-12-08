@@ -599,7 +599,69 @@ agx3_as_copy_words(global uint64_t *dst, global uint64_t *src, uint32_t chunk,
    }
 }
 
-KERNEL(32)
+#define AGX3_AS_COPY_WG_SIZE 128u
+
+static uint32_t
+agx3_as_copy_groups(uint64_t chunks, uint32_t wg_size)
+{
+   uint64_t groups = (chunks + (uint64_t)wg_size - 1ul) / (uint64_t)wg_size;
+   return (uint32_t)min(groups, (uint64_t)UINT32_MAX);
+}
+
+static uint64_t
+agx3_as_copy_span_bytes(global uint64_t *image, uint64_t max_bytes)
+{
+   uint64_t bytes = agx3_as_bytes(image);
+   struct libagx_m5_as_metadata metadata = agx3_as_metadata(image, bytes);
+   uint64_t span = max(bytes + LIBAGX_M5_AS_METADATA_BYTES,
+                       metadata.retained_bytes);
+   return min(span, max_bytes);
+}
+
+KERNEL(1)
+libagx_agx3_as_copy_indirect_setup(global uint32_t *out_groups,
+                                   global uint64_t *src,
+                                   uint64_t max_bytes)
+{
+   uint64_t span = agx3_as_copy_span_bytes(src, max_bytes);
+   uint64_t chunks = (span + 15ul) / 16ul;
+   out_groups[0] = max(agx3_as_copy_groups(chunks, AGX3_AS_COPY_WG_SIZE), 1u);
+   out_groups[1] = 1u;
+   out_groups[2] = 1u;
+}
+
+KERNEL(1)
+libagx_agx3_as_serialize_indirect_setup(global uint32_t *out_groups,
+                                        global uint64_t *src,
+                                        uint64_t max_bytes)
+{
+   uint64_t span = agx3_as_copy_span_bytes(src, max_bytes);
+   uint64_t chunks = max((span + 15ul) / 16ul,
+                         (uint64_t)agx3_as_instance_slots(src));
+   out_groups[0] = max(agx3_as_copy_groups(chunks, AGX3_AS_COPY_WG_SIZE), 1u);
+   out_groups[1] = 1u;
+   out_groups[2] = 1u;
+}
+
+KERNEL(1)
+libagx_agx3_as_deserialize_indirect_setup(global uint32_t *out_copy_groups,
+                                          global uint32_t *out_relink_groups,
+                                          global uint64_t *src,
+                                          uint64_t max_bytes)
+{
+   uint64_t handles = src[6];
+   global uint64_t *image = src + AGX3_AS_SERIAL_WORDS + handles;
+   uint64_t span = agx3_as_copy_span_bytes(image, max_bytes);
+   uint64_t chunks = (span + 15ul) / 16ul;
+   out_copy_groups[0] = max(agx3_as_copy_groups(chunks, AGX3_AS_COPY_WG_SIZE), 1u);
+   out_copy_groups[1] = 1u;
+   out_copy_groups[2] = 1u;
+   out_relink_groups[0] = agx3_as_copy_groups(handles, 32u);
+   out_relink_groups[1] = 1u;
+   out_relink_groups[2] = 1u;
+}
+
+KERNEL(128)
 libagx_agx3_as_copy(global uint64_t *dst, global uint64_t *src,
                     global uint64_t *dst_base, global uint64_t *src_base,
                     uint32_t dst_id)
@@ -616,7 +678,7 @@ libagx_agx3_as_copy(global uint64_t *dst, global uint64_t *src,
    }
 }
 
-KERNEL(32)
+KERNEL(128)
 libagx_agx3_as_serialize(global uint64_t *dst, global uint64_t *src,
                          global uint64_t *src_base, uint32_t uuid0,
                          uint32_t uuid1, uint32_t uuid2, uint32_t uuid3)
@@ -649,7 +711,7 @@ libagx_agx3_as_serialize(global uint64_t *dst, global uint64_t *src,
                          i, metadata.retained_bytes, 0, false);
 }
 
-KERNEL(32)
+KERNEL(128)
 libagx_agx3_as_deserialize(global uint64_t *dst, global uint64_t *src,
                            global uint64_t *dst_base, uint32_t dst_id)
 {

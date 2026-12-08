@@ -2317,9 +2317,15 @@ hk_m5_backend_GetDeviceAccelerationStructureCompatibilityKHR(
  * native header and the driver metadata that follows it.
  * This keeps build -> copy -> trace entirely on the GPU, including builds
  * recorded earlier in this same command buffer. */
-static uint32_t
-hk_as_copy_threads(struct hk_cmd_buffer *cmd,
-                   struct vk_acceleration_structure *as)
+/* Small allocations (<= 64 KiB, <= 4096 threads) launch directly without the
+ * indirect setup kernel; larger allocations (such as suballocated heap tails)
+ * size the copy grid on the GPU from the native header and metadata. */
+#define HK_M5_AS_COPY_DIRECT_MAX_B 65536u
+
+static bool
+hk_as_copy_max_bytes(struct hk_cmd_buffer *cmd,
+                     struct vk_acceleration_structure *as,
+                     uint64_t *max_bytes_out)
 {
    const uint64_t padding = hk_as_native_va(as) -
                             vk_acceleration_structure_get_va(as);
@@ -2328,9 +2334,10 @@ hk_as_copy_threads(struct hk_cmd_buffer *cmd,
           LIBAGX_M5_AS_EMPTY_IMAGE_BYTES + LIBAGX_M5_AS_METADATA_BYTES ||
        DIV_ROUND_UP(as->size - padding, 16) > UINT32_MAX) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return 0;
+      return false;
    }
-   return DIV_ROUND_UP(as->size - padding, 16);
+   *max_bytes_out = as->size - padding;
+   return true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2347,11 +2354,26 @@ hk_m5_backend_CmdCopyAccelerationStructureKHR(
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
-   uint32_t threads = hk_as_copy_threads(cmd, src);
-   if (!threads)
+   uint64_t max_bytes = 0;
+   if (!hk_as_copy_max_bytes(cmd, src, &max_bytes))
       return;
-   libagx_agx3_as_copy(cmd, agx_1d(threads), AGX_BARRIER_ALL,
-                       hk_as_native_va(dst), hk_as_native_va(src),
+   const uint64_t src_native = hk_as_native_va(src);
+   struct agx_grid grid;
+   if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
+      grid = agx_1d((uint32_t)DIV_ROUND_UP(max_bytes, 16));
+   } else {
+      struct agx_ptr groups =
+         hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
+      if (!groups.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      libagx_agx3_as_copy_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
+                                         groups.gpu, src_native, max_bytes);
+      grid = agx_grid_indirect(groups.gpu);
+   }
+   libagx_agx3_as_copy(cmd, grid, AGX_BARRIER_NONE,
+                       hk_as_native_va(dst), src_native,
                        vk_acceleration_structure_get_va(dst),
                        vk_acceleration_structure_get_va(src),
                        dst->driver_resource_id);
@@ -2370,13 +2392,28 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
-   uint32_t threads = hk_as_copy_threads(cmd, src);
-   if (!threads)
+   uint64_t max_bytes = 0;
+   if (!hk_as_copy_max_bytes(cmd, src, &max_bytes))
       return;
+   const uint64_t src_native = hk_as_native_va(src);
+   struct agx_grid grid;
+   if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
+      grid = agx_1d((uint32_t)DIV_ROUND_UP(max_bytes, 16));
+   } else {
+      struct agx_ptr groups =
+         hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
+      if (!groups.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      libagx_agx3_as_serialize_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
+                                              groups.gpu, src_native, max_bytes);
+      grid = agx_grid_indirect(groups.gpu);
+   }
    uint32_t uuid[4];
    memcpy(uuid, hk_device_physical(dev)->vk.properties.driverUUID, sizeof(uuid));
-   libagx_agx3_as_serialize(cmd, agx_1d(threads), AGX_BARRIER_ALL,
-                            info->dst.deviceAddress, hk_as_native_va(src),
+   libagx_agx3_as_serialize(cmd, grid, AGX_BARRIER_NONE,
+                            info->dst.deviceAddress, src_native,
                             vk_acceleration_structure_get_va(src),
                             uuid[0], uuid[1], uuid[2], uuid[3]);
 }
@@ -2394,21 +2431,40 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
-   uint32_t threads = hk_as_copy_threads(cmd, dst);
-   if (!threads)
+   uint64_t max_bytes = 0;
+   if (!hk_as_copy_max_bytes(cmd, dst, &max_bytes))
       return;
    unsigned count;
    uint64_t table = hk_m5_upload_as_table_count(cmd, &count);
    if (!table)
       return;
-   libagx_agx3_as_deserialize(cmd, agx_1d(threads), AGX_BARRIER_ALL,
+   struct agx_grid copy_grid, relink_grid;
+   if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
+      const uint32_t threads = (uint32_t)DIV_ROUND_UP(max_bytes, 16);
+      copy_grid = agx_1d(threads);
+      relink_grid = agx_1d(threads);
+   } else {
+      struct agx_ptr groups =
+         hk_pool_alloc(cmd, 2 * sizeof(VkDispatchIndirectCommand), 8);
+      if (!groups.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      const uint64_t relink_gpu = groups.gpu + sizeof(VkDispatchIndirectCommand);
+      libagx_agx3_as_deserialize_indirect_setup(
+         cmd, agx_1d(1), AGX_BARRIER_ALL, groups.gpu, relink_gpu,
+         info->src.deviceAddress, max_bytes);
+      copy_grid = agx_grid_indirect(groups.gpu);
+      relink_grid = agx_grid_indirect(relink_gpu);
+   }
+   libagx_agx3_as_deserialize(cmd, copy_grid, AGX_BARRIER_ALL,
                               hk_as_native_va(dst), info->src.deviceAddress,
                               vk_acceleration_structure_get_va(dst),
                               dst->driver_resource_id);
    /* IDs are assigned at creation. Vulkan permits the replacement BLAS to be
     * unbuilt here, so resolve its address through the uploaded object table,
     * rather than reading a header which a later build will initialize. */
-   libagx_agx3_as_relink(cmd, agx_1d(threads), AGX_BARRIER_ALL,
+   libagx_agx3_as_relink(cmd, relink_grid, AGX_BARRIER_NONE,
                          hk_as_native_va(dst), info->src.deviceAddress,
                          table, count);
 }
