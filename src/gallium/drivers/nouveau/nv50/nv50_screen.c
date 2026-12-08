@@ -306,6 +306,7 @@ nv50_init_screen_caps(struct nv50_screen *screen)
    caps->map_unsynchronized_thread_safe = false; /* when we fix MT stuff */
    caps->nir_images_as_deref = false;
    caps->hardware_gl_select = false;
+   caps->device_reset_status_query = true;
 
    caps->vendor_id = 0x10de;
    caps->device_id = dev->info.device_id;

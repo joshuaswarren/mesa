@@ -185,3 +185,25 @@ driver_nouveau = declare_dependency(
   dependencies : [idep_nir, idep_nouveau_codegen],
   link_with : [libnouveau_codegen, libnouveau],
 )
+
+if with_tests and not with_platform_windows
+  test(
+    'nouveau_unplug',
+    executable(
+      'test_nouveau_unplug',
+      files('tests/test_nouveau_unplug.c'),
+      include_directories : [
+        inc_src, inc_include, inc_gallium, inc_gallium_aux,
+      ],
+      link_with : [libnouveau, libnouveauwinsys],
+      dependencies : [
+        dep_libdrm,
+        idep_libnouveauwinsys,
+        idep_mesautil,
+        idep_nir,
+        idep_nvidia_headers,
+      ],
+    ),
+    suite : ['nouveau'],
+  )
+endif

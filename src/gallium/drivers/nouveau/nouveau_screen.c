@@ -490,6 +490,43 @@ nouveau_screen_fini(struct nouveau_screen *screen)
    nouveau_fence_list_destroy(&screen->fence);
 }
 
+static enum pipe_reset_status
+nouveau_get_device_reset_status(struct pipe_context *pipe)
+{
+   struct nouveau_context *nv = nouveau_context(pipe);
+
+   if (unlikely(nouveau_screen_is_device_lost(nv->screen)))
+      nv->reset_status = PIPE_UNKNOWN_CONTEXT_RESET;
+
+   return nv->reset_status;
+}
+
+static void
+nouveau_set_device_reset_callback(struct pipe_context *pipe,
+                                  const struct pipe_device_reset_callback *cb)
+{
+   struct nouveau_context *nv = nouveau_context(pipe);
+
+   if (cb)
+      nv->device_reset_callback = *cb;
+   else
+      memset(&nv->device_reset_callback, 0, sizeof(nv->device_reset_callback));
+}
+
+void
+nouveau_context_mark_device_lost(struct nouveau_context *nv)
+{
+   if (!nv)
+      return;
+
+   nv->reset_status = PIPE_UNKNOWN_CONTEXT_RESET;
+   if (!nv->reset_notified && nv->device_reset_callback.reset) {
+      nv->reset_notified = true;
+      nv->device_reset_callback.reset(nv->device_reset_callback.data,
+                                      nv->reset_status);
+   }
+}
+
 static void
 nouveau_set_debug_callback(struct pipe_context *pipe,
                            const struct util_debug_callback *cb)
@@ -508,6 +545,8 @@ nouveau_context_init(struct nouveau_context *context, struct nouveau_screen *scr
    int ret;
 
    context->pipe.set_debug_callback = nouveau_set_debug_callback;
+   context->pipe.get_device_reset_status = nouveau_get_device_reset_status;
+   context->pipe.set_device_reset_callback = nouveau_set_device_reset_callback;
    context->screen = screen;
 
    ret = nouveau_client_new(screen->device, &context->client);

@@ -1,0 +1,433 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <errno.h>
+
+#define CHECK(cond)                                                          \
+   do {                                                                      \
+      if (!(cond)) {                                                         \
+         fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
+         abort();                                                            \
+      }                                                                      \
+   } while (0)
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <xf86drm.h>
+
+#include "drm-uapi/nouveau_drm.h"
+#include "nvif/cl0080.h"
+#include "nvif/ioctl.h"
+#include "nouveau_context.h"
+#include "nouveau_fence.h"
+#include "nouveau_screen.h"
+#include "nouveau_winsys.h"
+
+/*
+ * Interpose libdrm entrypoints used by src/gallium/winsys/nouveau/drm/nouveau.c
+ * to simulate a healthy nouveau PCI device followed by surprise hot-unplug
+ * (-ENODEV) or transient allocation failure (-ENOMEM).
+ */
+static int g_mock_err = 0;
+static uint32_t g_next_handle = 1;
+static uint64_t g_next_map_offset = 0;
+static int g_drm_fd = -1;
+
+drmVersionPtr
+drmGetVersion(int fd)
+{
+   if (fd != g_drm_fd)
+      return NULL;
+   drmVersionPtr v = calloc(1, sizeof(*v));
+   CHECK(v);
+   v->version_major = 1;
+   v->version_minor = 3;
+   v->version_patchlevel = 1;
+   return v;
+}
+
+void
+drmFreeVersion(drmVersionPtr v)
+{
+   free(v);
+}
+
+int
+drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device)
+{
+   (void)flags;
+   if (fd != g_drm_fd)
+      return -EBADF;
+   drmDevicePtr dev = calloc(1, sizeof(*dev) + sizeof(drmPciBusInfo) + sizeof(drmPciDeviceInfo));
+   CHECK(dev);
+   dev->bustype = DRM_BUS_PCI;
+   dev->businfo.pci = (drmPciBusInfo *)(dev + 1);
+   dev->deviceinfo.pci = (drmPciDeviceInfo *)(dev->businfo.pci + 1);
+   dev->businfo.pci->domain = 1;
+   dev->businfo.pci->bus = 3;
+   dev->deviceinfo.pci->vendor_id = 0x10de;
+   dev->deviceinfo.pci->device_id = 0x1b80;
+   *device = dev;
+   return 0;
+}
+
+void
+drmFreeDevice(drmDevicePtr *device)
+{
+   if (device && *device) {
+      free(*device);
+      *device = NULL;
+   }
+}
+
+int
+drmCommandWriteRead(int fd, unsigned long drmCommandIndex,
+                    void *data, unsigned long size)
+{
+   if (fd != g_drm_fd)
+      return -EBADF;
+
+   if (g_mock_err)
+      return g_mock_err;
+
+   switch (drmCommandIndex) {
+   case DRM_NOUVEAU_NVIF: {
+      struct {
+         struct nvif_ioctl_v0 ioctl;
+         struct nvif_ioctl_mthd_v0 mthd;
+         struct nv_device_info_v0 info;
+      } *args = data;
+      if (size >= sizeof(*args) && args->ioctl.type == NVIF_IOCTL_V0_MTHD) {
+         args->info.chipset = 0x134; /* GP104 */
+         args->info.platform = NV_DEVICE_INFO_V0_PCIE;
+      }
+      return 0;
+   }
+   case DRM_NOUVEAU_GETPARAM: {
+      struct drm_nouveau_getparam *r = data;
+      if (r->param == NOUVEAU_GETPARAM_FB_SIZE)
+         r->value = 8ULL << 30;
+      else if (r->param == NOUVEAU_GETPARAM_AGP_SIZE)
+         r->value = 4ULL << 30;
+      return 0;
+   }
+   case DRM_NOUVEAU_GEM_NEW: {
+      struct drm_nouveau_gem_new *req = data;
+      req->info.handle = g_next_handle++;
+      req->info.offset = g_next_map_offset;
+      req->info.map_handle = g_next_map_offset;
+      g_next_map_offset += (req->info.size + 0xfffULL) & ~0xfffULL;
+      return 0;
+   }
+   case DRM_NOUVEAU_GEM_PUSHBUF:
+      return 0;
+   default:
+      return 0;
+   }
+}
+
+int
+drmCommandWrite(int fd, unsigned long drmCommandIndex,
+                void *data, unsigned long size)
+{
+   (void)drmCommandIndex;
+   (void)data;
+   (void)size;
+   if (fd != g_drm_fd)
+      return -EBADF;
+
+   if (g_mock_err)
+      return g_mock_err;
+
+   return 0;
+}
+
+int
+drmCloseBufferHandle(int fd, uint32_t handle)
+{
+   (void)fd;
+   (void)handle;
+   return 0;
+}
+
+/* Minimal fake fence emit/update callbacks matching nvc0/nv50 behavior. */
+static uint32_t g_emitted_seq = 0;
+static uint32_t g_acked_seq = 0;
+
+static void
+mock_fence_emit(struct pipe_context *pipe, uint32_t *sequence,
+                struct nouveau_bo *wait)
+{
+   struct nouveau_context *nv = nouveau_context(pipe);
+   (void)wait;
+   *sequence = ++nv->screen->fence.sequence;
+   g_emitted_seq = *sequence;
+}
+
+static uint32_t
+mock_fence_update(struct pipe_screen *pscreen)
+{
+   (void)pscreen;
+   return g_acked_seq;
+}
+
+static bool
+mock_kick_notify(struct nouveau_context *context)
+{
+   if (!_nouveau_fence_next(context))
+      return false;
+   _nouveau_fence_update(context->screen, true);
+   return true;
+}
+
+struct reset_state {
+   int calls;
+   enum pipe_reset_status status;
+   struct nouveau_screen *screen;
+};
+
+static void
+on_device_reset(void *data, enum pipe_reset_status status)
+{
+   struct reset_state *rs = data;
+   /* Must never be invoked with screen->fence.lock held (would deadlock). */
+   alarm(2);
+   simple_mtx_lock(&rs->screen->fence.lock);
+   simple_mtx_unlock(&rs->screen->fence.lock);
+   alarm(0);
+
+   rs->calls++;
+   rs->status = status;
+}
+
+struct test_fixture {
+   struct nouveau_drm *drm;
+   struct nouveau_device *dev;
+   struct nouveau_fifo fifo;
+   struct nouveau_object chan;
+   struct nouveau_screen screen;
+   struct nouveau_context ctx;
+   struct reset_state reset;
+};
+
+static void
+fixture_init(struct test_fixture *f)
+{
+   memset(f, 0, sizeof(*f));
+   g_mock_err = 0;
+   g_next_handle = 1;
+   g_next_map_offset = 0;
+   g_emitted_seq = 0;
+   g_acked_seq = 0;
+
+   g_drm_fd = memfd_create("nouveau-unplug-test", 0);
+   CHECK(g_drm_fd >= 0);
+   CHECK(ftruncate(g_drm_fd, 4 * 1024 * 1024) == 0);
+
+   CHECK(nouveau_drm_new(g_drm_fd, &f->drm) == 0);
+   CHECK(nouveau_device_new(&f->drm->client, &f->dev) == 0);
+
+   f->fifo.pushbuf = NOUVEAU_GEM_DOMAIN_GART;
+   f->chan.parent = &f->dev->object;
+   f->chan.oclass = NOUVEAU_FIFO_CHANNEL_CLASS;
+   f->chan.handle = 1;
+   f->chan.data = &f->fifo;
+
+   f->screen.drm = f->drm;
+   f->screen.device = f->dev;
+   f->screen.channel = &f->chan;
+   nouveau_fence_list_init(&f->screen.fence);
+   f->screen.fence.emit = mock_fence_emit;
+   f->screen.fence.update = mock_fence_update;
+
+   CHECK(nouveau_context_init(&f->ctx, &f->screen) == 0);
+   f->ctx.kick_notify = mock_kick_notify;
+   CHECK(nouveau_fence_new(&f->ctx, &f->ctx.fence));
+   CHECK(PUSH_SPACE_EX(f->ctx.pushbuf, 64, 0, 0));
+
+   f->reset.screen = &f->screen;
+   struct pipe_device_reset_callback cb = {
+      .reset = on_device_reset,
+      .data = &f->reset,
+   };
+   f->ctx.pipe.set_device_reset_callback(&f->ctx.pipe, &cb);
+   CHECK(f->ctx.pipe.get_device_reset_status(&f->ctx.pipe) == PIPE_NO_RESET);
+}
+
+static void
+fixture_fini(struct test_fixture *f)
+{
+   f->ctx.pipe.set_device_reset_callback(&f->ctx.pipe, NULL);
+   nouveau_fence_cleanup(&f->ctx);
+   nouveau_pushbuf_destroy(&f->ctx.pushbuf);
+   nouveau_client_del(&f->ctx.client);
+   nouveau_fence_list_destroy(&f->screen.fence);
+   nouveau_device_del(&f->dev);
+   nouveau_drm_del(&f->drm);
+   close(g_drm_fd);
+   g_drm_fd = -1;
+}
+
+/*
+ * Test 1: Reproduce the exact st_finish -> nvc0_flush -> nouveau_fence_wait
+ * crash after hot-unplug (-ENODEV), plus repeated _nouveau_fence_next with
+ * nv->fence == NULL (including transient -ENOMEM).
+ */
+static void
+test_unplug_flush_and_wait(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+
+   /* Hold a fence ref like nvc0_flush() does for st_finish(). */
+   struct nouveau_fence *fence = NULL;
+   nouveau_fence_ref(f.ctx.fence, &fence, &f.screen);
+
+   /* Put a dword in the pushbuf so pushbuf_submit exercises kick_notify. */
+   PUSH_DATA(f.ctx.pushbuf, 0xdeadbeef);
+
+   /* Hot-unplug GPU: all ioctls now return -ENODEV. */
+   g_mock_err = -ENODEV;
+
+   /* Flush triggers _nouveau_fence_next -> nouveau_bo_new(-ENODEV) -> nv->fence = NULL. */
+   PUSH_KICK(f.ctx.pushbuf);
+
+   CHECK(f.dev->device_lost);
+   CHECK(f.reset.calls == 1);
+   CHECK(f.reset.status == PIPE_UNKNOWN_CONTEXT_RESET);
+   CHECK(f.ctx.pipe.get_device_reset_status(&f.ctx.pipe) == PIPE_UNKNOWN_CONTEXT_RESET);
+
+   /* Subsequent fence wait (st_finish -> nouveau_screen_fence_finish) must not crash. */
+   CHECK(!nouveau_fence_wait(fence, NULL));
+
+   /* Repeated _nouveau_fence_next with nv->fence == NULL must not dereference NULL. */
+   simple_mtx_lock(&f.screen.fence.lock);
+   CHECK(f.ctx.fence == NULL);
+   CHECK(!_nouveau_fence_next(&f.ctx));
+   simple_mtx_unlock(&f.screen.fence.lock);
+
+   nouveau_fence_ref(NULL, &fence, &f.screen);
+   fixture_fini(&f);
+
+   /* Also verify transient -ENOMEM leaving nv->fence == NULL does not crash. */
+   fixture_init(&f);
+   nouveau_fence_ref(f.ctx.fence, &fence, &f.screen);
+   g_mock_err = -ENOMEM;
+   simple_mtx_lock(&f.screen.fence.lock);
+   CHECK(!_nouveau_fence_next(&f.ctx));
+   CHECK(f.ctx.fence == NULL);
+   CHECK(!f.dev->device_lost);
+   CHECK(!_nouveau_fence_next(&f.ctx));
+   simple_mtx_unlock(&f.screen.fence.lock);
+   nouveau_fence_ref(NULL, &fence, &f.screen);
+   fixture_fini(&f);
+}
+
+/*
+ * Test 2: Context teardown (nvc0_destroy -> nouveau_fence_cleanup) when the
+ * GPU was unplugged before any prior ioctl observed -ENODEV (e.g., secondary
+ * GPU EGLContext teardown in Mutter on hot-unplug).
+ */
+static void
+test_unplug_during_cleanup(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+
+   g_mock_err = -ENODEV;
+   CHECK(!f.dev->device_lost);
+
+   /* Previously crashed in nouveau_fence_cleanup -> _nouveau_fence_wait ->
+    * nouveau_fence_kick -> _nouveau_fence_next(nv->fence == NULL).
+    */
+   nouveau_fence_cleanup(&f.ctx);
+   CHECK(f.ctx.fence == NULL);
+   CHECK(f.dev->device_lost);
+
+   fixture_fini(&f);
+}
+
+/*
+ * Test 3: pushbuf_flush preserves pushbuf_submit error when krec->nr_buffer > 0,
+ * and nouveau_pushbuf_space rewinds push->cur on nouveau_bo_map failure so
+ * callers cannot overflow push->end.
+ */
+static void
+test_pushbuf_error_and_space_rewind(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+
+   struct nouveau_bo *bo = NULL;
+   CHECK(nouveau_bo_new(f.dev, NOUVEAU_BO_GART | NOUVEAU_BO_MAP, 0, 4096, NULL, &bo) == 0);
+   CHECK(PUSH_REF1(f.ctx.pushbuf, bo, NOUVEAU_BO_GART | NOUVEAU_BO_RD) == 0);
+   PUSH_DATA(f.ctx.pushbuf, 0x12345678);
+
+   g_mock_err = -ENODEV;
+
+   simple_mtx_lock(&f.screen.fence.lock);
+   int ret = nouveau_pushbuf_kick(f.ctx.pushbuf);
+   simple_mtx_unlock(&f.screen.fence.lock);
+   CHECK(ret == -ENODEV);
+   CHECK(f.dev->device_lost);
+   CHECK(f.dev->vram_limit > 0);
+   CHECK(f.dev->gart_limit > 0);
+
+   /* Force pushbuf buffer switch by advancing cur to end - 4 (also advance bgn
+    * via nouveau_pushbuf_data to verify rewind resets back to buffer start).
+    */
+   f.ctx.pushbuf->cur = f.ctx.pushbuf->end - 4;
+   nouveau_pushbuf_data(f.ctx.pushbuf, NULL, 0, 0);
+   CHECK(!PUSH_SPACE_EX(f.ctx.pushbuf, 32, 0, 0));
+   /* Rewound into the mapped buffer so unchecked PUSH_DATA cannot overflow. */
+   CHECK(PUSH_AVAIL(f.ctx.pushbuf) >= 32);
+   PUSH_DATA(f.ctx.pushbuf, 0xabcdef01);
+   nouveau_pushbuf_data(f.ctx.pushbuf, NULL, 0, 0);
+   CHECK(f.reset.calls == 1);
+
+   nouveau_bo_ref(NULL, &bo);
+   fixture_fini(&f);
+}
+
+/*
+ * Test 4: nouveau_fence_next_if_current handles NULL fence and unplugged device.
+ */
+static void
+test_fence_next_if_current(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+
+   CHECK(!nouveau_fence_next_if_current(&f.ctx, NULL));
+
+   struct nouveau_fence *fence = NULL;
+   nouveau_fence_ref(f.ctx.fence, &fence, &f.screen);
+   g_mock_err = -ENODEV;
+
+   CHECK(!nouveau_fence_next_if_current(&f.ctx, fence));
+   CHECK(f.dev->device_lost);
+   CHECK(f.reset.calls == 1);
+   CHECK(f.ctx.pipe.get_device_reset_status(&f.ctx.pipe) == PIPE_UNKNOWN_CONTEXT_RESET);
+
+   nouveau_fence_ref(NULL, &fence, &f.screen);
+   fixture_fini(&f);
+}
+
+int
+main(void)
+{
+   test_unplug_flush_and_wait();
+   test_unplug_during_cleanup();
+   test_pushbuf_error_and_space_rewind();
+   test_fence_next_if_current();
+   printf("PASS: test_nouveau_unplug (4/4)\n");
+   return 0;
+}
