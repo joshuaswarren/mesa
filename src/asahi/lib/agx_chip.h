@@ -819,12 +819,14 @@ agx_chip_is_agx3_single_die(enum agx_chip chip)
  * agx_cdm_barrier() emitter produces. */
 #define AGX_CDM_BARRIER_FULL_WORD 0xfffffu
 
-/* Pure compute-to-compute SSBO CDM barrier word on AGX2: bits {5,6,8}
- * (cross-core L1/L2 memory coherency + execution drain) without bit 3
- * (USC cache invalidate) or PBE/texture-cache maintenance bits {0,1,2,4,7}.
+/* Pure compute-to-compute SSBO CDM barrier word on AGX2: bits {4,5,6,8}
+ * (bit 4 + cross-core L1/L2 memory coherency + execution drain) without bit 3
+ * (USC cache invalidate) or PBE/texture-cache maintenance bits {0,1,2,7}.
+ * Bit 4 is required: without it (0x160) a dependent dispatch on G13X reads
+ * stale SSBO data (Inkling logits change by up to 40 and differ run to run).
  * Valid only between compute launches in the same open CDM stream when no
  * images, textures, samplers, UBOs, transfers, or host accesses intervene. */
-#define AGX_CDM_BARRIER_SSBO_WORD 0x160u
+#define AGX_CDM_BARRIER_SSBO_WORD 0x170u
 
 /* The default flag word of the AGX2 CDM barrier record Borealis emits at a
  * tracked compute dependency (hk_cdm_flush()). The reduced word 0x1ff
@@ -845,8 +847,8 @@ agx2_cdm_barrier_default_word(enum agx_chip chip)
  * dependencies inside an open CDM stream (hk_CmdPipelineBarrier2 /
  * hk_cdm_flush()). Derived from the device's measured default word so no chip
  * list is added: parts already on the 0x1ff default word drop bit 3 (USC cache
- * invalidate) and PBE/texture-cache maintenance bits {0,1,2,4,7} to emit
- * 0x160; parts still on the full word keep their default word unchanged. */
+ * invalidate) and PBE/texture-cache maintenance bits {0,1,2,7} to emit
+ * 0x170; parts still on the full word keep their default word unchanged. */
 static inline uint32_t
 agx2_cdm_barrier_ssbo_word(uint32_t default_word)
 {

@@ -777,7 +777,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
 
       {
          /* The only Borealis AGX2 barrier-word path: pure compute-to-compute
-          * SSBO dependencies inside an open stream derive 0x160 from the
+          * SSBO dependencies inside an open stream derive 0x170 from the
           * device's measured 0x1ff default word (dropping bit 3 USC cache
           * inval and PBE/texture bits); all other barriers use the device
           * default word. Sparse resources and fullcdmbarrier upgrade to the

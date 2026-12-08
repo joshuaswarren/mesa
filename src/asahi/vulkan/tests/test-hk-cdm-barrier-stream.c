@@ -169,7 +169,7 @@ emit_precomp_launch(struct fixture *f)
    return (uint32_t *)f->cs.current - 1;
 }
 
-/* Pure SSBO barrier between two AGX2 launches emits 0x160 between them and
+/* Pure SSBO barrier between two AGX2 launches emits 0x170 between them and
  * defers the second launch's tail until stream close (0x1ff), while late
  * submit-time sparse patching upgrades both records to 0xfffff. */
 static void
@@ -207,7 +207,7 @@ test_pure_ssbo_narrows_between_launches(enum agx_chip chip, uint32_t gen)
    assert(sparse_site_recorded(&f.cmd, b2));
    assert((uint8_t *)b2 > (uint8_t *)after_l1);
 
-   /* Late sparse creation upgrades both the narrowed 0x160 record and the
+   /* Late sparse creation upgrades both the narrowed 0x170 record and the
     * trailing 0x1ff record to the full word at submit. */
    struct vk_command_buffer *cmds[] = { &f.cmd.vk };
    hk_submit_patch_sparse_sites(&f.dev, cmds, 1);
@@ -218,7 +218,7 @@ test_pure_ssbo_narrows_between_launches(enum agx_chip chip, uint32_t gen)
 }
 
 /* Even if the second launch triggers a chunk switch, the pending pure SSBO
- * barrier still emits 0x160 before launch 2 and 0x1ff on stream close. */
+ * barrier still emits 0x170 before launch 2 and 0x1ff on stream close. */
 static void
 test_pure_ssbo_narrows_before_chunk_switch(void)
 {
@@ -328,7 +328,7 @@ test_full_word_and_overrides(void)
    VkDependencyInfo dep = make_ssbo_dep(&mb);
 
    /* G14G uses the reduced 0x1ff AGX2 default word and narrows pure SSBO
-    * barriers to 0x160 like G13G/G13X/G14X. */
+    * barriers to 0x170 like G13G/G13X/G14X. */
    fixture_init(&f, AGX_CHIP_G14G, 14, 0);
    emit_launch(&f, &pure);
    void *after_l1 = f.cs.current;
@@ -459,7 +459,7 @@ test_defer_flush_g13(enum agx_chip chip)
    assert(sparse_site_recorded(&f.cmd, end_w));
    fixture_fini(&f);
 
-   /* 2. Pure SSBO barrier between two launches emits 0x160; stream close emits
+   /* 2. Pure SSBO barrier between two launches emits 0x170; stream close emits
     * 0x1ff; late sparse patching upgrades both to 0xfffff. */
    fixture_init(&f, chip, 13, 0);
    emit_launch(&f, &pure);
@@ -467,7 +467,7 @@ test_defer_flush_g13(enum agx_chip chip)
    assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
    emit_launch(&f, &pure);
    uint32_t *mid_w = (uint32_t *)after_l1;
-   assert(*mid_w == barrier_record(0x160u));
+   assert(*mid_w == barrier_record(0x170u));
    assert(sparse_site_recorded(&f.cmd, mid_w));
    assert(f.cs.cdm_flush_pending);
    hk_cdm_end_stream_flush(&f.cmd, &f.cs);
@@ -536,7 +536,7 @@ test_defer_flush_g13(enum agx_chip chip)
    fixture_fini(&f);
 
    /* 7. Deferred app dispatch -> pure SSBO barrier -> precomp must upgrade the
-    * pending barrier to full 0x1ff (not 0x160) and flush after precomp. */
+    * pending barrier to full 0x1ff (not 0x170) and flush after precomp. */
    fixture_init(&f, chip, 13, 0);
    emit_launch(&f, &pure);
    after_l1 = f.cs.current;

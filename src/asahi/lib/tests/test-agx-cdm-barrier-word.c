@@ -47,24 +47,24 @@ main(void)
                                     false) == AGX_CDM_BARRIER_FULL_WORD);
 
    /* Pure compute-to-compute SSBO word: derived from the device's default word
-    * (0x1ff -> 0x160; full word unchanged), still upgrading under
+    * (0x1ff -> 0x170; full word unchanged), still upgrading under
     * sparse/force_full. */
    assert(agx2_cdm_barrier_ssbo_word(0x1ffu) == AGX_CDM_BARRIER_SSBO_WORD);
    assert(agx2_cdm_barrier_ssbo_word(AGX_CDM_BARRIER_FULL_WORD) ==
           AGX_CDM_BARRIER_FULL_WORD);
    assert(agx2_cdm_barrier_ssbo_word(
-             agx2_cdm_barrier_default_word(AGX_CHIP_G14X)) == 0x160u);
+             agx2_cdm_barrier_default_word(AGX_CHIP_G14X)) == 0x170u);
    assert(agx2_cdm_barrier_ssbo_word(
-             agx2_cdm_barrier_default_word(AGX_CHIP_G13X)) == 0x160u);
+             agx2_cdm_barrier_default_word(AGX_CHIP_G13X)) == 0x170u);
    assert(agx2_cdm_barrier_ssbo_word(
-             agx2_cdm_barrier_default_word(AGX_CHIP_G14G)) == 0x160u);
+             agx2_cdm_barrier_default_word(AGX_CHIP_G14G)) == 0x170u);
    assert(agx2_cdm_barrier_ssbo_word(
              agx2_cdm_barrier_default_word(AGX_CHIP_G15G)) ==
           AGX_CDM_BARRIER_FULL_WORD);
-   assert(agx2_cdm_barrier_emit_word(0x160u, false, false) == 0x160u);
-   assert(agx2_cdm_barrier_emit_word(0x160u, true, false) ==
+   assert(agx2_cdm_barrier_emit_word(0x170u, false, false) == 0x170u);
+   assert(agx2_cdm_barrier_emit_word(0x170u, true, false) ==
           AGX_CDM_BARRIER_FULL_WORD);
-   assert(agx2_cdm_barrier_emit_word(0x160u, false, true) ==
+   assert(agx2_cdm_barrier_emit_word(0x170u, false, true) ==
           AGX_CDM_BARRIER_FULL_WORD);
 
    return 0;
