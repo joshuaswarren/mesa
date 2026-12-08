@@ -14376,10 +14376,12 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             if (ctx->is_preamble)
                e->prefer_join = true;
          }
-         if (agx_isa_is_agx3(enc) && !ctx->key->dev.emit_agx3d &&
-             !ctx->is_preamble &&
-             (ctx->stage == MESA_SHADER_VERTEX ||
-              ctx->stage == MESA_SHADER_FRAGMENT) &&
+         if (((agx_isa_is_agx3(enc) &&
+               (ctx->stage == MESA_SHADER_VERTEX ||
+                ctx->stage == MESA_SHADER_FRAGMENT)) ||
+              (enc == AGX_ISA_ENCODING_AGX3C &&
+               ctx->stage == MESA_SHADER_COMPUTE)) &&
+             !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
              I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent)
             agx3_fill_slot_load_order(enc, I, &e->load_order);
          /* Native query-once +0x5fc reads the traversal completion byte on

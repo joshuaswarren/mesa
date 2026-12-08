@@ -22220,7 +22220,7 @@ TEST_F(AGX3PackBinary, M5SameBaseLoadOrderingWaitsInScoreboard)
    };
 
    for (mesa_shader_stage stage :
-        {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+        {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
       /* Ascending same-base pair: zero wait on second load. */
       {
          agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
@@ -22342,10 +22342,11 @@ TEST_F(AGX3PackBinary, M5SameBaseLoadOrderingWaitsInScoreboard)
       }
    }
 
-   /* Compute keeps its existing schedule without adding same-base waits. */
+   /* Preambles keep their existing schedule without adding same-base waits. */
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
       b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->is_preamble = true;
       agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
                          agx_uniform(0, AGX_SIZE_64),
                          agx_immediate(4), AGX_FORMAT_I32, 1, 0, false);

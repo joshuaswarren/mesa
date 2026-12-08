@@ -602,3 +602,141 @@ TEST_F(HoistLoads, NotAboveStoreToOtherBase)
       agx_unit_test(b, v);
    });
 }
+
+static agx_index
+tex_sample(agx_builder *b, agx_index coords, enum agx_lod_mode lod_mode)
+{
+   agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_texture_sample_to(b, v, coords, agx_immediate(0), agx_immediate(0),
+                         agx_immediate(0), agx_immediate(0), agx_null(),
+                         AGX_DIM_2D, lod_mode, 0xf, false, false, false,
+                         AGX_GATHER_NONE, false);
+   return v;
+}
+
+TEST_F(HoistLoads, Agx3HoistsExplicitLodSampleAndImageLoadAboveAlu)
+{
+   CASE(
+      {
+         b->shader->key = &m5_key;
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = tex_sample(b, coords, AGX_LOD_MODE_LOD_MIN);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      },
+      {
+         b->shader->key = &m5_key;
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = tex_sample(b, coords, AGX_LOD_MODE_LOD_MIN);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      });
+
+   CASE(
+      {
+         b->shader->key = &m5_key;
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_image_load_to(b, v, coords, agx_immediate(0), agx_immediate(0),
+                           agx_immediate(0), agx_immediate(0), agx_null(),
+                           AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+                           false);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      },
+      {
+         b->shader->key = &m5_key;
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_image_load_to(b, v, coords, agx_immediate(0), agx_immediate(0),
+                           agx_immediate(0), agx_immediate(0), agx_null(),
+                           AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+                           false);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      });
+}
+
+TEST_F(HoistLoads, Agx3TextureOpsDoNotCrossThreadgroupBarrierOrAutoLod)
+{
+   /* Explicit-LOD texture sample must not cross threadgroup_barrier. */
+   NEGCASE({
+      b->shader->key = &m5_key;
+      agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+      agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coords, 2);
+      col->src[0] = c0;
+      col->src[1] = c1;
+      agx_threadgroup_barrier(b);
+      agx_index v = tex_sample(b, coords, AGX_LOD_MODE_LOD_MIN);
+      agx_unit_test(b, v);
+   });
+
+   /* Implicit-LOD samples (including AUTO_LOD_BIAS_MIN) stay in place. */
+   for (enum agx_lod_mode mode :
+        {AGX_LOD_MODE_AUTO_LOD, AGX_LOD_MODE_AUTO_LOD_BIAS,
+         AGX_LOD_MODE_AUTO_LOD_BIAS_MIN}) {
+      NEGCASE({
+         b->shader->key = &m5_key;
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = tex_sample(b, coords, mode);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      });
+   }
+
+   /* Fragment texture ops must not hoist ahead of coefficient interpolation,
+    * preserving interpolation-before-pixel-entry order. */
+   NEGCASE({
+      b->shader->key = &m5_key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_index interp = agx_temp(b->shader, AGX_SIZE_32);
+      agx_interp_agx3_to(b, interp, agx_immediate(0), agx_null(),
+                         AGX_INTERPOLATION_CENTER, false);
+      agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+      agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coords, 2);
+      col->src[0] = c0;
+      col->src[1] = c1;
+      agx_index v = tex_sample(b, coords, AGX_LOD_MODE_LOD_MIN);
+      agx_unit_test(b, v);
+      agx_unit_test(b, interp);
+   });
+}
