@@ -18,7 +18,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #include <xf86drm.h>
@@ -26,6 +25,7 @@
 #include "drm-uapi/nouveau_drm.h"
 #include "nvif/cl0080.h"
 #include "nvif/ioctl.h"
+#include "util/anon_file.h"
 #include "nouveau_context.h"
 #include "nouveau_fence.h"
 #include "nouveau_screen.h"
@@ -37,6 +37,7 @@
  * (-ENODEV) or transient allocation failure (-ENOMEM).
  */
 static int g_mock_err = 0;
+static int g_mock_cpu_prep_err = 0;
 static uint32_t g_next_handle = 1;
 static uint64_t g_next_map_offset = 0;
 static int g_drm_fd = -1;
@@ -127,8 +128,12 @@ drmCommandWriteRead(int fd, unsigned long drmCommandIndex,
       g_next_map_offset += (req->info.size + 0xfffULL) & ~0xfffULL;
       return 0;
    }
-   case DRM_NOUVEAU_GEM_PUSHBUF:
+   case DRM_NOUVEAU_GEM_PUSHBUF: {
+      struct drm_nouveau_gem_pushbuf *req = data;
+      req->vram_available = 8ULL << 30;
+      req->gart_available = 4ULL << 30;
       return 0;
+   }
    default:
       return 0;
    }
@@ -138,7 +143,6 @@ int
 drmCommandWrite(int fd, unsigned long drmCommandIndex,
                 void *data, unsigned long size)
 {
-   (void)drmCommandIndex;
    (void)data;
    (void)size;
    if (fd != g_drm_fd)
@@ -146,6 +150,9 @@ drmCommandWrite(int fd, unsigned long drmCommandIndex,
 
    if (g_mock_err)
       return g_mock_err;
+
+   if (drmCommandIndex == DRM_NOUVEAU_GEM_CPU_PREP && g_mock_cpu_prep_err)
+      return g_mock_cpu_prep_err;
 
    return 0;
 }
@@ -223,14 +230,14 @@ fixture_init(struct test_fixture *f)
 {
    memset(f, 0, sizeof(*f));
    g_mock_err = 0;
+   g_mock_cpu_prep_err = 0;
    g_next_handle = 1;
    g_next_map_offset = 0;
    g_emitted_seq = 0;
    g_acked_seq = 0;
 
-   g_drm_fd = memfd_create("nouveau-unplug-test", 0);
+   g_drm_fd = os_create_anonymous_file(4 * 1024 * 1024, "nouveau-unplug-test");
    CHECK(g_drm_fd >= 0);
-   CHECK(ftruncate(g_drm_fd, 4 * 1024 * 1024) == 0);
 
    CHECK(nouveau_drm_new(g_drm_fd, &f->drm) == 0);
    CHECK(nouveau_device_new(&f->drm->client, &f->dev) == 0);
@@ -249,6 +256,7 @@ fixture_init(struct test_fixture *f)
    f->screen.fence.update = mock_fence_update;
 
    CHECK(nouveau_context_init(&f->ctx, &f->screen) == 0);
+   f->screen.client = f->ctx.client;
    f->ctx.kick_notify = mock_kick_notify;
    CHECK(nouveau_fence_new(&f->ctx, &f->ctx.fence));
    CHECK(PUSH_SPACE_EX(f->ctx.pushbuf, 64, 0, 0));
@@ -421,6 +429,87 @@ test_fence_next_if_current(void)
    fixture_fini(&f);
 }
 
+/*
+ * Test 5: An already-signaled fence must still report completion for both
+ * zero-timeout poll (nouveau_fence_signalled) and positive-timeout wait
+ * (nouveau_fence_wait) after a later device-loss event.
+ */
+static void
+test_signaled_fence_after_device_loss(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+
+   struct nouveau_fence *done_fence = NULL;
+   nouveau_fence_ref(f.ctx.fence, &done_fence, &f.screen);
+   PUSH_DATA(f.ctx.pushbuf, 0x11223344);
+   PUSH_KICK(f.ctx.pushbuf);
+
+   /* Complete done_fence before unplug and observe signaled state. */
+   g_acked_seq = g_emitted_seq;
+   CHECK(nouveau_fence_signalled(done_fence));
+   CHECK(nouveau_fence_wait(done_fence, NULL));
+
+   /* Emit a second fence that completes in hardware before unplug, without
+    * being polled beforehand.
+    */
+   struct nouveau_fence *unpolled_done = NULL;
+   nouveau_fence_ref(f.ctx.fence, &unpolled_done, &f.screen);
+   CHECK(PUSH_SPACE_EX(f.ctx.pushbuf, 4, 0, 0));
+   PUSH_DATA(f.ctx.pushbuf, 0x22334455);
+   PUSH_KICK(f.ctx.pushbuf);
+   g_acked_seq = g_emitted_seq;
+
+   /* Now trigger device loss on an unrelated allocation. */
+   g_mock_err = -ENODEV;
+   struct nouveau_bo *bo = NULL;
+   CHECK(nouveau_bo_new(f.dev, NOUVEAU_BO_GART, 0, 4096, NULL, &bo) == -ENODEV);
+   CHECK(f.dev->device_lost);
+
+   /* Both poll and wait must return true on already-completed fences. */
+   CHECK(nouveau_fence_signalled(done_fence));
+   CHECK(nouveau_fence_wait(done_fence, NULL));
+   CHECK(nouveau_fence_wait(unpolled_done, NULL));
+   CHECK(nouveau_fence_signalled(unpolled_done));
+
+   nouveau_fence_ref(NULL, &unpolled_done, &f.screen);
+   nouveau_fence_ref(NULL, &done_fence, &f.screen);
+   fixture_fini(&f);
+}
+
+/*
+ * Test 6: On a live device where pushbuf_flush succeeded asynchronously and
+ * mapping the next BO fails (-EINTR), do not rewind the previously submitted
+ * BO unless nouveau_bo_wait confirms it is idle.
+ */
+static void
+test_live_device_map_failure_does_not_rewind_busy_bo(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+
+   PUSH_DATA(f.ctx.pushbuf, 0x55667788);
+   uint32_t *busy_cur = f.ctx.pushbuf->end - 4;
+   f.ctx.pushbuf->cur = busy_cur;
+
+   /* Simulate successful async submit followed by CPU_PREP failure (-EINTR) on
+    * both the next BO and the idle wait on the just-submitted BO.
+    */
+   g_mock_cpu_prep_err = -EINTR;
+   CHECK(!PUSH_SPACE_EX(f.ctx.pushbuf, 32, 0, 0));
+   CHECK(!f.dev->device_lost);
+   /* Must not rewind nvpb->bo while it could still be in flight on the GPU. */
+   CHECK(f.ctx.pushbuf->cur == busy_cur);
+
+   /* Once CPU_PREP succeeds again, normal space reservation recovers cleanly. */
+   g_mock_cpu_prep_err = 0;
+   CHECK(PUSH_SPACE_EX(f.ctx.pushbuf, 32, 0, 0));
+   CHECK(PUSH_AVAIL(f.ctx.pushbuf) >= 32);
+
+   g_acked_seq = g_emitted_seq;
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -428,6 +517,8 @@ main(void)
    test_unplug_during_cleanup();
    test_pushbuf_error_and_space_rewind();
    test_fence_next_if_current();
-   printf("PASS: test_nouveau_unplug (4/4)\n");
+   test_signaled_fence_after_device_loss();
+   test_live_device_map_failure_does_not_rewind_busy_bo();
+   printf("PASS: test_nouveau_unplug (6/6)\n");
    return 0;
 }

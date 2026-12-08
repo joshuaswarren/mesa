@@ -227,6 +227,9 @@ nouveau_fence_kick(struct nouveau_fence *fence)
    /* wtf, someone is waiting on a fence in flush_notify handler? */
    assert(fence->state != NOUVEAU_FENCE_STATE_EMITTING);
 
+   if (_nouveau_fence_signalled(fence))
+      return true;
+
    if (unlikely(nouveau_screen_is_device_lost(screen)))
       return false;
 
@@ -261,6 +264,9 @@ _nouveau_fence_wait(struct nouveau_fence *fence, struct util_debug_callback *deb
    int64_t start = 0;
 
    simple_mtx_assert_locked(&fence_list->lock);
+
+   if (_nouveau_fence_signalled(fence))
+      return true;
 
    if (debug && debug->debug_message)
       start = os_time_get_nano();
