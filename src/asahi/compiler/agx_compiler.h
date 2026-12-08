@@ -37,6 +37,12 @@ extern "C" {
  */
 #define AGX_M5_RT_REGISTER_BUDGET 160u
 
+/* Register budget, in halves, of AGX3B (G17P) compute kernels that use native
+ * ray traversal: 144 halves admits 704 resident threads/core (vs 512 at 192
+ * halves, +37.5% resident waves) to hide BVH traversal latency.
+ */
+#define AGX_AGX3B_RT_REGISTER_BUDGET 144u
+
 /* u0-u255 inclusive, as pairs of 16-bits */
 #define AGX_NUM_UNIFORMS (512)
 

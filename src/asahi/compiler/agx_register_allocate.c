@@ -4222,13 +4222,19 @@ agx_ra(agx_context *ctx)
 
    /* Large native-query kernels benefit from leaving registers available for
     * more resident work, even when this introduces ordinary scratch spills.
-    * Ordinary compute, helpers, preambles and AGX3B retain their existing
-    * budgets.
+    * AGX3C caps at 160 halves (640 threads); AGX3B caps at 144 halves (704
+    * threads vs 512 at 192 halves, +37.5% waves) when scratch is available.
+    * Ordinary compute, helpers and preambles retain their existing budgets.
     */
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
-       !ctx->key->is_helper && ctx->out->uses_ray_traversal) {
-      max_possible_regs = MIN2(max_possible_regs, AGX_M5_RT_REGISTER_BUDGET);
+   if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
+       !ctx->key->is_helper && ctx->out && ctx->out->uses_ray_traversal) {
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+         max_possible_regs = MIN2(max_possible_regs, AGX_M5_RT_REGISTER_BUDGET);
+      } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                 ctx->key->has_scratch) {
+         max_possible_regs =
+            MIN2(max_possible_regs, AGX_AGX3B_RT_REGISTER_BUDGET);
+      }
    }
 
    /* Keep more threads resident in ordinary compute programs with several
