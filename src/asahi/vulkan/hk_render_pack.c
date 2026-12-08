@@ -1734,7 +1734,7 @@ hk_render_pack_pre_cdm_cut(const struct hk_cmd_buffer *packet,
                          pre->sync.dep_ta[HK_SYNC_CDM].prior;
    u_foreach_bit(k, prior)
       cut = later_cdm_cut(cut, last[k]);
-   u_foreach_bit(k, hk_sync_full_kinds(pre->sync.kind))
+   u_foreach_bit(k, hk_sync_stream_carry(&pre->sync, pre->sync.kind))
       cut = later_cdm_cut(cut, packet->sync.req[k][HK_SYNC_CDM].cut);
    return cut;
 }
