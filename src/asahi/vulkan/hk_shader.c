@@ -9538,8 +9538,93 @@ has_custom_border(nir_builder *b, nir_tex_instr *tex)
                                   1, nir_type_bool1, false, false);
 }
 
+static nir_deref_instr *
+hk_tex_sampler_deref(const nir_tex_instr *tex)
+{
+   int src = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (src < 0)
+      src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (src < 0)
+      return NULL;
+   return nir_src_as_deref(tex->src[src].src);
+}
+
+bool
+hk_sampler_deref_known_no_custom_border(
+   const nir_deref_instr *deref,
+   const struct hk_descriptor_set_layout *const *hk_layouts,
+   struct vk_descriptor_set_layout *const *vk_layouts,
+   uint32_t set_layout_count)
+{
+   if (!deref || (!hk_layouts && !vk_layouts))
+      return false;
+
+   bool known_index = true;
+   uint64_t index = 0;
+   if (deref->deref_type == nir_deref_type_array) {
+      if (nir_src_is_const(deref->arr.index))
+         index = nir_src_as_uint(deref->arr.index);
+      else
+         known_index = false;
+      deref = nir_deref_instr_parent(deref);
+   }
+   while (deref && deref->deref_type == nir_deref_type_array) {
+      known_index = false;
+      deref = nir_deref_instr_parent(deref);
+   }
+   if (!deref || deref->deref_type != nir_deref_type_var)
+      return false;
+
+   const nir_variable *var = deref->var;
+   const uint32_t set = var->data.descriptor_set;
+   if (set >= set_layout_count)
+      return false;
+
+   const struct hk_descriptor_set_layout *set_layout =
+      hk_layouts ? hk_layouts[set]
+                 : (vk_layouts[set]
+                       ? vk_to_hk_descriptor_set_layout(vk_layouts[set])
+                       : NULL);
+   if (set_layout == NULL || var->data.binding >= set_layout->binding_count)
+      return false;
+
+   const struct hk_descriptor_set_binding_layout *bind_layout =
+      &set_layout->binding[var->data.binding];
+   if (bind_layout->immutable_samplers == NULL || bind_layout->array_size == 0)
+      return false;
+
+   if (known_index) {
+      if (index >= bind_layout->array_size ||
+          bind_layout->immutable_samplers[index] == NULL)
+         return false;
+      return !bind_layout->immutable_samplers[index]->has_border;
+   }
+
+   for (uint32_t i = 0; i < bind_layout->array_size; ++i) {
+      if (bind_layout->immutable_samplers[i] == NULL ||
+          bind_layout->immutable_samplers[i]->has_border)
+         return false;
+   }
+   return true;
+}
+
 static bool
-lower(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
+hk_tex_known_no_custom_border(const nir_tex_instr *tex,
+                              const struct lower_ycbcr_state *state)
+{
+   if (!state || !state->set_layouts)
+      return false;
+
+   return hk_sampler_deref_known_no_custom_border(
+      hk_tex_sampler_deref(tex), NULL, state->set_layouts,
+      state->set_layout_count);
+}
+
+#define HK_BORDER_COALESCE_MAX 8
+
+static bool
+hk_tex_needs_custom_border(const nir_tex_instr *tex,
+                           const struct lower_ycbcr_state *layouts)
 {
    if (!nir_tex_instr_need_sampler(tex) || nir_tex_instr_is_query(tex))
       return false;
@@ -9550,66 +9635,370 @@ lower(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
    if (tex->is_shadow)
       return false;
 
-   b->cursor = nir_after_instr(&tex->instr);
-   nir_def *has_custom = has_custom_border(b, tex);
+   if (hk_tex_known_no_custom_border(tex, layouts))
+      return false;
 
-   nir_instr *orig = nir_instr_clone(b->shader, &tex->instr);
-   nir_builder_instr_insert(b, orig);
-   nir_def *clamp_to_1 = &nir_instr_as_tex(orig)->def;
-
-   nir_push_if(b, has_custom);
-   nir_def *replaced = NULL;
-   {
-      /* Sample again, this time with clamp-to-0 instead of clamp-to-1 */
-      nir_instr *clone_instr = nir_instr_clone(b->shader, &tex->instr);
-      nir_builder_instr_insert(b, clone_instr);
-
-      nir_tex_instr *tex_0 = nir_instr_as_tex(clone_instr);
-      nir_def *clamp_to_0 = &tex_0->def;
-
-      tex_0->backend_flags |= AGX_TEXTURE_FLAG_CLAMP_TO_0;
-
-      /* Grab the border colour */
-      nir_def *border = query_custom_border(b, tex_0);
-
-      if (tex->op == nir_texop_tg4) {
-         border = nir_replicate(b, nir_channel(b, border, tex->component), 4);
-      }
-
-      /* Combine together with the border */
-      if (nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
-          tex->op != nir_texop_tg4) {
-
-         /* For floats, lerp together:
-          *
-          * For border texels:  (1 * border) + (0 * border      ) = border
-          * For regular texels: (x * border) + (x * (1 - border)) = x.
-          *
-          * Linear filtering is linear (duh), so lerping is compatible.
-          */
-         replaced = nir_flrp(b, clamp_to_0, clamp_to_1, border);
-         b->shader->info.flrp_lowered = false;
-      } else {
-         /* For integers, just select componentwise since there is no linear
-          * filtering. Gathers also use this path since they are unfiltered in
-          * each component.
-          */
-         replaced = nir_bcsel(b, nir_ieq(b, clamp_to_0, clamp_to_1), clamp_to_0,
-                              border);
-      }
-   }
-   nir_pop_if(b, NULL);
-
-   /* Put it together with a phi */
-   nir_def *phi = nir_if_phi(b, replaced, clamp_to_1);
-   nir_def_replace(&tex->def, phi);
    return true;
 }
 
 static bool
-agx_nir_lower_custom_border(nir_shader *nir)
+hk_cf_list_has_border_tex_in_loop(const struct exec_list *cf_list,
+                                  const struct lower_ycbcr_state *layouts,
+                                  bool in_loop)
 {
-   return nir_shader_tex_pass(nir, lower, nir_metadata_none, NULL);
+   foreach_list_typed(const nir_cf_node, cf, node, cf_list) {
+      switch (cf->type) {
+      case nir_cf_node_if: {
+         const nir_if *nif = nir_cf_node_as_if(cf);
+         if (hk_cf_list_has_border_tex_in_loop(&nif->then_list, layouts,
+                                               in_loop) ||
+             hk_cf_list_has_border_tex_in_loop(&nif->else_list, layouts,
+                                               in_loop))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop: {
+         const nir_loop *loop = nir_cf_node_as_loop(cf);
+         if (hk_cf_list_has_border_tex_in_loop(&loop->body, layouts, true) ||
+             (nir_loop_has_continue_construct(loop) &&
+              hk_cf_list_has_border_tex_in_loop(&loop->continue_list, layouts,
+                                                true)))
+            return true;
+         break;
+      }
+      case nir_cf_node_block: {
+         if (!in_loop)
+            break;
+         const nir_block *block = nir_cf_node_as_block(cf);
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                hk_tex_needs_custom_border(nir_instr_as_tex(instr), layouts))
+               return true;
+         }
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+static bool
+hk_nir_has_border_tex_in_loop(const nir_shader *nir,
+                              const struct lower_ycbcr_state *layouts)
+{
+   nir_foreach_function_impl(impl, nir) {
+      if (hk_cf_list_has_border_tex_in_loop(&impl->body, layouts, false))
+         return true;
+   }
+   return false;
+}
+
+static uint32_t
+hk_tex_plane(const nir_tex_instr *tex)
+{
+   int src = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+   if (src < 0)
+      return 0;
+   if (!nir_src_is_const(tex->src[src].src))
+      return UINT32_MAX;
+   return nir_src_as_uint(tex->src[src].src);
+}
+
+static bool
+hk_derefs_equal(const nir_deref_instr *a, const nir_deref_instr *b)
+{
+   while (a != b) {
+      if (!a || !b || a->deref_type != b->deref_type)
+         return false;
+
+      switch (a->deref_type) {
+      case nir_deref_type_var:
+         return a->var == b->var;
+      case nir_deref_type_array:
+         if (nir_src_is_const(a->arr.index) && nir_src_is_const(b->arr.index)) {
+            if (nir_src_as_uint(a->arr.index) != nir_src_as_uint(b->arr.index))
+               return false;
+         } else if (a->arr.index.ssa != b->arr.index.ssa) {
+            return false;
+         }
+         break;
+      case nir_deref_type_struct:
+         if (a->strct.index != b->strct.index)
+            return false;
+         break;
+      default:
+         return false;
+      }
+
+      a = nir_deref_instr_parent(a);
+      b = nir_deref_instr_parent(b);
+   }
+   return true;
+}
+
+static bool
+hk_instr_blocks_border_group(const nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+   case nir_instr_type_deref:
+   case nir_instr_type_tex:
+      return false;
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (!(nir_intrinsic_infos[intr->intrinsic].flags &
+            NIR_INTRINSIC_CAN_ELIMINATE))
+         return true;
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
+         return true;
+      return false;
+   }
+   default:
+      return true;
+   }
+}
+
+struct hk_border_group_use_ctx {
+   nir_tex_instr **group;
+   unsigned count;
+   bool uses_group;
+};
+
+static bool
+hk_src_uses_border_group(nir_src *src, void *data)
+{
+   struct hk_border_group_use_ctx *ctx = data;
+   for (unsigned i = 0; i < ctx->count; ++i) {
+      if (src->ssa == &ctx->group[i]->def) {
+         ctx->uses_group = true;
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+hk_instr_uses_border_group(nir_instr *instr, nir_tex_instr **group,
+                           unsigned count)
+{
+   struct hk_border_group_use_ctx ctx = {
+      .group = group,
+      .count = count,
+      .uses_group = false,
+   };
+   nir_foreach_src(instr, hk_src_uses_border_group, &ctx);
+   return ctx.uses_group;
+}
+
+struct hk_has_custom_entry {
+   const nir_deref_instr *sampler;
+   uint32_t plane;
+   nir_def *def;
+};
+
+static nir_def *
+hk_find_dom_has_custom(const struct util_dynarray *dom_cache,
+                       const nir_deref_instr *sampler, uint32_t plane)
+{
+   if (!sampler || plane == UINT32_MAX)
+      return NULL;
+
+   util_dynarray_foreach(dom_cache, struct hk_has_custom_entry, e) {
+      if (e->plane == plane && hk_derefs_equal(e->sampler, sampler))
+         return e->def;
+   }
+   return NULL;
+}
+
+static bool
+hk_lower_custom_border_cf_list(nir_builder *b, struct exec_list *cf_list,
+                               const struct lower_ycbcr_state *layouts,
+                               struct util_dynarray *dom_cache)
+{
+   bool progress = false;
+
+   foreach_list_typed_safe(nir_cf_node, cf, node, cf_list) {
+      switch (cf->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(cf);
+         const unsigned saved = dom_cache->size;
+         progress |= hk_lower_custom_border_cf_list(b, &nif->then_list, layouts,
+                                                    dom_cache);
+         dom_cache->size = saved;
+         progress |= hk_lower_custom_border_cf_list(b, &nif->else_list, layouts,
+                                                    dom_cache);
+         dom_cache->size = saved;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(cf);
+         const unsigned saved = dom_cache->size;
+         progress |= hk_lower_custom_border_cf_list(b, &loop->body, layouts,
+                                                    dom_cache);
+         dom_cache->size = saved;
+         if (nir_loop_has_continue_construct(loop)) {
+            progress |= hk_lower_custom_border_cf_list(
+               b, &loop->continue_list, layouts, dom_cache);
+            dom_cache->size = saved;
+         }
+         break;
+      }
+      case nir_cf_node_block: {
+         nir_block *cur_block = nir_cf_node_as_block(cf);
+         for (;;) {
+            nir_tex_instr *first = NULL;
+            nir_foreach_instr(instr, cur_block) {
+               if (instr->type == nir_instr_type_tex &&
+                   hk_tex_needs_custom_border(nir_instr_as_tex(instr),
+                                              layouts)) {
+                  first = nir_instr_as_tex(instr);
+                  break;
+               }
+            }
+            if (!first)
+               break;
+
+            nir_tex_instr *group[HK_BORDER_COALESCE_MAX];
+            unsigned count = 0;
+            group[count++] = first;
+
+            const nir_deref_instr *first_samp = hk_tex_sampler_deref(first);
+            const uint32_t first_plane = hk_tex_plane(first);
+            const uint32_t first_bias =
+               first->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS;
+
+            if (first_samp && first_plane != UINT32_MAX) {
+               for (nir_instr *next = nir_instr_next(&first->instr);
+                    next && count < HK_BORDER_COALESCE_MAX;
+                    next = nir_instr_next(next)) {
+                  if (hk_instr_uses_border_group(next, group, count) ||
+                      hk_instr_blocks_border_group(next))
+                     break;
+                  if (next->type == nir_instr_type_tex) {
+                     nir_tex_instr *t = nir_instr_as_tex(next);
+                     if (!hk_tex_needs_custom_border(t, layouts))
+                        continue;
+                     if (hk_tex_plane(t) == first_plane &&
+                         (t->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS) ==
+                            first_bias &&
+                         hk_derefs_equal(first_samp, hk_tex_sampler_deref(t))) {
+                        group[count++] = t;
+                     } else {
+                        break;
+                     }
+                  }
+               }
+            }
+
+            nir_def *has_custom =
+               hk_find_dom_has_custom(dom_cache, first_samp, first_plane);
+            if (!has_custom) {
+               b->cursor = nir_before_instr(&group[0]->instr);
+               has_custom = has_custom_border(b, group[0]);
+               if (first_samp && first_plane != UINT32_MAX) {
+                  struct hk_has_custom_entry entry = {
+                     .sampler = first_samp,
+                     .plane = first_plane,
+                     .def = has_custom,
+                  };
+                  util_dynarray_append(dom_cache, entry);
+               }
+            }
+
+            nir_def *orig[HK_BORDER_COALESCE_MAX];
+            for (unsigned i = 0; i < count; ++i) {
+               b->cursor = nir_before_instr(&group[i]->instr);
+               nir_instr *orig_instr =
+                  nir_instr_clone(b->shader, &group[i]->instr);
+               nir_builder_instr_insert(b, orig_instr);
+               orig[i] = &nir_instr_as_tex(orig_instr)->def;
+            }
+
+            b->cursor = nir_after_instr(&group[count - 1]->instr);
+            nir_if *nif = nir_push_if(b, has_custom);
+            nir_def *replaced[HK_BORDER_COALESCE_MAX];
+            for (unsigned i = 0; i < count; ++i) {
+               nir_tex_instr *tex = group[i];
+               /* Sample again, this time with clamp-to-0 instead of clamp-to-1 */
+               nir_instr *clone_instr = nir_instr_clone(b->shader, &tex->instr);
+               nir_builder_instr_insert(b, clone_instr);
+
+               nir_tex_instr *tex_0 = nir_instr_as_tex(clone_instr);
+               nir_def *clamp_to_0 = &tex_0->def;
+
+               tex_0->backend_flags |= AGX_TEXTURE_FLAG_CLAMP_TO_0;
+
+               /* Grab the border colour */
+               nir_def *border = query_custom_border(b, tex_0);
+
+               if (tex->op == nir_texop_tg4) {
+                  border = nir_replicate(
+                     b, nir_channel(b, border, tex->component), 4);
+               }
+
+               /* Combine together with the border */
+               if (nir_alu_type_get_base_type(tex->dest_type) ==
+                      nir_type_float &&
+                   tex->op != nir_texop_tg4) {
+                  /* For floats, lerp together:
+                   *
+                   * For border texels:  (1 * border) + (0 * border      ) = border
+                   * For regular texels: (x * border) + (x * (1 - border)) = x.
+                   *
+                   * Linear filtering is linear (duh), so lerping is compatible.
+                   */
+                  replaced[i] = nir_flrp(b, clamp_to_0, orig[i], border);
+                  b->shader->info.flrp_lowered = false;
+               } else {
+                  /* For integers, just select componentwise since there is no
+                   * linear filtering. Gathers also use this path since they are
+                   * unfiltered in each component.
+                   */
+                  replaced[i] = nir_bcsel(
+                     b, nir_ieq(b, clamp_to_0, orig[i]), clamp_to_0, border);
+               }
+            }
+            nir_pop_if(b, nif);
+
+            for (unsigned i = 0; i < count; ++i) {
+               nir_def *phi = nir_if_phi(b, replaced[i], orig[i]);
+               nir_def_replace(&group[i]->def, phi);
+            }
+
+            progress = true;
+            cur_block = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+         }
+         break;
+      }
+      default:
+         break;
+      }
+   }
+
+   return progress;
+}
+
+static bool
+agx_nir_lower_custom_border(nir_shader *nir,
+                            const struct lower_ycbcr_state *layouts)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      struct util_dynarray dom_cache = UTIL_DYNARRAY_INIT;
+      bool impl_progress = hk_lower_custom_border_cf_list(
+         &b, &impl->body, layouts, &dom_cache);
+      util_dynarray_fini(&dom_cache);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+
+   return progress;
 }
 
 /* Whether nif is the branch agx_nir_lower_custom_border() put around
@@ -11175,12 +11564,12 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_complex, nir, agx_nir_lower_texture_early,
                support_lod_bias);
 
+   const struct lower_ycbcr_state layouts = {
+      .set_layout_count = set_layout_count,
+      .set_layouts = set_layouts,
+   };
    if (agx_chip_native_or_m5(dev->dev.chip) &&
        agx_chip_sampler_has_lod_bias(dev->dev.chip)) {
-      const struct lower_ycbcr_state layouts = {
-         .set_layout_count = set_layout_count,
-         .set_layouts = set_layouts,
-      };
       const struct hk_sampler_bias_lookup lookup = {
          .known = hk_immutable_sampler_bias,
          .state = &layouts,
@@ -11204,7 +11593,23 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
        agx_chip_native_agx3(dev->dev.chip)) &&
       !HK_PERF(dev, NOBORDER);
    if (lower_custom_border) {
-      NIR_PASS(lowered_complex, nir, agx_nir_lower_custom_border);
+      if (agx_nir_has_loop(nir) &&
+          hk_nir_has_border_tex_in_loop(nir, &layouts)) {
+         bool unroll_progress = false;
+         NIR_PASS(unroll_progress, nir, nir_opt_loop);
+         agx_nir_limit_heavy_branch_unroll(nir);
+         NIR_PASS(unroll_progress, nir, nir_opt_loop_unroll);
+         if (unroll_progress) {
+            NIR_PASS(_, nir, nir_opt_cse);
+            lowered_complex = true;
+         }
+      }
+      bool lowered_border = false;
+      NIR_PASS(lowered_border, nir, agx_nir_lower_custom_border, &layouts);
+      if (lowered_border) {
+         NIR_PASS(_, nir, nir_lower_flrp, 16 | 32 | 64, false);
+         lowered_complex = true;
+      }
    }
 
    if (dev->vk.enabled_features.sparseResidencyBuffer &&

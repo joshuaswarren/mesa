@@ -1487,3 +1487,11 @@ void hk_shader_serialize(struct vk_device *vk_dev,
 VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
                                struct hk_shader *shader, bool absent,
                                bool cache_candidate);
+
+struct hk_descriptor_set_layout;
+struct vk_descriptor_set_layout;
+bool hk_sampler_deref_known_no_custom_border(
+   const nir_deref_instr *deref,
+   const struct hk_descriptor_set_layout *const *hk_layouts,
+   struct vk_descriptor_set_layout *const *vk_layouts,
+   uint32_t set_layout_count);
