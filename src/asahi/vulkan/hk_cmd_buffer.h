@@ -2005,7 +2005,7 @@ struct hk_compute_state {
    bool cdm_barrier_pending;
    /* True when the pending barrier requires the full default CDM barrier word
     * (0x1ff, with USC/PBE/texture maintenance) rather than the pure compute
-    * SSBO word (0x160). */
+    * SSBO word (0x170). */
    bool cdm_barrier_full_needed;
    /* True if any launch in the open CDM stream used images, textures, or
     * samplers (including bindless), so Vulkan 1.0 SHADER_READ/WRITE barriers
