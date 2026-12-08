@@ -1051,24 +1051,56 @@ test_compute_stream_ssbo(void)
          hk_dependency_is_compute_stream_ssbo(&dep), 1);
 
    mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-   check("compute_stream_ssbo: broad SHADER_READ rejected",
-         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+   check("compute_stream_ssbo: broad SHADER_READ admitted (deferred image flush)",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
 
    mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
    mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
-   check("compute_stream_ssbo: broad SHADER_WRITE rejected",
-         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+   check("compute_stream_ssbo: broad SHADER_WRITE admitted (deferred image flush)",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
    mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
 
    mb.dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT;
-   check("compute_stream_ssbo: UNIFORM_READ rejected",
-         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+   check("compute_stream_ssbo: UNIFORM_READ admitted (G17P CProg+UBO coherent)",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
 
    mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-   check("compute_stream_ssbo: SHADER_SAMPLED_READ rejected",
+   check("compute_stream_ssbo: SHADER_SAMPLED_READ admitted (deferred image flush)",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.srcStageMask = cs | VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                     VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                     VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+   mb.dstStageMask = mb.srcStageMask;
+   mb.srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+   mb.dstAccessMask = mb.srcAccessMask;
+   check("compute_stream_ssbo: D3D12-style compute+pre-rast+RT+AS shader barrier admitted",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.srcStageMask = cs_gfx;
+   mb.dstStageMask = cs_gfx;
+   mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   mb.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+   check("compute_stream_ssbo: INDIRECT_COMMAND_READ rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+   check("compute_stream_ssbo: MEMORY_READ rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+   check("compute_stream_ssbo: TRANSFER_READ rejected",
          hk_dependency_is_compute_stream_ssbo(&dep), 0);
 
    mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   mb.dstStageMask = cs | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   check("compute_stream_ssbo: DRAW_INDIRECT stage rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+
    mb.dstStageMask = cs | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
    check("compute_stream_ssbo: TRANSFER stage rejected",
          hk_dependency_is_compute_stream_ssbo(&dep), 0);

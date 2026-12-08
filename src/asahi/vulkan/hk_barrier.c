@@ -429,19 +429,45 @@ hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
 
    const VkPipelineStageFlags2 compute_stage =
       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   /* Admitted alongside COMPUTE_SHADER_BIT when no graphics stream or AS build
+    * is open (!gfx_open && !as_build && !cdm_stream_has_images && !xfer_pending).
+    * Non-compute stages (graphics, ray tracing, AS build) cannot execute inside
+    * the open SSBO-only compute stream; any subsequent image/sampler/texel-buffer,
+    * indirect, or ray-traversal dispatch triggers the deferred
+    * pending_ssbo_image_flush via hk_agx3_prepare_cdm_dispatch(), and stream end
+    * flushes via hk_cdm_end_stream_flush() before any graphics or AS work runs. */
    const VkPipelineStageFlags2 allowed_stages =
       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
       VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
       VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
       VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
       VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
-      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+   /* Hardware-verified on G17P: compute SSBO writes/atomics are coherent with
+    * subsequent SSBO reads/atomics and UBO reads (both main-program and native
+    * CProg preamble loads) under the weak 0x60000160 CDM ordering record when
+    * no VA alias is live. Broad SHADER_READ/WRITE, SHADER_SAMPLED_READ, and
+    * AS_READ/WRITE accesses emitted by D3D12->Vulkan layers stay deferred until
+    * an actual image/sampler/texel-buffer, ray-traversal, indirect, or stream-end
+    * consumer runs. */
    const VkAccessFlags2 allowed_access =
       VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+      VK_ACCESS_2_SHADER_READ_BIT |
+      VK_ACCESS_2_SHADER_WRITE_BIT |
+      VK_ACCESS_2_UNIFORM_READ_BIT |
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 
    for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
