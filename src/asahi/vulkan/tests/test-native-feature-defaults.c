@@ -139,6 +139,16 @@ main(void)
    assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G15P));
    assert(!agx_chip_has_packed_ycbcr(AGX_CHIP_G18G));
 
+   /* Multisampled storage images use the Gen9/Gen10 linear buffer PBE and
+    * tile-geometry sideband across native AGX3 and M5, keeping AGX2 and
+    * AGX3D (G18G) off. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i)
+      assert(agx_chip_has_storage_image_multisample(elide_chips[i]));
+   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G13G));
+   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G14X));
+   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G15P));
+   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G18G));
+
    /* Hardware ASTC HDR decode stays on across AGX2, native AGX3, and
     * AGX3C/HAL300 (M5), and fails closed on AGX3D (G18G). */
    assert(agx_chip_has_astc_hdr(AGX_CHIP_G13G));

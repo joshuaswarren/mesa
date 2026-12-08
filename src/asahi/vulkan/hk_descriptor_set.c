@@ -835,7 +835,6 @@ write_storage_image_view_desc_one(
       const bool native_basic =
          ctx->native_pbe_hw &&
          view->vk.image != NULL &&
-         view->vk.image->samples == VK_SAMPLE_COUNT_1_BIT &&
          view->planes[0].storage_pbe_valid;
       supported = ctx->native_pbe || native_basic;
       /* A readable native texture does not require a writable PBE. In

@@ -1183,6 +1183,19 @@ agx_chip_has_packed_ycbcr(enum agx_chip chip)
    return agx_chip_native_or_m5(chip);
 }
 
+/* Whether Borealis exposes shaderStorageImageMultisample and multisampled
+ * storageImageSampleCounts. Multisampled storage views read via the native
+ * multisampled texture descriptor and write via a linear 2D buffer PBE paired
+ * with the Gen9/Gen10 software tile-geometry sideband (atomic_sw + aligned
+ * width and sample layer stride). Qualified on native AGX3 and M5; AGX2 keeps
+ * its existing gate and AGX3D (G18G) stays off until qualified on its
+ * hardware. */
+static inline bool
+agx_chip_has_storage_image_multisample(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip);
+}
+
 /* Whether hardware ASTC HDR decode is qualified on this chip: AGX2, native
  * AGX3, and M5 (AGX3C/HAL300: G17G/G17S/G17C). Other HAL300 encodings such as
  * AGX3D (G18G) stay off until qualified on their hardware. */

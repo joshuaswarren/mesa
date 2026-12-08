@@ -469,8 +469,12 @@ hk_get_device_features(
       .shaderTessellationAndGeometryPointSize = true,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
-      /* TODO: hitting the vertex shader timeout in CTS, but should work */
-      .shaderStorageImageMultisample = false,
+      /* Multisampled storage images use the native multisampled texture for
+       * reads and a linear 2D buffer PBE with Gen9/Gen10 tile-geometry
+       * sideband for writes on native AGX3 and M5. AGX2 keeps its existing
+       * gate (vertex shader CTS timeout) and G18G stays off until qualified. */
+      .shaderStorageImageMultisample =
+         agx_chip_has_storage_image_multisample(dev->chip),
       .shaderStorageImageReadWithoutFormat = true,
       .shaderStorageImageWriteWithoutFormat = true,
       .shaderUniformBufferArrayDynamicIndexing = true,
@@ -1224,12 +1228,11 @@ hk_get_device_properties(const struct agx_device *dev,
 
    /* Integer colour attachments and sampled multisample images use the same
     * native tile store/reload and texel-fetch paths as other colour formats.
-    * Storage-image multisampling is an independent capability: keep its
-    * G17P/G18G restriction until that image descriptor path is qualified.
+    * Multisampled storage images share the Gen9/Gen10 sideband path across
+    * native AGX3 and M5; keep G18G restricted to single-sample until qualified.
     */
    const VkSampleCountFlagBits storage_sample_counts =
-      agx_chip_native_or_g18g(dev->chip) ? VK_SAMPLE_COUNT_1_BIT
-                                         : sample_counts;
+      dev->chip == AGX_CHIP_G18G ? VK_SAMPLE_COUNT_1_BIT : sample_counts;
 
    uint64_t os_page_size = 16384;
    os_get_page_size(&os_page_size);

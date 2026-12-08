@@ -735,6 +735,12 @@ lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
                                            .image_dim = dim,
                                            .image_array = array);
    nir_def *in_bounds = nir_ball(b, nir_ult(b, coord, size));
+   if (dim == GLSL_SAMPLER_DIM_MS) {
+      nir_def *samples = nir_bindless_image_samples(b, 32, texture,
+                                                    .image_dim = dim,
+                                                    .image_array = array);
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
+   }
    nir_def *zero = nir_imm_zero(b, channels, 32);
 
    nir_push_if(b, in_bounds);
@@ -788,7 +794,14 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
                                            nir_imm_int(b, 0),
                                            .image_dim = dim,
                                            .image_array = array);
-   nir_push_if(b, nir_ball(b, nir_ult(b, coord, size)));
+   nir_def *in_bounds = nir_ball(b, nir_ult(b, coord, size));
+   if (dim == GLSL_SAMPLER_DIM_MS) {
+      nir_def *samples = nir_bindless_image_samples(b, 32, texture,
+                                                    .image_dim = dim,
+                                                    .image_array = array);
+      in_bounds = nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
+   }
+   nir_push_if(b, in_bounds);
    nir_def *address = nir_bindless_image_texel_address(
       b, 64, pbe, intr->src[1].ssa, intr->src[2].ssa, .image_dim = dim,
       .image_array = array, .format = format, .access = access);
