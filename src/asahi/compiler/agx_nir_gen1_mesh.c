@@ -1094,9 +1094,17 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
          }
          nir_pop_if(&b, NULL);
       }
+   }
+   if (cull || varyings->clip_m1_1 || line_bias || unweld || primitive_lv ||
+       varyings->primitive_stride_B) {
+      /* The export instructions read indices and vertex planes from
+       * threadgroup memory outside this subgroup: a subgroup-scope barrier
+       * emits no instruction and does not order the SIMD0 epilogue stores
+       * above before them. Fence threadgroup memory. */
       nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP,
-         .memory_scope = SCOPE_SUBGROUP, .memory_semantics = NIR_MEMORY_ACQ_REL,
-         .memory_modes = nir_var_mem_shared);
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
    }
    nir_allocate_mesh_uvb_agx(&b,p,v);
    nir_def *lane=nir_load_subgroup_invocation(&b);
