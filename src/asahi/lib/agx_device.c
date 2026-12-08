@@ -535,12 +535,18 @@ agx_drm_bo_userptr(struct agx_device *dev, void *ptr, size_t size,
  */
 struct agx_bo *
 agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
-                       enum agx_host_ptr_access access)
+                       unsigned align, enum agx_host_ptr_access access)
 {
    if (!agx_has_userptr(dev)) {
       errno = EOPNOTSUPP;
       return NULL;
    }
+
+   if (align && !util_is_power_of_two_nonzero(align)) {
+      errno = EINVAL;
+      return NULL;
+   }
+   align = MAX2(align, AIL_PAGESIZE);
 
    enum agx_bo_flags flags = AGX_BO_HOST_PTR | AGX_BO_NO_CACHE;
    uint32_t handle = 0;
@@ -569,7 +575,7 @@ agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
 
    bo->dev = dev;
    bo->size = size;
-   bo->align = AIL_PAGESIZE;
+   bo->align = align;
    bo->flags = flags;
    bo->handle = bo->uapi_handle = handle;
    bo->prime_fd = -1;

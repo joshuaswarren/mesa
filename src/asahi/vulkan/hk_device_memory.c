@@ -572,8 +572,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       if (hk_host_import_tracks_alias(dev))
          hk_host_maps_inspect_self(host_info->pHostPointer, aligned_size,
                                    &host_maps_before_pin);
+      /* D3D12 promises 64 KiB alignment for heap addresses, including heaps
+       * opened over host memory, and this costs only virtual address space. */
       mem->bo = agx_bo_import_host_ptr(&dev->dev, host_info->pHostPointer,
-                                       pAllocateInfo->allocationSize, access);
+                                       pAllocateInfo->allocationSize,
+                                       64 * 1024, access);
       if (mem->bo == NULL) {
          const int err = errno;
          result = vk_errorf(dev,
