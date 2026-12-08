@@ -636,6 +636,12 @@ struct hk_api_shader {
     * non-zero minLod view would have left out (serialized; refused there). */
    bool min_lod_emulating;
 
+   /* In-memory only: set on a freshly compiled emulation twin produced during
+    * pipeline-cache deserialization so hk_CreateGraphicsPipelines() prelinks
+    * its G17P/M5 inline-blend / vertex-prolog program on the pipeline-creation
+    * thread. */
+   uint32_t prelink_pending;
+
    /* Non-NULL for an M5 shader compiled without sparse-buffer guards because
     * no sparse-residency buffer had been created yet: what its guarded twin
     * compiles from, and the twin once built (hk_sparse_bda_twin). */

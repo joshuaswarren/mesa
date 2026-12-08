@@ -16642,6 +16642,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   bool deferred_sparse_bda_in,
                   bool sparse_bda_lowered_in,
                   enum hk_twin_kind twin_kind,
+                  bool twin_keep_border,
                   const struct hk_pack_loop_bound *pack_loop_bound,
                   struct hk_api_shader **shader_out)
 {
@@ -16889,7 +16890,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       const unsigned desc_gen = agx_chip_descriptor_generation(dev->dev.chip);
       if (hk_find_border_emulation(nir, &ifs, unbiased, desc_gen) &&
           ifs.size) {
-         if (twin_of || p_atomic_read(&pdev->border_emulation)) {
+         const bool keep_border =
+            twin_of ? twin_keep_border
+                    : p_atomic_read(&pdev->border_emulation) != 0;
+         if (keep_border) {
             border_emulating = true;
          } else {
             need_border_source = true;
@@ -17977,7 +17981,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             -1, false, false, bs_ptr, s2d_ptr,
                                             co_ptr, NULL, NULL, false, false,
                                             false, false, false, HK_TWIN_BORDER,
-                                            NULL, shader_out);
+                                            false, NULL, shader_out);
    if (bs_cand.tiled_nir)
       ralloc_free(bs_cand.tiled_nir);
    if (s2d_cand.tiled_nir)
@@ -17987,6 +17991,24 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
    return result;
 }
 
+enum hk_deser_emulation_mode {
+   HK_DESER_EMU_PROMOTE,
+   HK_DESER_EMU_EXACT,
+};
+
+static bool
+hk_api_shader_serialize(struct vk_device *vk_dev,
+                        const struct vk_shader *vk_shader, struct blob *blob);
+
+static VkResult
+hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
+                               struct blob_reader *blob,
+                               uint32_t binary_version,
+                               const VkAllocationCallbacks *pAllocator,
+                               bool cache_candidate,
+                               enum hk_deser_emulation_mode emu_mode,
+                               struct vk_shader **shader_out);
+
 static struct hk_border_source *
 hk_border_source_clone(const struct hk_border_source *from);
 
@@ -17994,7 +18016,9 @@ static VkResult
 hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                 const struct hk_border_source *src,
                 const struct agx_m5_mesh_varyings *mesh_fs,
-                enum hk_twin_kind twin_kind, struct hk_api_shader **built)
+                enum hk_twin_kind twin_kind, bool keep_border_emu,
+                const VkAllocationCallbacks *pAllocator,
+                struct hk_api_shader **built)
 {
    *built = NULL;
    nir_shader *nir = NULL;
@@ -18039,21 +18063,29 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
       obj->min_lod_emulating;
    const bool twin_sparse_bda_lowered =
       twin_kind != HK_TWIN_SPARSE_BDA && obj->sparse_bda_guarded;
-   VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, NULL, src,
-                                            mesh_fs, false, false, -1,
+   VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
+                                            src, mesh_fs, false, false, -1,
                                             m5_no_grid_record,
                                             twin_has_vertex_robustness, NULL,
                                             NULL, NULL, NULL, NULL, has_ia,
                                             twin_deferred_min_lod,
                                             twin_min_lod_lowered, false,
                                             twin_sparse_bda_lowered, twin_kind,
-                                            NULL, &shader);
+                                            keep_border_emu, NULL, &shader);
+   if (result == VK_SUCCESS) {
+      for (unsigned v = 0; v < hk_api_num_variants(shader); ++v) {
+         if (shader->variants[v].g17p_mono_postopt_nir) {
+            ralloc_free(shader->variants[v].g17p_mono_postopt_nir);
+            shader->variants[v].g17p_mono_postopt_nir = NULL;
+         }
+      }
+   }
    if (result == VK_SUCCESS && twin_kind != HK_TWIN_MIN_LOD &&
        twin_kind != HK_TWIN_SPARSE_BDA && obj->min_lod_source &&
        !shader->min_lod_source) {
       shader->min_lod_source = hk_border_source_clone(obj->min_lod_source);
       if (!shader->min_lod_source) {
-         hk_api_shader_destroy(&dev->vk, &shader->vk, NULL);
+         hk_api_shader_destroy(&dev->vk, &shader->vk, pAllocator);
          shader = NULL;
          result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
@@ -18062,7 +18094,7 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
        obj->sparse_bda_source && !shader->sparse_bda_source) {
       shader->sparse_bda_source = hk_border_source_clone(obj->sparse_bda_source);
       if (!shader->sparse_bda_source) {
-         hk_api_shader_destroy(&dev->vk, &shader->vk, NULL);
+         hk_api_shader_destroy(&dev->vk, &shader->vk, pAllocator);
          shader = NULL;
          result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       } else if (twin_kind == HK_TWIN_MIN_LOD ||
@@ -18071,6 +18103,186 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
       }
    }
    *built = result == VK_SUCCESS ? shader : NULL;
+   return result;
+}
+
+static void
+hk_hash_border_source(struct mesa_blake3 *ctx,
+                      const struct hk_border_source *src)
+{
+   const uint8_t present = src != NULL;
+   _mesa_blake3_update(ctx, &present, sizeof(present));
+   if (!src)
+      return;
+   const uint8_t has_key = src->has_key;
+   _mesa_blake3_update(ctx, &has_key, sizeof(has_key));
+   _mesa_blake3_update(ctx, &src->key, sizeof(src->key));
+   _mesa_blake3_update(ctx, &src->flags, sizeof(src->flags));
+   _mesa_blake3_update(ctx, &src->next_stage_mask,
+                       sizeof(src->next_stage_mask));
+   _mesa_blake3_update(ctx, &src->robustness, sizeof(src->robustness));
+   _mesa_blake3_update(ctx, &src->features, sizeof(src->features));
+   _mesa_blake3_update(ctx, &src->set_layout_count,
+                       sizeof(src->set_layout_count));
+   _mesa_blake3_update(ctx, &src->static_set_mask,
+                       sizeof(src->static_set_mask));
+   const uint32_t nir_size = (uint32_t)src->nir_size;
+   _mesa_blake3_update(ctx, &nir_size, sizeof(nir_size));
+   if (src->nir_size)
+      _mesa_blake3_update(ctx, src->nir, src->nir_size);
+}
+
+/* Disk-cache key for a custom-border or image-view minLod twin, shared
+ * between eager promotion during pipeline-cache deserialization and lazy
+ * draw-time twin builds so pre-warmed border=0 / min_lod=0 pipeline caches
+ * reuse promoted twins across runs without recompiling. */
+static bool
+hk_emulation_twin_cache_key(struct hk_device *dev,
+                            const struct hk_api_shader *obj,
+                            const struct hk_border_source *src,
+                            enum hk_twin_kind twin_kind,
+                            bool keep_border_emu,
+                            cache_key out)
+{
+   struct disk_cache *cache = hk_device_physical(dev)->vk.disk_cache;
+   if (!cache)
+      return false;
+
+   const bool effective_border =
+      obj->border_source != NULL ? keep_border_emu : obj->border_emulating;
+   const bool effective_min_lod =
+      twin_kind == HK_TWIN_MIN_LOD ? true : obj->min_lod_emulating;
+   const uint32_t binary_version = hk_shader_binary_version(dev->dev.chip);
+   const uint8_t stage = (uint8_t)obj->vk.stage;
+   const uint8_t flags =
+      (effective_border ? (1u << 0) : 0u) |
+      (effective_min_lod ? (1u << 1) : 0u) |
+      (obj->sparse_bda_guarded ? (1u << 2) : 0u) |
+      (hk_sparse_bda_guarded(dev) ? (1u << 3) : 0u) |
+      (obj->sparse_bda_deferred_min_lod ? (1u << 4) : 0u) |
+      (obj->variants[0].info.mesh.m5_no_grid_record ? (1u << 5) : 0u) |
+      ((obj->vk.stage == MESA_SHADER_FRAGMENT &&
+        obj->variants[0].info.fs.has_input_attachments) ? (1u << 6) : 0u) |
+      ((obj->vk.stage == MESA_SHADER_VERTEX &&
+        obj->variants[HK_VS_VARIANT_HW].info.vs.has_vertex_robustness)
+          ? (1u << 7) : 0u);
+   const uint8_t flags2 =
+      (obj->mesh_source != NULL ? (1u << 0) : 0u) |
+      (dev->vk.enabled_features.meshShader ? (1u << 2) : 0u) |
+      (dev->vk.enabled_features.depthClipControl ? (1u << 3) : 0u) |
+      (dev->vk.enabled_features.sparseResidencyBuffer ? (1u << 4) : 0u) |
+      (dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind
+          ? (1u << 5) : 0u) |
+      (obj->border_source != NULL ? (1u << 6) : 0u) |
+      (twin_kind == HK_TWIN_MIN_LOD ? (1u << 7) : 0u);
+
+   struct mesa_blake3 ctx;
+   blake3_hash hash;
+   _mesa_blake3_init(&ctx);
+   static const char tag[] = "hk emulation twin v2";
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_update(&ctx, &binary_version, sizeof(binary_version));
+   _mesa_blake3_update(&ctx, &stage, sizeof(stage));
+   _mesa_blake3_update(&ctx, &flags, sizeof(flags));
+   _mesa_blake3_update(&ctx, &flags2, sizeof(flags2));
+   hk_hash_border_source(&ctx, src);
+   if (src != obj->min_lod_source)
+      hk_hash_border_source(&ctx, obj->min_lod_source);
+   hk_hash_border_source(&ctx, obj->sparse_bda_source);
+   _mesa_blake3_final(&ctx, hash);
+   disk_cache_compute_key(cache, hash, sizeof(hash), out);
+   return true;
+}
+
+static bool
+hk_emulation_twin_load(struct hk_device *dev, const cache_key key,
+                       uint32_t binary_version, mesa_shader_stage stage,
+                       bool want_border, bool want_min_lod,
+                       const VkAllocationCallbacks *pAllocator,
+                       struct hk_api_shader **out)
+{
+   size_t size;
+   void *data = disk_cache_get(hk_device_physical(dev)->vk.disk_cache, key,
+                               &size);
+   if (!data)
+      return false;
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, data, size);
+   struct vk_shader *vk_shader = NULL;
+   VkResult res = hk_deserialize_api_shader_impl(
+      &dev->vk, &reader, binary_version, pAllocator, false,
+      HK_DESER_EMU_EXACT, &vk_shader);
+   free(data);
+   if (res != VK_SUCCESS)
+      return false;
+
+   struct hk_api_shader *twin =
+      container_of(vk_shader, struct hk_api_shader, vk);
+   const bool ok = !reader.overrun && reader.current == reader.end &&
+                   twin->vk.stage == stage &&
+                   (!want_border || !twin->border_source) &&
+                   (want_border || !twin->border_emulating) &&
+                   (!want_min_lod || (twin->min_lod_emulating &&
+                                      !twin->min_lod_source)) &&
+                   (want_min_lod || !twin->min_lod_emulating);
+   if (!ok) {
+      hk_api_shader_destroy(&dev->vk, &twin->vk, pAllocator);
+      return false;
+   }
+
+   *out = twin;
+   return true;
+}
+
+static void
+hk_emulation_twin_store(struct hk_device *dev,
+                        const struct hk_api_shader *twin,
+                        const cache_key key)
+{
+   struct blob blob;
+   blob_init(&blob);
+   if (hk_api_shader_serialize(&dev->vk, &twin->vk, &blob) &&
+       !blob.out_of_memory) {
+      disk_cache_put(hk_device_physical(dev)->vk.disk_cache, key, blob.data,
+                     blob.size, NULL);
+   }
+   blob_finish(&blob);
+}
+
+static VkResult
+hk_get_or_compile_emulation_twin(struct hk_device *dev,
+                                 const struct hk_api_shader *obj,
+                                 const struct hk_border_source *src,
+                                 enum hk_twin_kind twin_kind,
+                                 bool keep_border_emu,
+                                 const VkAllocationCallbacks *pAllocator,
+                                 struct hk_api_shader **out)
+{
+   *out = NULL;
+   const bool want_border =
+      obj->border_source != NULL ? keep_border_emu : obj->border_emulating;
+   const bool want_min_lod =
+      twin_kind == HK_TWIN_MIN_LOD ? true : obj->min_lod_emulating;
+   const uint32_t binary_version = hk_shader_binary_version(dev->dev.chip);
+
+   cache_key key;
+   const bool have_key = hk_emulation_twin_cache_key(
+      dev, obj, src, twin_kind, keep_border_emu, key);
+   if (have_key &&
+       hk_emulation_twin_load(dev, key, binary_version, obj->vk.stage,
+                              want_border, want_min_lod, pAllocator, out)) {
+      p_atomic_set(&(*out)->prelink_pending, 1);
+      return VK_SUCCESS;
+   }
+
+   VkResult result = hk_compile_twin(dev, obj, src, NULL, twin_kind,
+                                     keep_border_emu, pAllocator, out);
+   if (result == VK_SUCCESS) {
+      if (have_key)
+         hk_emulation_twin_store(dev, *out, key);
+      p_atomic_set(&(*out)->prelink_pending, 1);
+   }
    return result;
 }
 
@@ -18084,7 +18296,14 @@ hk_source_twin(struct hk_device *dev, struct hk_api_shader *obj,
 
    simple_mtx_lock(&src->lock);
    if (!src->twin) {
-      hk_compile_twin(dev, obj, src, NULL, twin_kind, &twin);
+      const bool use_emulation_cache =
+         (src == obj->border_source && twin_kind == HK_TWIN_BORDER) ||
+         (src == obj->min_lod_source && twin_kind == HK_TWIN_MIN_LOD);
+      if (use_emulation_cache)
+         hk_get_or_compile_emulation_twin(dev, obj, src, twin_kind, true,
+                                          NULL, &twin);
+      else
+         hk_compile_twin(dev, obj, src, NULL, twin_kind, true, NULL, &twin);
       p_atomic_set(&src->twin, twin);
    }
    twin = src->twin;
@@ -18135,8 +18354,8 @@ hk_mesh_fs_twin(struct hk_device *dev, struct hk_api_shader *obj,
       struct agx_m5_mesh_varyings layout = {0};
       memcpy(layout.primitive_comps, comps, sizeof(twin->comps));
       agx_gen1_mesh_record_layout(&layout);
-      result = hk_compile_twin(dev, obj, src, &layout, HK_TWIN_BORDER,
-                               &twin->shader);
+      result = hk_compile_twin(dev, obj, src, &layout, HK_TWIN_BORDER, true,
+                               NULL, &twin->shader);
       if (result == VK_SUCCESS) {
          memcpy(twin->comps, comps, sizeof(twin->comps));
          twin->next = obj->mesh_twins;
@@ -19361,7 +19580,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                 lr_nirs[i], &lr_infos[i], has_ias[i],
                                 deferred_min_lod[i], min_lod_lowered[i],
                                 deferred_sparse_bda[i], sparse_bda_lowered[i],
-                                HK_TWIN_BORDER, &pack_loop_bounds[i],
+                                HK_TWIN_BORDER, false, &pack_loop_bounds[i],
                                 (struct hk_api_shader **)&shaders_out[i]);
       if (bs_cands[i].tiled_nir) {
          ralloc_free(bs_cands[i].tiled_nir);
@@ -19662,10 +19881,10 @@ hk_deserialized_root_valid(const struct hk_shader_info *info,
    return true;
 }
 
-VkResult
-hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
-                      struct hk_shader *shader, bool absent,
-                      bool cache_candidate)
+static VkResult
+hk_deserialize_shader_ex(struct hk_device *dev, struct blob_reader *blob,
+                         struct hk_shader *shader, bool absent,
+                         bool cache_candidate, bool skip_upload)
 {
    struct hk_shader_info info;
    blob_copy_bytes(blob, &info, sizeof(info));
@@ -19742,6 +19961,22 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
       return VK_SUCCESS;
    }
 
+   if (skip_upload) {
+      blob_skip_bytes(blob, (size_t)code_size + (size_t)data_size);
+      if (blob->overrun)
+         return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+      shader->b.info = b_info;
+      shader->info = info;
+      shader->root_descriptor_size = root_descriptor_size;
+      memcpy(shader->g17p_mesh_primitive_comps, mesh_primitive_comps,
+             sizeof(mesh_primitive_comps));
+      shader->agx3_vdm_state_update = agx3_vdm_state_update;
+      shader->pack_loop_bound = pack_loop_bound;
+      shader->b.info.binary_size = code_size;
+      shader->compiled = true;
+      return VK_SUCCESS;
+   }
+
    VkResult result = hk_init_link_ht(shader, info.stage);
    if (result != VK_SUCCESS)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -19789,6 +20024,15 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
       return vk_error(dev, result);
    shader->compiled = true;
    return VK_SUCCESS;
+}
+
+VkResult
+hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
+                      struct hk_shader *shader, bool absent,
+                      bool cache_candidate)
+{
+   return hk_deserialize_shader_ex(dev, blob, shader, absent, cache_candidate,
+                                   false);
 }
 
 static VkResult
@@ -20206,7 +20450,7 @@ hk_tensor_op_info_deserialize(struct blob_reader *blob,
 
 static VkResult
 hk_deserialize_shader_alt(struct hk_device *dev, struct blob_reader *blob,
-                          struct hk_shader **out)
+                          bool skip_upload, struct hk_shader **out)
 {
    const uint32_t size = blob_read_uint32(blob);
    const void *payload = blob_read_bytes(blob, size);
@@ -20219,7 +20463,8 @@ hk_deserialize_shader_alt(struct hk_device *dev, struct blob_reader *blob,
    if (!alternate)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   VkResult result = hk_deserialize_shader(dev, &sub, alternate, false, false);
+   VkResult result =
+      hk_deserialize_shader_ex(dev, &sub, alternate, false, false, skip_upload);
    if (result != VK_SUCCESS || sub.current != sub.end) {
       hk_shader_destroy(dev, alternate, true);
       free(alternate);
@@ -20236,6 +20481,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
                                uint32_t binary_version,
                                const VkAllocationCallbacks *pAllocator,
                                bool cache_candidate,
+                               enum hk_deser_emulation_mode emu_mode,
                                struct vk_shader **shader_out)
 {
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
@@ -20288,6 +20534,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
        ((has_sparse_bda_source || sparse_bda_guarded) &&
         !agx_chip_g17p_or_m5(dev->dev.chip)) ||
        (has_sparse_bda_source && sparse_bda_guarded) ||
+       (has_border_source && border_emulating) ||
+       (has_min_lod_source && min_lod_emulating) ||
        (has_mesh_source &&
         (stage != MESA_SHADER_FRAGMENT || !agx_chip_gen1_mesh(dev->dev.chip))) ||
        (has_im2col_vec4 && !has_identity_copy4) ||
@@ -20324,28 +20572,44 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
                       agx_chip_isa_encoding(dev->dev.chip) != AGX_ISA_ENCODING_AGX2))))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
-   /* Compiled with custom-border or image-view minLod emulation that this GPU
-    * leaves out, or without emulation (carrying deferred twin NIR) that this
-    * GPU now needs: refuse it so the caller recompiles for the current mode
-    * and replaces the cache entry. Shaders without eligible texture ops have
-    * neither flag and stay cached across the transition. */
-   const bool border_emu =
-      p_atomic_read(&hk_device_physical(dev)->border_emulation) != 0;
-   if ((border_emulating && !border_emu) || (has_border_source && border_emu))
-      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+   /* Shaders compiled with custom-border or image-view minLod emulation that
+    * this GPU currently leaves out cannot be demoted, so refuse them. Shaders
+    * compiled without emulation (carrying deferred twin NIR) when this GPU now
+    * needs it are promoted eagerly below on the pipeline-creation thread and
+    * cached in the disk cache under their source key, so pre-warmed caches
+    * (border=0 / min_lod=0) neither miss on subsequent runs nor hitch draws.
+    * Shaders without eligible texture ops have neither flag and stay cached
+    * across every transition. */
+   bool promote_border = false;
+   bool promote_min_lod = false;
+   if (emu_mode == HK_DESER_EMU_PROMOTE) {
+      const bool border_emu =
+         p_atomic_read(&hk_device_physical(dev)->border_emulation) != 0;
+      if (border_emulating && !border_emu)
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      promote_border = has_border_source && border_emu;
 
-   const bool min_lod_emu =
-      p_atomic_read(&hk_device_physical(dev)->min_lod_emulation) != 0;
-   if ((min_lod_emulating && !min_lod_emu) ||
-       (has_min_lod_source && min_lod_emu))
-      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      const bool min_lod_emu =
+         p_atomic_read(&hk_device_physical(dev)->min_lod_emulation) != 0;
+      if (min_lod_emulating && !min_lod_emu)
+         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      promote_min_lod = has_min_lod_source && min_lod_emu;
+   }
 
    if (sparse_bda_guarded && !hk_sparse_bda_guarded(dev))
       return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
 
-   if (cache_candidate && (has_identity_copy4 || has_compute_pair || has_tensor_op ||
+   const bool need_promote = promote_border || promote_min_lod;
+   if (cache_candidate && (need_promote || has_identity_copy4 ||
+                           has_compute_pair || has_tensor_op ||
                            has_static_tests_variant))
       return VK_NOT_READY;
+
+   /* When promoting a deferred-twin blob, keep the temporary unpromoted shell
+    * on the default allocator and skip uploading its unpromoted variants. */
+   const VkAllocationCallbacks *const out_alloc = pAllocator;
+   if (need_promote)
+      pAllocator = NULL;
 
    const unsigned sample_variant_count = sample_variants
       ? (m5_sample_variants ? 4 : 3) : 0;
@@ -20430,9 +20694,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       const uint8_t marker = blob_read_uint8(blob);
       if (marker == HK_SERIALIZED_COMPILED ||
           marker == HK_SERIALIZED_ABSENT) {
-         result = hk_deserialize_shader(dev, blob, shader,
-                                        marker == HK_SERIALIZED_ABSENT,
-                                        cache_candidate);
+         result = hk_deserialize_shader_ex(dev, blob, shader,
+                                           marker == HK_SERIALIZED_ABSENT,
+                                           cache_candidate, need_promote);
          if (result == VK_SUCCESS && shader->compiled &&
              shader->info.agx3_combined_sampler_valid)
             obj->any_variant_combined_sampler = true;
@@ -20456,8 +20720,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    if (has_static_tests_variant) {
       struct hk_shader *main = &obj->variants[0];
-      VkResult result =
-         hk_deserialize_shader_alt(dev, blob, &main->static_tests_variant);
+      VkResult result = hk_deserialize_shader_alt(
+         dev, blob, need_promote, &main->static_tests_variant);
       if (result == VK_SUCCESS &&
           !hk_static_tests_variant_matches(main, main->static_tests_variant))
          result = vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
@@ -20469,7 +20733,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    if (has_identity_copy4) {
       VkResult result = hk_deserialize_shader_alt(
-         dev, blob, &obj->identity_copy4);
+         dev, blob, need_promote, &obj->identity_copy4);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
@@ -20479,7 +20743,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    if (has_fadd_dual) {
       struct hk_shader *fadd_dual = NULL;
       VkResult result = hk_deserialize_shader_alt(
-         dev, blob, &fadd_dual);
+         dev, blob, need_promote, &fadd_dual);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
@@ -20496,7 +20760,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    if (has_im2col_vec4) {
       VkResult result = hk_deserialize_shader_alt(
-         dev, blob, &obj->im2col_vec4);
+         dev, blob, need_promote, &obj->im2col_vec4);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
@@ -20505,7 +20769,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    if (has_depthwise_vec4) {
       VkResult result = hk_deserialize_shader_alt(
-         dev, blob, &obj->depthwise_vec4);
+         dev, blob, need_promote, &obj->depthwise_vec4);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
@@ -20514,7 +20778,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    if (has_gemm_cmat16) {
       VkResult result = hk_deserialize_shader_alt(
-         dev, blob, &obj->gemm_cmat16);
+         dev, blob, need_promote, &obj->gemm_cmat16);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
@@ -20523,7 +20787,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    if (has_gemm_cmat32) {
       VkResult result = hk_deserialize_shader_alt(
-         dev, blob, &obj->gemm_cmat32);
+         dev, blob, need_promote, &obj->gemm_cmat32);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
@@ -20532,7 +20796,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    if (has_gemm_cmat64) {
       VkResult result = hk_deserialize_shader_alt(
-         dev, blob, &obj->gemm_cmat64);
+         dev, blob, need_promote, &obj->gemm_cmat64);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
@@ -20541,7 +20805,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    if (has_tensor_op) {
       VkResult result = hk_deserialize_shader_alt(
-         dev, blob, &obj->tensor_op_primary);
+         dev, blob, need_promote, &obj->tensor_op_primary);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
@@ -20550,7 +20814,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    if (has_tensor_op_alt) {
       VkResult result = hk_deserialize_shader_alt(
-         dev, blob, &obj->tensor_op_secondary);
+         dev, blob, need_promote, &obj->tensor_op_secondary);
       if (result != VK_SUCCESS) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return result;
@@ -20660,7 +20924,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
       }
       VkResult bs_res =
-         hk_deserialize_shader(dev, blob, &bs->shader, false, cache_candidate);
+         hk_deserialize_shader_ex(dev, blob, &bs->shader, false,
+                                  cache_candidate, need_promote);
       if (bs_res != VK_SUCCESS) {
          hk_shader_destroy(dev, &bs->shader, true);
          free(bs);
@@ -20683,7 +20948,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
       }
       VkResult s2d_res =
-         hk_deserialize_shader(dev, blob, &s2d->shader, false, cache_candidate);
+         hk_deserialize_shader_ex(dev, blob, &s2d->shader, false,
+                                  cache_candidate, need_promote);
       if (s2d_res != VK_SUCCESS) {
          hk_shader_destroy(dev, &s2d->shader, true);
          free(s2d);
@@ -20702,8 +20968,9 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
             hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          }
-         s2d_res = hk_deserialize_shader(
-            dev, blob, s2d->sobel_nms->variants[0].shader, false, cache_candidate);
+         s2d_res = hk_deserialize_shader_ex(
+            dev, blob, s2d->sobel_nms->variants[0].shader, false,
+            cache_candidate, need_promote);
          if (s2d_res != VK_SUCCESS) {
             hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
             return s2d_res;
@@ -20724,7 +20991,8 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
       }
       VkResult co_res =
-         hk_deserialize_shader(dev, blob, &co->shader, false, cache_candidate);
+         hk_deserialize_shader_ex(dev, blob, &co->shader, false,
+                                  cache_candidate, need_promote);
       if (co_res != VK_SUCCESS) {
          hk_shader_destroy(dev, &co->shader, true);
          free(co);
@@ -20798,6 +21066,26 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
          shader->preamble_nir_size = pre_size;
       }
    }
+   if (need_promote) {
+      if (blob->overrun) {
+         hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
+         return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+      }
+      const enum hk_twin_kind twin_kind =
+         promote_min_lod ? HK_TWIN_MIN_LOD : HK_TWIN_BORDER;
+      const struct hk_border_source *src =
+         promote_min_lod ? obj->min_lod_source : obj->border_source;
+      const bool keep_border_emu = promote_border || obj->border_emulating;
+      struct hk_api_shader *promoted = NULL;
+      VkResult promote_res = hk_get_or_compile_emulation_twin(
+         dev, obj, src, twin_kind, keep_border_emu, out_alloc, &promoted);
+      hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
+      if (promote_res != VK_SUCCESS)
+         return promote_res;
+      *shader_out = &promoted->vk;
+      return VK_SUCCESS;
+   }
+
    VkResult result = hk_shader_prepare_device_for_stage(dev, stage);
    if (result != VK_SUCCESS) {
       hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
@@ -20831,6 +21119,29 @@ hk_border_source_clone(const struct hk_border_source *from)
    return src;
 }
 
+static bool
+hk_api_shader_matches_emulation(const struct hk_device *dev,
+                                const struct hk_api_shader *obj)
+{
+   const struct hk_physical_device *pdev =
+      container_of(dev->vk.physical, struct hk_physical_device, vk);
+   const bool border_emu = p_atomic_read(&pdev->border_emulation) != 0;
+   if ((obj->border_emulating && !border_emu) ||
+       (obj->border_source && border_emu))
+      return false;
+
+   const bool min_lod_emu = p_atomic_read(&pdev->min_lod_emulation) != 0;
+   if ((obj->min_lod_emulating && !min_lod_emu) ||
+       (obj->min_lod_source && min_lod_emu))
+      return false;
+
+   if (obj->sparse_bda_guarded &&
+       p_atomic_read(&pdev->sparse_bda_residency) == 0)
+      return false;
+
+   return true;
+}
+
 static struct hk_shader_binary_cache_entry *
 hk_shader_binary_cache_find_locked(struct hk_device *dev,
                                    const void *binary, size_t binary_size,
@@ -20845,7 +21156,8 @@ hk_shader_binary_cache_find_locked(struct hk_device *dev,
       if (entry->binary_hash == binary_hash &&
           entry->binary_version == binary_version &&
           entry->binary_size == binary_size &&
-          memcmp(entry->binary, binary, binary_size) == 0)
+          memcmp(entry->binary, binary, binary_size) == 0 &&
+          hk_api_shader_matches_emulation(dev, entry->shader))
          return entry;
    }
 
@@ -21182,7 +21494,8 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
     * their locked recheck when a slot was available at this first lookup. */
    if (!entry && !cache_has_room)
       return hk_deserialize_api_shader_impl(
-         vk_dev, blob, binary_version, pAllocator, false, shader_out);
+         vk_dev, blob, binary_version, pAllocator, false,
+         HK_DESER_EMU_PROMOTE, shader_out);
 
    VkResult result;
    if (entry) {
@@ -21192,14 +21505,16 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       struct blob_reader template_blob = *blob;
       struct vk_shader *template_vk = NULL;
       result = hk_deserialize_api_shader_impl(
-         vk_dev, &template_blob, binary_version, NULL, true, &template_vk);
+         vk_dev, &template_blob, binary_version, NULL, true,
+         HK_DESER_EMU_PROMOTE, &template_vk);
 
       if (result == VK_NOT_READY) {
          /* The probe released its partial CPU-only object. Re-read the
           * original blob with the final allocator, including the explicit
           * device callbacks used by pipeline-cache imports. */
          return hk_deserialize_api_shader_impl(
-            vk_dev, blob, binary_version, pAllocator, false, shader_out);
+            vk_dev, blob, binary_version, pAllocator, false,
+            HK_DESER_EMU_PROMOTE, shader_out);
       }
 
       struct hk_api_shader *template_obj = result == VK_SUCCESS
@@ -21256,12 +21571,14 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
             if (template_obj)
                hk_api_shader_destroy(vk_dev, &template_obj->vk, NULL);
             result = hk_deserialize_api_shader_impl(
-               vk_dev, blob, binary_version, pAllocator, false, shader_out);
+               vk_dev, blob, binary_version, pAllocator, false,
+               HK_DESER_EMU_PROMOTE, shader_out);
          }
       } else if (result == VK_SUCCESS) {
          hk_api_shader_destroy(vk_dev, template_vk, NULL);
          result = hk_deserialize_api_shader_impl(
-            vk_dev, blob, binary_version, pAllocator, false, shader_out);
+            vk_dev, blob, binary_version, pAllocator, false,
+            HK_DESER_EMU_PROMOTE, shader_out);
       }
    }
 
@@ -21949,6 +22266,75 @@ hk_log_refused_graphics_pipeline(const VkGraphicsPipelineCreateInfo *info,
    }
 }
 
+static void
+hk_prelink_promoted_graphics_pipeline(struct hk_device *dev,
+                                      const VkGraphicsPipelineCreateInfo *info,
+                                      VkPipeline pipeline_handle)
+{
+   if (!agx_chip_native_or_m5(dev->dev.chip) ||
+       pipeline_handle == VK_NULL_HANDLE)
+      return;
+
+   VK_FROM_HANDLE(vk_pipeline, pipeline, pipeline_handle);
+   struct vk_shader *vk_vs =
+      vk_pipeline_get_shader(pipeline, MESA_SHADER_VERTEX);
+   struct vk_shader *vk_tes =
+      vk_pipeline_get_shader(pipeline, MESA_SHADER_TESS_EVAL);
+   struct vk_shader *vk_gs =
+      vk_pipeline_get_shader(pipeline, MESA_SHADER_GEOMETRY);
+   struct vk_shader *vk_fs =
+      vk_pipeline_get_shader(pipeline, MESA_SHADER_FRAGMENT);
+   struct vk_shader *vk_task =
+      vk_pipeline_get_shader(pipeline, MESA_SHADER_TASK);
+   struct vk_shader *vk_mesh =
+      vk_pipeline_get_shader(pipeline, MESA_SHADER_MESH);
+
+   struct hk_api_shader *vs =
+      vk_vs ? container_of(vk_vs, struct hk_api_shader, vk) : NULL;
+   struct hk_api_shader *tes =
+      vk_tes ? container_of(vk_tes, struct hk_api_shader, vk) : NULL;
+   struct hk_api_shader *gs =
+      vk_gs ? container_of(vk_gs, struct hk_api_shader, vk) : NULL;
+   struct hk_api_shader *fs =
+      vk_fs ? container_of(vk_fs, struct hk_api_shader, vk) : NULL;
+
+   const bool need_vs = vs && p_atomic_read(&vs->prelink_pending);
+   const bool need_fs = fs && p_atomic_read(&fs->prelink_pending);
+   if (!need_vs && !need_fs)
+      return;
+
+   if ((vk_graphics_pipeline_create_flags(info) &
+        VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
+       vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR))
+      return;
+
+   const bool prelink_vs = need_vs && p_atomic_xchg(&vs->prelink_pending, 0);
+   const bool prelink_fs = need_fs && p_atomic_xchg(&fs->prelink_pending, 0);
+   if (!prelink_vs && !prelink_fs)
+      return;
+
+   struct vk_graphics_pipeline_all_state all_state;
+   struct vk_graphics_pipeline_state state = {0};
+   if (vk_graphics_pipeline_state_fill(&dev->vk, &state, info, NULL, NULL, 0,
+                                       &all_state, NULL, 0, NULL) != VK_SUCCESS)
+      return;
+
+   if (prelink_vs) {
+      const bool pre_raster_after_vs = tes || gs;
+      hk_prelink_vertex(dev, vs, fs, &state, !pre_raster_after_vs,
+                        pre_raster_after_vs);
+   }
+   if (prelink_fs) {
+      const struct hk_shader *hw_vs = NULL;
+      if (vs && !vk_task && !vk_mesh) {
+         hw_vs = gs    ? &gs->variants[HK_GS_VARIANT_RAST]
+                 : tes ? &tes->variants[HK_VS_VARIANT_HW]
+                       : &vs->variants[HK_VS_VARIANT_HW];
+      }
+      hk_prelink_pipeline_fragment(dev, hw_vs, fs, &state);
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
                            uint32_t createInfoCount,
@@ -21956,9 +22342,15 @@ hk_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
                            const VkAllocationCallbacks *pAllocator,
                            VkPipeline *pPipelines)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
    VkResult result = vk_common_CreateGraphicsPipelines(
       device, pipelineCache, createInfoCount, pCreateInfos, pAllocator,
       pPipelines);
+
+   /* Prelink any freshly promoted emulation twins on this pipeline-creation
+    * thread so G17P/M5 inline-blend programs do not compile on the draw path. */
+   for (uint32_t i = 0; i < createInfoCount; ++i)
+      hk_prelink_promoted_graphics_pipeline(dev, &pCreateInfos[i], pPipelines[i]);
 
    /* VK_PIPELINE_COMPILE_REQUIRED is the answer the application asked for
     * with VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT, not a
