@@ -4999,6 +4999,43 @@ agx_remat_high_pressure_chains(agx_context *ctx)
    const signed hw_budget = (signed)agx3_register_budget(ctx);
    const bool optional_sampled_cap =
       spill_budget < hw_budget && !(ctx->out && ctx->out->uses_ray_traversal);
+
+   bool progress = false;
+   const bool agx3_compute_trial_elig =
+      ilp_m5_compute(ctx) ||
+      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble);
+   const bool compute_trial = ctx->compute_split_remat && agx3_compute_trial_elig;
+
+   if (compute_trial) {
+      const unsigned pre_alloc = ctx->alloc;
+      agx_instr **pre_def_instr = calloc(pre_alloc, sizeof(*pre_def_instr));
+      agx_block **pre_def_block = calloc(pre_alloc, sizeof(*pre_def_block));
+      uint32_t *pre_use_count = calloc(pre_alloc, sizeof(*pre_use_count));
+      if (pre_def_instr && pre_def_block && pre_use_count) {
+         agx_foreach_block(ctx, block) {
+            agx_foreach_instr_in_block(block, I) {
+               agx_foreach_ssa_dest(I, d) {
+                  const unsigned v = I->dest[d].value;
+                  pre_def_instr[v] = I;
+                  pre_def_block[v] = block;
+               }
+               agx_foreach_ssa_src(I, i)
+                  pre_use_count[I->src[i].value]++;
+            }
+         }
+         agx_foreach_block(ctx, block) {
+            agx_foreach_instr_in_block(block, I)
+               progress |= remat_extract_pair(ctx, I, block, pre_def_instr,
+                                              pre_def_block, pre_use_count,
+                                              pre_alloc);
+         }
+      }
+      free(pre_def_instr);
+      free(pre_def_block);
+      free(pre_use_count);
+   }
+
    agx_compute_liveness(ctx);
 
    const unsigned orig_alloc = ctx->alloc;
@@ -5023,7 +5060,7 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       free(locked_as_root);
       free(live);
       free(pinned_out);
-      return false;
+      return progress;
    }
 
    agx_foreach_block(ctx, block) {
@@ -5034,31 +5071,6 @@ agx_remat_high_pressure_chains(agx_context *ctx)
             def_instr[v] = I;
             def_block[v] = block;
          }
-      }
-   }
-
-   bool progress = false;
-   const bool agx3_compute_trial_elig =
-      ilp_m5_compute(ctx) ||
-      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble);
-   const bool compute_trial = ctx->compute_split_remat && agx3_compute_trial_elig;
-
-   if (compute_trial) {
-      agx_foreach_instr_global(ctx, I) {
-         agx_foreach_ssa_src(I, i)
-            use_count[I->src[i].value]++;
-      }
-
-      agx_foreach_block(ctx, block) {
-         agx_foreach_instr_in_block(block, I)
-            progress |= remat_extract_pair(ctx, I, block, def_instr, def_block,
-                                           use_count, orig_alloc);
-      }
-      if (progress) {
-         agx_compute_liveness(ctx);
-         /* The original live-range analysis does not cover new SSA names. */
-         goto out;
       }
    }
 
@@ -5893,7 +5905,6 @@ agx_remat_high_pressure_chains(agx_context *ctx)
          I->src[s].kill = false;
    }
 
-out:
    free(size16);
    free(def_instr);
    free(def_block);
