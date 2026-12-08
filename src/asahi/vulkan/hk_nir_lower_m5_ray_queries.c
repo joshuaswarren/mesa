@@ -1158,7 +1158,7 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
                    s3_base);
       m5_scs_store(b, nir_vec4(b, nir_channel(b, origin, 2), nir_channel(b, dir_hw, 2),
                                hk_m5_rt_admit_tmax(b, tmax_hw),
-                               hk_m5_rt_callback_control(b, cull_mask, dir_hw)),
+                               hk_m5_rt_callback_control(b, s10_flags, cull_mask, dir_hw)),
                    nir_iadd_imm(b, s3_base, 16));
       m5_scs_store(b, nir_imm_ivec4(b, 0, 0, 0, 0), nir_iadd_imm(b, s3_base, 48));
 

@@ -294,8 +294,9 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    nir_def *leaf_lo =
       rt_scs_load(&b, 1, nir_iadd(&b, nir_iadd_imm(&b, s1_base, 0x40),
                                   nir_ishl_imm(&b, slane, 2)));
-   nir_def *leaf_hi = nir_iand_imm(
-      &b, rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4)), 0xffffu);
+   nir_def *s1_c4 = rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4));
+   nir_def *leaf_hi = nir_iand_imm(&b, s1_c4, 0xffffu);
+   nir_def *force_suspend = nir_ine_imm(&b, nir_ushr_imm(&b, s1_c4, 16), 0);
    nir_def *leaf_va = nir_pack_64_2x32_split(&b, leaf_lo, leaf_hi);
 
    nir_def *hdr = rt_scs_load(&b, 4, nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_FLAGS_B));
@@ -318,6 +319,8 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    nir_variable *op_prim_v = nir_local_variable_create(b.impl, glsl_uint_type(), "op_prim");
    nir_variable *op_ff_v = nir_local_variable_create(b.impl, glsl_uint_type(), "op_ff");
    nir_variable *geom_v = nir_local_variable_create(b.impl, glsl_uint_type(), "geom");
+   nir_variable *inst_w_v =
+      nir_local_variable_create(b.impl, glsl_vector_type(GLSL_TYPE_UINT, 2), "inst_w");
    nir_variable *na_cnt_v = nir_local_variable_create(b.impl, glsl_uint_type(), "na_cnt");
 
    nir_store_var(&b, has_op_v, nir_imm_false(&b), 1);
@@ -327,22 +330,28 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    nir_store_var(&b, op_prim_v, nir_undef(&b, 1, 32), 1);
    nir_store_var(&b, op_ff_v, nir_undef(&b, 1, 32), 1);
    nir_store_var(&b, geom_v, nir_undef(&b, 1, 32), 1);
+   nir_store_var(&b, inst_w_v, nir_imm_ivec2(&b, 0, 0), 3);
    nir_store_var(&b, na_cnt_v, nir_imm_int(&b, 0), 1);
+
+   const enum gl_access_qualifier ro_access =
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
 
    nir_push_if(&b, nir_iand(&b, nir_inot(&b, skip_ray), nir_ine_imm(&b, leaf_va, 0)));
    {
-      nir_def *q0 = nir_load_global(&b, 4, 32, leaf_va, .align_mul = 16);
+      nir_def *q0 = nir_load_global(&b, 4, 32, leaf_va, .align_mul = 16,
+                                    .access = ro_access);
       nir_def *d0 = nir_channel(&b, q0, 0);
 
-      nir_def *inst_va =
-         nir_pack_64_2x32(&b, rt_scs_load(&b, 2, rt_s6_base(&b, tid, rt)));
+      nir_def *inst_w = rt_scs_load(&b, 2, rt_s6_base(&b, tid, rt));
+      nir_store_var(&b, inst_w_v, inst_w, 3);
+      nir_def *inst_va = nir_pack_64_2x32(&b, inst_w);
       nir_def *zero_iflags = nir_imm_int(&b, 0);
       nir_def *iflags = zero_iflags;
       nir_push_if(&b, nir_ine_imm(&b, inst_va, 0));
       {
          iflags = nir_load_global(&b, 1, 32,
                                   nir_iadd_imm(&b, inst_va, M5_INST_FLAGS_B),
-                                  .align_mul = 4);
+                                  .align_mul = 4, .access = ro_access);
       }
       nir_pop_if(&b, NULL);
       iflags = nir_if_phi(&b, iflags, zero_iflags);
@@ -361,7 +370,7 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
             d[c] = nir_channel(&b, q0, c);
          for (unsigned q = 1; q < 4; ++q) {
             nir_def *v = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, leaf_va, 16 * q),
-                                         .align_mul = 16);
+                                         .align_mul = 16, .access = ro_access);
             for (unsigned c = 0; c < 4; ++c)
                d[4 * q + c] = nir_channel(&b, v, c);
          }
@@ -407,7 +416,6 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
          nir_def *sv0 = rt_shear_vertex(&b, v0, org, kx, ky, kz, sx, sy, sz);
          nir_def *sv1 = rt_shear_vertex(&b, v1, org, kx, ky, kz, sx, sy, sz);
          nir_def *sv2 = rt_shear_vertex(&b, v2, org, kx, ky, kz, sx, sy, sz);
-         nir_def *sv3 = rt_shear_vertex(&b, v3, org, kx, ky, kz, sx, sy, sz);
 
          nir_def *cull_back =
             nir_test_mask(&b, ray_flags, SpvRayFlagsCullBackFacingTrianglesKHRMask);
@@ -420,8 +428,12 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
          nir_def *has_b = nir_ine(&b, word_a, word_b);
 
          for (unsigned tri_i = 0; tri_i < 2; ++tri_i) {
-            if (tri_i == 1)
-               nir_push_if(&b, has_b);
+            nir_def *sv3 = NULL;
+            if (tri_i == 1) {
+               nir_def *skip_b = nir_iand(&b, term_first, nir_load_var(&b, has_op_v));
+               nir_push_if(&b, nir_iand(&b, has_b, nir_inot(&b, skip_b)));
+               sv3 = rt_shear_vertex(&b, v3, org, kx, ky, kz, sx, sy, sz);
+            }
 
             nir_def *sa = tri_i == 0 ? sv0 : sv2;
             nir_def *sb = sv1;
@@ -490,7 +502,6 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
                                      nir_vec4(&b, t, nir_channel(&b, bary, 0),
                                               nir_channel(&b, bary, 1), prim),
                                      c_at);
-                        nir_def *inst_w = rt_scs_load(&b, 2, rt_s6_base(&b, tid, rt));
                         rt_scs_store(&b,
                                      nir_vec4(&b, geom, ff_u,
                                               nir_channel(&b, inst_w, 0),
@@ -513,10 +524,6 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    }
    nir_pop_if(&b, NULL);
 
-   /* Read force_suspend after intersection, strictly before return_token writes. */
-   nir_def *force_suspend = nir_ine_imm(
-      &b, nir_ushr_imm(&b, rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4)), 16), 0);
-
    nir_def *has_op = nir_load_var(&b, has_op_v);
    nir_def *op_t = nir_load_var(&b, op_t_v);
    nir_def *na_cnt = nir_load_var(&b, na_cnt_v);
@@ -530,7 +537,7 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
 
    nir_push_if(&b, has_op);
    {
-      nir_def *inst_w = rt_scs_load(&b, 2, rt_s6_base(&b, tid, rt));
+      nir_def *inst_w = nir_load_var(&b, inst_w_v);
       rt_scs_store(&b,
                    nir_vec4(&b, op_t, nir_load_var(&b, op_u_v),
                             nir_load_var(&b, op_v_v),
@@ -599,8 +606,9 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
    nir_def *leaf_lo =
       rt_scs_load(&b, 1, nir_iadd(&b, nir_iadd_imm(&b, s1_base, 0x40),
                                   nir_ishl_imm(&b, slane, 2)));
-   nir_def *leaf_hi = nir_iand_imm(
-      &b, rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4)), 0xffffu);
+   nir_def *s1_c4 = rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4));
+   nir_def *leaf_hi = nir_iand_imm(&b, s1_c4, 0xffffu);
+   nir_def *force_suspend = nir_ine_imm(&b, nir_ushr_imm(&b, s1_c4, 16), 0);
    nir_def *leaf_va = nir_pack_64_2x32_split(&b, leaf_lo, leaf_hi);
 
    nir_def *hdr = rt_scs_load(&b, 4, nir_iadd_imm(&b, s10_base, HK_M5_RT_S10_FLAGS_B));
@@ -619,12 +627,15 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
    nir_variable *hit_v = nir_local_variable_create(b.impl, glsl_bool_type(), "hit");
    nir_store_var(&b, hit_v, nir_imm_false(&b), 1);
 
+   const enum gl_access_qualifier ro_access =
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+
    nir_push_if(&b, nir_iand(&b, nir_inot(&b, skip_ray), nir_ine_imm(&b, leaf_va, 0)));
    {
       nir_def *d[12];
       for (unsigned q = 0; q < 3; ++q) {
          nir_def *v = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, leaf_va, 16 * q),
-                                      .align_mul = 16);
+                                      .align_mul = 16, .access = ro_access);
          for (unsigned c = 0; c < 4; ++c)
             d[4 * q + c] = nir_channel(&b, v, c);
       }
@@ -640,7 +651,7 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
       {
          iflags = nir_load_global(&b, 1, 32,
                                   nir_iadd_imm(&b, inst_va, M5_INST_FLAGS_B),
-                                  .align_mul = 4);
+                                  .align_mul = 4, .access = ro_access);
       }
       nir_pop_if(&b, NULL);
       iflags = nir_if_phi(&b, iflags, zero_iflags);
@@ -714,10 +725,6 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
       nir_pop_if(&b, NULL);
    }
    nir_pop_if(&b, NULL);
-
-   /* Read force_suspend after intersection, strictly before return_token writes. */
-   nir_def *force_suspend = nir_ine_imm(
-      &b, nir_ushr_imm(&b, rt_scs_load(&b, 1, nir_iadd_imm(&b, s1_base, 0xc4)), 16), 0);
 
    nir_def *hit = nir_load_var(&b, hit_v);
    nir_def *total = nir_iadd(&b, old_cnt, nir_b2i32(&b, hit));

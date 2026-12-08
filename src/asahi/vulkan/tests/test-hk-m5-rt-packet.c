@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "hk_nir_m5_rt_packet.h"
+#include "compiler/spirv/spirv.h"
 
 static const nir_shader_compiler_options options = {
    .lower_fdiv = true,
@@ -82,25 +83,45 @@ main(void)
    EXPECT(fold(hk_m5_rt_admit_tmax(&b, nir_imm_float(&b, INFINITY))), fbits(INFINITY));
 
    /* Callback control word: always sets FORCE_CALLBACK and COMMIT_OPAQUE,
-    * shear axes (swapped on negative major component), and low 8 bits of
-    * cull_mask. */
+    * shear axes (swapped on negative major component), mutually-exclusive
+    * facing cull (bits 8..9), and low 8 bits of cull_mask. */
    const uint32_t cb_base =
       HK_M5_RT_CTRL_FORCE_CALLBACK | HK_M5_RT_CTRL_COMMIT_OPAQUE;
    /* +Z major: kx = 0 (x), ky = 1 (y). */
-   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0xff), v3(0, 0, 1))),
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 0xff), v3(0, 0, 1))),
           cb_base | (0u << 2) | (1u << 4) | (0xffu << 18));
    /* -Z major: shear axes swap -> kx = 1 (y), ky = 0 (x). */
-   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0xff), v3(0, 0, -1))),
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 0xff), v3(0, 0, -1))),
           cb_base | (1u << 2) | (0u << 4) | (0xffu << 18));
    /* +X major: kx = 1 (y), ky = 2 (z); only low 8 bits of cull_mask kept. */
-   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0x1f0), v3(2, 1, 0))),
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 0x1f0), v3(2, 1, 0))),
           cb_base | (1u << 2) | (2u << 4) | (0xf0u << 18));
    /* -Y major: kx = 0 (x), ky = 2 (z). */
-   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 1), v3(0, -3, 1))),
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 1), v3(0, -3, 1))),
           cb_base | (0u << 2) | (2u << 4) | (1u << 18));
    /* +Y major: kx = 2 (z), ky = 0 (x). */
-   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0x5a), v3(0, 3, 1))),
+   EXPECT(fold(hk_m5_rt_callback_control(&b, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 0x5a), v3(0, 3, 1))),
           cb_base | (2u << 2) | (0u << 4) | (0x5au << 18));
+   /* Facing cull flags: back -> 1, front -> 2, both -> 0 (software fallback). */
+   EXPECT(fold(hk_m5_rt_callback_control(
+             &b, nir_imm_int(&b, SpvRayFlagsCullBackFacingTrianglesKHRMask),
+             nir_imm_int(&b, 0xff), v3(0, 0, 1))),
+          cb_base | (0u << 2) | (1u << 4) | (1u << 8) | (0xffu << 18));
+   EXPECT(fold(hk_m5_rt_callback_control(
+             &b, nir_imm_int(&b, SpvRayFlagsCullFrontFacingTrianglesKHRMask),
+             nir_imm_int(&b, 0xff), v3(0, 0, 1))),
+          cb_base | (0u << 2) | (1u << 4) | (2u << 8) | (0xffu << 18));
+   EXPECT(fold(hk_m5_rt_callback_control(
+             &b,
+             nir_imm_int(&b, SpvRayFlagsCullBackFacingTrianglesKHRMask |
+                             SpvRayFlagsCullFrontFacingTrianglesKHRMask),
+             nir_imm_int(&b, 0xff), v3(0, 0, 1))),
+          cb_base | (0u << 2) | (1u << 4) | (0xffu << 18));
 
    /* Bound encoding rounds up. */
    EXPECT(fold(hk_m5_rt_encode_bound(&b, nir_imm_int(&b, 0x3a800000))), 0x1d40);

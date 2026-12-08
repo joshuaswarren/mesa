@@ -46,16 +46,23 @@ shear_axes(nir_builder *b, nir_def *direction, nir_def **kx, nir_def **ky,
 }
 
 nir_def *
-hk_m5_rt_callback_control(nir_builder *b, nir_def *cull_mask,
+hk_m5_rt_callback_control(nir_builder *b, nir_def *flags, nir_def *cull_mask,
                           nir_def *direction)
 {
    nir_def *kx, *ky, *kz;
    shear_axes(b, direction, &kx, &ky, &kz);
 
+   /* Vulkan CullBackFacingTriangles (bit 4) and CullFrontFacingTriangles
+    * (bit 5) map directly to hardware facing cull bits 8..9 (1 = back,
+    * 2 = front). Leave hardware cull off if both bits are set (3). */
+   nir_def *cull = nir_ubitfield_extract_imm(b, flags, 4, 2);
+   cull = nir_bcsel(b, nir_ieq_imm(b, cull, 3), nir_imm_int(b, 0), cull);
+
    nir_def *w = nir_imm_int(b, HK_M5_RT_CTRL_FORCE_CALLBACK |
                                HK_M5_RT_CTRL_COMMIT_OPAQUE);
    w = nir_ior(b, w, nir_ishl_imm(b, kx, HK_M5_RT_CTRL_KX_SHIFT));
    w = nir_ior(b, w, nir_ishl_imm(b, ky, HK_M5_RT_CTRL_KY_SHIFT));
+   w = nir_ior(b, w, nir_ishl_imm(b, cull, HK_M5_RT_CTRL_CULL_SHIFT));
    w = nir_ior(b, w, nir_ishl_imm(b, nir_iand_imm(b, cull_mask, 0xff),
                                   HK_M5_RT_CTRL_MASK_SHIFT));
    return w;
