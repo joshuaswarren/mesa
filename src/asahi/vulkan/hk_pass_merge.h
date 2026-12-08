@@ -308,7 +308,8 @@ hk_pass_merge_slot_continues(const struct hk_pass_merge_att_desc *next,
       if (next->layout != prev->layout)
          return "layout";
    }
-   if (next->load_op != VK_ATTACHMENT_LOAD_OP_LOAD)
+   if (next->load_op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+       next->load_op != VK_ATTACHMENT_LOAD_OP_DONT_CARE)
       return "load op";
 
    const bool store_keep =
@@ -426,7 +427,8 @@ hk_pass_merge_eval_subset(enum agx_chip chip,
  * whether attachment-only layouts exclude all descriptor reads. */
 static inline const char *
 hk_pass_merge_ordered_slot_refusal(const struct hk_pass_merge_att_desc *prev,
-                                   const struct hk_pass_merge_att_desc *next)
+                                   const struct hk_pass_merge_att_desc *next,
+                                   bool att_available)
 {
    if (!prev || !prev->iview)
       return NULL;
@@ -442,7 +444,7 @@ hk_pass_merge_ordered_slot_refusal(const struct hk_pass_merge_att_desc *prev,
       return "feedback loop layout";
    if (prev->flags & VK_RENDERING_ATTACHMENT_INPUT_ATTACHMENT_FEEDBACK_BIT_KHR)
       return "input attachment feedback";
-   if (prev->aliasable)
+   if (att_available && prev->aliasable)
       return "aliasable image";
    return NULL;
 }
@@ -470,18 +472,21 @@ hk_pass_merge_resident_excludes_descriptors(
 static inline const char *
 hk_pass_merge_ordered_subset_refusal(
    enum agx_chip chip, const struct hk_pass_merge_pass_desc *prev,
-   const struct hk_pass_merge_pass_desc *next, bool descriptor_set_bound,
-   bool descriptor_buffer_bound, bool *layout_proof_out)
+   const struct hk_pass_merge_pass_desc *next, bool att_available,
+   bool descriptor_set_bound, bool descriptor_buffer_bound,
+   bool *layout_proof_out)
 {
-   const char *why = hk_pass_merge_ordered_slot_refusal(&prev->depth,
-                                                        &next->depth);
+   const char *why = hk_pass_merge_ordered_slot_refusal(
+      &prev->depth, &next->depth, att_available);
    if (!why)
-      why = hk_pass_merge_ordered_slot_refusal(&prev->stencil, &next->stencil);
+      why = hk_pass_merge_ordered_slot_refusal(&prev->stencil, &next->stencil,
+                                               att_available);
    static const struct hk_pass_merge_att_desc empty_att = {0};
    for (uint32_t i = 0; !why && i < prev->color_count; ++i) {
       const struct hk_pass_merge_att_desc *n =
          i < next->color_count ? &next->color[i] : &empty_att;
-      why = hk_pass_merge_ordered_slot_refusal(&prev->color[i], n);
+      why = hk_pass_merge_ordered_slot_refusal(&prev->color[i], n,
+                                               att_available);
    }
    if (why)
       return why;
@@ -490,7 +495,7 @@ hk_pass_merge_ordered_subset_refusal(
       hk_pass_merge_resident_excludes_descriptors(chip, prev);
    if (layout_proof_out)
       *layout_proof_out = layout_proof;
-   if (!layout_proof) {
+   if (att_available && !layout_proof) {
       if (descriptor_buffer_bound)
          return "descriptor buffer bound";
       if (descriptor_set_bound)

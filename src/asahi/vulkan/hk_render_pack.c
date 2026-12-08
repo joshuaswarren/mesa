@@ -389,8 +389,8 @@ hk_render_pack_run_start(struct hk_render_pack_run_state *run,
    *run = (struct hk_render_pack_run_state){
       .ordered = cs->m5_ordered,
       .non_local_src = cs->m5_non_local_src,
-      .att_available = cs->m5_ordered || cs->m5_att_available,
-      .att_visible = cs->m5_ordered,
+      .att_available = cs->m5_att_available,
+      .att_visible = cs->m5_ordered && cs->m5_att_available,
       .writes_memory = cs->m5_shader_writes_memory,
       .unsafe = cs->render_pack_unsafe,
       .pushed_attachment =

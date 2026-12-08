@@ -5171,7 +5171,8 @@ hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd,
                       const struct hk_pass_merge_pass_desc *prev_desc,
                       const struct hk_pass_merge_pass_desc *next_desc,
                       const struct hk_rendering_state *prev,
-                      const struct hk_cs *cs, bool *layout_proof_out)
+                      const struct hk_cs *cs, bool att_available,
+                      bool *layout_proof_out)
 {
    const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
 
@@ -5192,12 +5193,12 @@ hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd,
 
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
    const char *why = hk_pass_merge_ordered_subset_refusal(
-      chip, prev_desc, next_desc, set_bound, desc->buffer_active != 0,
-      layout_proof_out);
+      chip, prev_desc, next_desc, att_available, set_bound,
+      desc->buffer_active != 0, layout_proof_out);
    if (why)
       return why;
 
-   if (cmd->m5_pushed_images) {
+   if (att_available && cmd->m5_pushed_images) {
       set_foreach(cmd->m5_pushed_images, entry) {
          if (hk_m5_image_is_attachment(prev, entry->key))
             return "attachment pushed as a descriptor";
@@ -5367,7 +5368,7 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
       why = any_resolve
                ? "resolve"
                : hk_m5_ordered_refusal(cmd, &prev_desc, &next_desc, prev, cs,
-                                       &layout_proof);
+                                       att_available, &layout_proof);
       if (why) {
          hk_frame_anatomy_note(dev, "pass-merge end: ordered, %s", why);
          return false;
@@ -6229,7 +6230,7 @@ hk_render_pack_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    e->tail_dep = cs->m5_ordered ? HK_M5_MERGE_DEP_ORDERED
                                 : HK_M5_MERGE_DEP_LOCAL;
    e->tail_non_local_src = cs->m5_non_local_src;
-   e->tail_att_available = cs->m5_ordered || cs->m5_att_available;
+   e->tail_att_available = cs->m5_att_available;
    e->tail_att_not_visible = false;
    e->tail_stream = cs;
    e->tail_seq = cs->sync.seq;
