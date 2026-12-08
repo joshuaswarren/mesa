@@ -2059,7 +2059,8 @@ hk_agx3_shader_uses_images_for_cdm(const struct hk_cmd_buffer *cmd,
    return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
           s->info.reads_images || s->b.info.texture_state_count != 0 ||
           s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
-          s->b.info.uses_txf || (linked && linked->b.uses_txf);
+          s->b.info.uses_txf || s->b.info.uses_ray_traversal ||
+          (linked && linked->b.uses_txf);
 }
 
 void
