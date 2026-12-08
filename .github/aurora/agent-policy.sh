@@ -232,7 +232,7 @@ pr)
 	log "PR head is clean"
 	;;
 *)
-	log "usage: $0 push <branch> | sweep | pr <ref>"
+	log "usage: $0 push <branch> | sweep | pr <ref-or-sha>"
 	exit 2
 	;;
 esac

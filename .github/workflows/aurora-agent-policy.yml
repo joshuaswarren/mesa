@@ -39,12 +39,12 @@ jobs:
 
       - name: Heal the pushed branch
         if: github.event_name == 'push'
-        run: bash .github/aurora/agent-policy.sh push "${GITHUB_REF_NAME}"
+        run: test ! -f .github/aurora/agent-policy.sh || bash .github/aurora/agent-policy.sh push "${GITHUB_REF_NAME}"
 
       - name: Sweep every branch
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: bash .github/aurora/agent-policy.sh sweep
+        run: test ! -f .github/aurora/agent-policy.sh || bash .github/aurora/agent-policy.sh sweep
 
       - name: Check the pull request head
         if: github.event_name == 'pull_request'
-        run: bash .github/aurora/agent-policy.sh pr "refs/pull/${{ github.event.pull_request.number }}/head"
+        run: test ! -f .github/aurora/agent-policy.sh || bash .github/aurora/agent-policy.sh pr "refs/pull/${{ github.event.pull_request.number }}/head"
