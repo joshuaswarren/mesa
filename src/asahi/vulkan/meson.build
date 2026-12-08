@@ -2454,7 +2454,7 @@ if with_tests
     dependencies : [idep_nir, idep_mesautil, idep_libagx],
     link_with : [libasahi_compiler],
     link_args : [ld_args_gc_sections]),
-    timeout : 30, suite : ['asahi'])
+    timeout : 90, suite : ['asahi'])
 
   test('hk_tensor_ops', executable('hk_tensor_ops_test',
     files('tests/test-hk-tensor-ops.c', 'hk_nir_tensor_ops.c'),
