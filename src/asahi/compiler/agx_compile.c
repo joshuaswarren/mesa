@@ -14070,6 +14070,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
    NIR_PASS(_, nir, agx_nir_cleanup_amul);
+   NIR_PASS(_, nir, nir_opt_uub, &(nir_opt_uub_options){0});
    /* Do not run agx_nir_uniform_unit_global_id here: Borealis workgroup
     * coalescing (hk_coalesce_workgroup_size_ex) checks eligibility before
     * backend compile and widens size-1 axes at dispatch, so rewriting

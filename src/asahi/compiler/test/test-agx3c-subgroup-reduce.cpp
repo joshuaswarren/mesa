@@ -921,9 +921,10 @@ TEST(AGX3SubgroupShuffleXor, ShiftMaskRangesStayInTheirImpl)
    ralloc_free(b.shader);
 }
 
-/* llama.cpp's conv2d with a 2x1 kernel: the shuffled (x & 1) >> 1 becomes zero
- * in agx_nir_opt_bitfield_slices(), after the last nir_opt_uniform_subgroup(),
- * and a shuffle of a constant reaches instruction selection. */
+/* llama.cpp's conv2d with a 2x1 kernel: a shuffled value becomes constant only
+ * after the last nir_opt_uniform_subgroup(), so a shuffle of a constant reaches
+ * instruction selection. Use a 64-bit shift-mask lowered by nir_lower_int64
+ * after nir_opt_uniform_subgroup() so nir_opt_uub() does not fold it early. */
 TEST(AGX3SubgroupShuffle, LateConstantDataCompiles)
 {
    const struct {
@@ -950,7 +951,8 @@ TEST(AGX3SubgroupShuffle, LateConstantDataCompiles)
       nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 16);
       nir_def *x = nir_load_subgroup_invocation(&b);
       nir_def *lane = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
-      nir_def *shifted = nir_ushr_imm(&b, nir_iand_imm(&b, x, 1), 1);
+      nir_def *shifted = nir_u2u32(
+         &b, nir_ushr_imm(&b, nir_iand_imm(&b, nir_u2u64(&b, x), 1), 1));
       nir_def *sum = nir_iadd(&b, nir_shuffle(&b, shifted, lane), x);
       nir_store_global(
          &b, sum, nir_iadd(&b, addr, nir_u2u64(&b, nir_ishl_imm(&b, x, 2))),
@@ -984,6 +986,78 @@ TEST(AGX3SubgroupShuffle, LateConstantDataCompiles)
       free(out.binary);
       ralloc_free(b.shader);
    }
+}
+
+/* nir_opt_uub() strips load_subgroup_invocation from
+ * ((uniform_base & ~31) + load_subgroup_invocation) >> 5, making the derived
+ * shared address subgroup-uniform so nir_opt_uniform_atomics() elects a single
+ * lane for shared_atomic(xchg) and the subsequent shared load is convergent. */
+TEST(AGX3SubgroupShuffle, UubUniformSharedAtomicXchg)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "uub-uniform-shared-xchg");
+   b.shader->info.internal = false;
+   b.shader->info.io_lowered = true;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 8;
+   b.shader->info.max_subgroup_size = 32;
+   b.shader->info.min_subgroup_size = 32;
+
+   nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *base = nir_iand_imm(&b, nir_read_first_invocation(&b, lid), ~31u);
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   nir_def *flat = nir_iadd(&b, base, lane);
+   nir_def *half = nir_ushr_imm(&b, flat, 5);
+   nir_def *bal = nir_ballot(&b, 1, 32, nir_ine_imm(&b, nir_iand_imm(&b, flat, 3), 0));
+   nir_def *slot_off = nir_ishl_imm(&b, half, 2);
+   nir_shared_atomic(&b, 32, slot_off, bal, .atomic_op = nir_atomic_op_xchg);
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+   nir_def *pair_off = nir_ishl_imm(&b, nir_iand_imm(&b, half, ~1u), 2);
+   nir_def *pair = nir_load_shared(&b, 2, 32, pair_off, .align_mul = 8);
+   nir_def *res = nir_ior(&b, nir_channel(&b, pair, 0), nir_channel(&b, pair, 1));
+   nir_store_global(
+      &b, res, nir_iadd(&b, addr, nir_u2u64(&b, nir_ishl_imm(&b, flat, 2))),
+      .align_mul = 4);
+
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G17P);
+   struct agx_shader_key key = agx3b_key(AGX_CHIP_G17P);
+   key.reserved_preamble = 24;
+   struct agx_shader_part out = {};
+   EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &out));
+   EXPECT_NE(out.binary, nullptr);
+
+   bool saw_guarded_atomic = false;
+   bool saw_convergent_load = false;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_shared_atomic) {
+               /* Must be wrapped inside an `if` (nir_elect) by nir_opt_uniform_atomics. */
+               for (nir_cf_node *cf = block->cf_node.parent; cf; cf = cf->parent) {
+                  if (cf->type == nir_cf_node_if)
+                     saw_guarded_atomic = true;
+               }
+            } else if (intr->intrinsic == nir_intrinsic_load_shared) {
+               if (!intr->def.divergent)
+                  saw_convergent_load = true;
+            }
+         }
+      }
+   }
+   EXPECT_TRUE(saw_guarded_atomic);
+   EXPECT_TRUE(saw_convergent_load);
+
+   free(out.binary);
+   ralloc_free(b.shader);
 }
 
 struct agx3b_decoded_counts {
