@@ -3501,6 +3501,7 @@ struct hk_cmd_buffer {
 
    /* Tessellation stages of the current render's draws, not yet in pre_gfx */
    struct hk_tess_batch tess_batch;
+   struct hk_gs_batch gs_batch;
 
    /* Recorded dependencies between control streams, see hk_sync.h. */
    struct hk_sync_state sync;
@@ -4376,10 +4377,11 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
         (hk_sync_general_cs_kind(cmd) & ~(*ptr)->sync.kind)))
       hk_sync_check_cs(cmd);
 
-   /* Work for the pre-graphics stream follows the batched tessellation of the
-    * draws recorded before it. */
-   if (ptr == &cmd->current_cs.pre_gfx && cmd->tess_batch.draws &&
-       !cmd->tess_batch.recording)
+   /* Work for the pre-graphics stream follows batched tessellation or geometry
+    * stages of the draws recorded before it. */
+   if (ptr == &cmd->current_cs.pre_gfx &&
+       ((cmd->tess_batch.draws && !cmd->tess_batch.recording) ||
+        (cmd->gs_batch.draws && !cmd->gs_batch.recording)))
       hk_tess_batch_flush(cmd);
 
    /* Drain queued imm_writes on the general compute stream before any non-imm

@@ -9146,9 +9146,23 @@ hk_refresh_pre_gfx_cs(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    return hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
 }
 
+static bool
+hk_gs_queries_active(struct hk_cmd_buffer *cmd)
+{
+   const VkQueryPipelineStatisticFlagBits gs_queries =
+      VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT;
+
+   return (cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags &
+           gs_queries) ||
+          hk_prims_generated_active(cmd);
+}
+
 static __attribute__((hot)) struct agx_draw
 hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                     struct agx_draw draw)
+                     struct agx_draw draw, bool gs_batch)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -9181,8 +9195,10 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* Setup grids */
-   if (agx_is_indirect(draw.b)) {
-      struct libagx_gs_setup_indirect_args gsi = {
+   struct libagx_gs_setup_indirect_args gsi = {0};
+   const bool is_indirect = agx_is_indirect(draw.b);
+   if (is_indirect) {
+      gsi = (struct libagx_gs_setup_indirect_args){
          .heap = hk_heap(cmd),
          .index_buffer = draw.index_buffer,
          .draw = draw.b.ptr,
@@ -9200,8 +9216,10 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          gsi.index_buffer_range_el = agx_draw_index_range_el(draw);
       }
 
-      libagx_gs_setup_indirect_struct(cmd, agx_1d(1),
-                                      AGX_BARRIER_ALL | AGX_PREGFX, gsi);
+      if (!gs_batch) {
+         libagx_gs_setup_indirect_struct(cmd, agx_1d(1),
+                                         AGX_BARRIER_ALL | AGX_PREGFX, gsi);
+      }
 
       grid_vs = agx_grid_indirect_local(
          vertex_params + offsetof(struct poly_vertex_params, grid));
@@ -9220,67 +9238,65 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        vs->b.info.uses_ray_traversal)
       grid_vs = agx_1d(gfx->tess.tes_direct_threads);
 
-   /* Launch the vertex shader first */
-   if (agx_chip_agx3_path(dev->dev.chip)) {
-      cs = hk_refresh_pre_gfx_cs(cmd, cs);
-      if (!cs)
-         return (struct agx_draw){0};
-      hk_dispatch_with_local_size(cmd, cs, vs, grid_vs, wg);
+   if (gs_batch) {
+      hk_launch_gs_batched(cmd, is_indirect ? &gsi : NULL, vs, main, grid_vs,
+                           grid_gs, wg);
    } else {
-      hk_reserve_scratch(cmd, cs, vs);
-      hk_dispatch_with_usc(
-         dev, cs, &vs->b.info,
-         hk_upload_usc_words(cmd, vs,
-                             vs->info.stage == MESA_SHADER_VERTEX
-                                ? gfx->linked[MESA_SHADER_VERTEX]
-                                : vs->only_linked),
-         grid_vs, wg);
-   }
-
-   /* Transform feedback and various queries require extra dispatching,
-    * determine if we need that here.
-    */
-   VkQueryPipelineStatisticFlagBits gs_queries =
-      VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
-      VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT |
-      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
-      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT;
-
-   struct hk_root_descriptor_table *root = &cmd->state.gfx.descriptors.root;
-   bool xfb_or_queries =
-      main->info.gs.xfb || (root->draw.pipeline_stats_flags & gs_queries) ||
-      hk_prims_generated_active(cmd);
-
-   if (xfb_or_queries) {
-      /* If we need counts, launch the count shader and prefix sum the results. */
-      if (count_words) {
-         perf_debug(dev, "Geometry shader count");
+      /* Launch the vertex shader first */
+      if (agx_chip_agx3_path(dev->dev.chip)) {
          cs = hk_refresh_pre_gfx_cs(cmd, cs);
          if (!cs)
             return (struct agx_draw){0};
-         hk_dispatch_with_local_size(cmd, cs, count, grid_gs, wg);
+         hk_dispatch_with_local_size(cmd, cs, vs, grid_vs, wg);
+      } else {
+         hk_reserve_scratch(cmd, cs, vs);
+         hk_dispatch_with_usc(
+            dev, cs, &vs->b.info,
+            hk_upload_usc_words(cmd, vs,
+                                vs->info.stage == MESA_SHADER_VERTEX
+                                   ? gfx->linked[MESA_SHADER_VERTEX]
+                                   : vs->only_linked),
+            grid_vs, wg);
       }
 
-      if (count->info.gs.prefix_sum) {
-         perf_debug(dev, "Geometry shader transform feedback prefix sum");
-         libagx_prefix_sum_geom(cmd, agx_1d(1024 * count_words),
-                                AGX_BARRIER_ALL | AGX_PREGFX, geometry_params);
+      /* Transform feedback and various queries require extra dispatching,
+       * determine if we need that here.
+       */
+      struct hk_root_descriptor_table *root = &cmd->state.gfx.descriptors.root;
+      bool xfb_or_queries = main->info.gs.xfb || hk_gs_queries_active(cmd);
+
+      if (xfb_or_queries) {
+         /* If we need counts, launch the count shader and prefix sum the results. */
+         if (count_words) {
+            perf_debug(dev, "Geometry shader count");
+            cs = hk_refresh_pre_gfx_cs(cmd, cs);
+            if (!cs)
+               return (struct agx_draw){0};
+            hk_dispatch_with_local_size(cmd, cs, count, grid_gs, wg);
+         }
+
+         if (count->info.gs.prefix_sum) {
+            perf_debug(dev, "Geometry shader transform feedback prefix sum");
+            libagx_prefix_sum_geom(cmd, agx_1d(1024 * count_words),
+                                   AGX_BARRIER_ALL | AGX_PREGFX,
+                                   geometry_params);
+         }
+
+         /* Transform feedback / query program */
+         perf_debug(dev, "Transform feedback / geometry query");
+         cs = hk_refresh_pre_gfx_cs(cmd, cs);
+         if (!cs)
+            return (struct agx_draw){0};
+         hk_dispatch_with_local_size(cmd, cs, pre_gs, agx_1d(1),
+                                     agx_workgroup(1, 1, 1));
       }
 
-      /* Transform feedback / query program */
-      perf_debug(dev, "Transform feedback / geometry query");
+      /* Pre-rast geometry shader */
       cs = hk_refresh_pre_gfx_cs(cmd, cs);
       if (!cs)
          return (struct agx_draw){0};
-      hk_dispatch_with_local_size(cmd, cs, pre_gs, agx_1d(1),
-                                  agx_workgroup(1, 1, 1));
+      hk_dispatch_with_local_size(cmd, cs, main, grid_gs, wg);
    }
-
-   /* Pre-rast geometry shader */
-   cs = hk_refresh_pre_gfx_cs(cmd, cs);
-   if (!cs)
-      return (struct agx_draw){0};
-   hk_dispatch_with_local_size(cmd, cs, main, grid_gs, wg);
 
    if (poly_gs_indexed(count->info.gs.shape)) {
       enum agx_index_size index_size =
@@ -21581,13 +21597,26 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
                     dev->dev.chip, draw, geom,
                     cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags ||
                        prims_generated);
+      bool gs_batch = false;
+      if (geom && !tess && !ia_stats && !draw.restart) {
+         const struct hk_shader *gs_main =
+            hk_main_gs_variant(cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY]);
+         const struct hk_shader *gs_vs =
+            hk_bound_sw_vs_before_gs(&cmd->state.gfx);
+         gs_batch = hk_gs_batchable(
+            dev->dev.chip, gs_main->info.gs.xfb, hk_gs_queries_active(cmd),
+            gs_vs->b.info.uses_ray_traversal ||
+               gs_main->b.info.uses_ray_traversal);
+      }
 
       if (geom || tess) {
-         /* A batched draw's stages join the pending ones (hk_launch_tess()). */
+         /* A batched draw's stages join the pending ones. */
          cmd->tess_batch.recording = tess_batch;
+         cmd->gs_batch.recording = gs_batch;
          ccs =
             hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
          cmd->tess_batch.recording = false;
+         cmd->gs_batch.recording = false;
          if (!ccs)
             return;
       }
@@ -21612,7 +21641,7 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
       }
 
       if (geom)
-         draw = hk_launch_gs_prerast(cmd, ccs, draw);
+         draw = hk_launch_gs_prerast(cmd, ccs, draw, gs_batch);
 
       if (adj) {
          assert(!geom && "geometry shaders handle adj directly");

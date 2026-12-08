@@ -143,12 +143,16 @@ stage_of(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (cmd->tess_batch.stages[i] == cs)
          return i;
    }
+   for (unsigned i = 0; i < HK_GS_STAGES; ++i) {
+      if (cmd->gs_batch.stages[i] == cs)
+         return i;
+   }
    abort();
 }
 
 static unsigned m5_dispatches;
 
-/* The VS and TCS launches. */
+/* The VS and TCS/GS launches. */
 void
 hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         struct hk_shader *s, struct agx_grid grid,
@@ -156,7 +160,7 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 {
    (void)s;
    (void)local_size;
-   if (grid.count[0])
+   if (agx_is_indirect(grid) || grid.count[0])
       launch(cs, cur_draw, stage_of(cmd, cs));
 }
 
@@ -167,7 +171,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 {
    (void)s;
    (void)local_size;
-   if (grid.count[0]) {
+   if (agx_is_indirect(grid) || grid.count[0]) {
       m5_dispatches++;
       launch(cs, cur_draw, stage_of(cmd, cs));
    }
@@ -545,6 +549,125 @@ main(void)
    T("batchable: not on AGX2 or AGX3D",
      !hk_tess_batchable(AGX_CHIP_G13G, direct, false, false) &&
      !hk_tess_batchable(AGX_CHIP_G18G, direct, false, false));
+
+   /* Batched indirect GS draws: 3 setups overlapped -> 1 strong flush ->
+    * 3 indirect SW VS (weak barriers kept, 0 strong flushes between draws) ->
+    * 1 strong flush -> 3 indirect SW GS -> 1 strong flush. */
+   {
+      struct hk_cmd_buffer *gs_cmd = new_cmd();
+      struct hk_cs *gs_pre = open_pre_gfx(gs_cmd);
+      static struct hk_shader gs_vs, gs_main;
+      gs_vs.b.info.stats.instrs = gs_main.b.info.stats.instrs = 2;
+      const struct libagx_gs_setup_indirect_args gsi = {0};
+      const struct agx_workgroup wg = agx_workgroup(64, 1, 1);
+
+      for (unsigned d = 0; d < 3; ++d) {
+         cur_draw = d;
+         hk_launch_gs_batched(gs_cmd, &gsi, &gs_vs, &gs_main,
+                              agx_grid_indirect_local(0x1000 + d * 64),
+                              agx_grid_indirect_local(0x2000 + d * 64), wg);
+      }
+      T("gs batch: pending before flush", gs_cmd->gs_batch.draws == 3 &&
+                                             gs_pre->stats.cmds == 0);
+      other_work(gs_cmd);
+      n = decode(gs_pre, r, MAX_RECORDS, &link_ok);
+      /* 3 setups + STRONG + (3 VS + 2 WEAK + STRONG) +
+       * (3 GS + 2 WEAK + STRONG) + OTHER + STRONG = 18 records. */
+      const uint32_t exp_gs[] = {
+         LAUNCH | (0u << 4) | HK_GS_STAGE_SETUP,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_SETUP,
+         LAUNCH | (2u << 4) | HK_GS_STAGE_SETUP,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_VS,
+         WEAK,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_VS,
+         WEAK,
+         LAUNCH | (2u << 4) | HK_GS_STAGE_VS,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_GS,
+         WEAK,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_GS,
+         WEAK,
+         LAUNCH | (2u << 4) | HK_GS_STAGE_GS,
+         STRONG,
+         OTHER,
+         STRONG,
+      };
+      T("gs batch: 3 indirect draws flushed before other_work",
+        link_ok && gs_cmd->gs_batch.draws == 0 && n == ARRAY_SIZE(exp_gs) &&
+           memcmp(r, exp_gs, sizeof(exp_gs)) == 0);
+      T("gs batchable predicates",
+        hk_gs_batchable(AGX_CHIP_G17P, false, false, false) &&
+           hk_gs_batchable(AGX_CHIP_G17S, false, false, false) &&
+           !hk_gs_batchable(AGX_CHIP_G17P, true, false, false) &&
+           !hk_gs_batchable(AGX_CHIP_G17P, false, true, false) &&
+           !hk_gs_batchable(AGX_CHIP_G17P, false, false, true) &&
+           !hk_gs_batchable(AGX_CHIP_G13G, false, false, false) &&
+           !hk_gs_batchable(AGX_CHIP_G18G, false, false, false));
+
+      /* Direct GS draws overlap without separating weak barriers and skip the
+       * empty SETUP stage. */
+      struct hk_cmd_buffer *gs_dir = new_cmd();
+      struct hk_cs *dir_pre = open_pre_gfx(gs_dir);
+      for (unsigned d = 0; d < 3; ++d) {
+         cur_draw = d;
+         hk_launch_gs_batched(gs_dir, NULL, &gs_vs, &gs_main, agx_1d(64),
+                              agx_1d(32), wg);
+      }
+      hk_tess_batch_flush(gs_dir);
+      n = decode(dir_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_dir[] = {
+         LAUNCH | (0u << 4) | HK_GS_STAGE_VS,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_VS,
+         LAUNCH | (2u << 4) | HK_GS_STAGE_VS,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_GS,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_GS,
+         LAUNCH | (2u << 4) | HK_GS_STAGE_GS,
+         STRONG,
+      };
+      T("gs batch: direct draws overlap without weak barriers",
+        link_ok && n == ARRAY_SIZE(exp_dir) &&
+           memcmp(r, exp_dir, sizeof(exp_dir)) == 0);
+      hk_tess_batch_reset(gs_dir);
+
+      /* Indirect GS draw -> empty direct GS grid (e.g. 2 vertices on
+       * TRIANGLE_LIST) -> non-empty direct GS draw must NOT drop the indirect
+       * launch's trailing weak ordering barrier. */
+      struct hk_cmd_buffer *gs_mix = new_cmd();
+      struct hk_cs *mix_pre = open_pre_gfx(gs_mix);
+      cur_draw = 0;
+      hk_launch_gs_batched(gs_mix, &gsi, &gs_vs, &gs_main,
+                           agx_grid_indirect_local(0x1000),
+                           agx_grid_indirect_local(0x2000), wg);
+      cur_draw = 1;
+      hk_launch_gs_batched(gs_mix, NULL, &gs_vs, &gs_main, agx_1d(2),
+                           agx_1d(0), wg);
+      cur_draw = 2;
+      hk_launch_gs_batched(gs_mix, NULL, &gs_vs, &gs_main, agx_1d(3),
+                           agx_1d(1), wg);
+      hk_tess_batch_flush(gs_mix);
+      n = decode(mix_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_mix[] = {
+         LAUNCH | (0u << 4) | HK_GS_STAGE_SETUP,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_VS,
+         WEAK,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_VS,
+         LAUNCH | (2u << 4) | HK_GS_STAGE_VS,
+         STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_GS,
+         WEAK,
+         LAUNCH | (2u << 4) | HK_GS_STAGE_GS,
+         STRONG,
+      };
+      T("gs batch: indirect -> empty direct -> direct keeps indirect weak barrier",
+        link_ok && n == ARRAY_SIZE(exp_mix) &&
+           memcmp(r, exp_mix, sizeof(exp_mix)) == 0);
+      hk_tess_batch_reset(gs_mix);
+
+      hk_tess_batch_reset(gs_cmd);
+   }
 
    for (unsigned i = 0; i < nchunks; ++i)
       free(chunks[i]);
