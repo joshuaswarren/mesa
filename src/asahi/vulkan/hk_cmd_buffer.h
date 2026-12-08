@@ -4786,6 +4786,15 @@ hk_cmd_tracks_query_ranges(const struct hk_cmd_buffer *cmd)
           DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
 }
 
+static inline bool
+hk_cs_has_query_access(const struct hk_cs *cs)
+{
+   return cs && (cs->query_access_ranges.size > 0 ||
+                 cs->query_access_untracked ||
+                 cs->imm_write_query_ranges.size > 0 ||
+                 cs->imm_write_query_untracked);
+}
+
 static inline void
 hk_cmd_note_query_range(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                         uint32_t handle, uint64_t start_B, uint64_t size_B)
@@ -5029,6 +5038,32 @@ static void
 hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 {
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.cs);
+}
+
+/* Keep user compute dispatches off query-access CDM streams so user compute
+ * retains DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS. */
+static inline void
+hk_cmd_split_query_access_cs(struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->in_meta && !cmd->sync.pin_cs &&
+       hk_cmd_tracks_query_ranges(cmd) &&
+       hk_cs_has_query_access(cmd->current_cs.cs))
+      hk_cmd_buffer_end_compute(cmd);
+}
+
+/* Close an active query-free user compute stream before recording a bound
+ * query reset, copy, or AS-property write so the preceding user compute
+ * retains DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS while back-to-back query meta
+ * commands stay coalesced in one stream. */
+static inline void
+hk_cmd_split_compute_before_query_access(struct hk_cmd_buffer *cmd,
+                                         uint32_t pool_handle)
+{
+   if (pool_handle && !cmd->sync.pin_cs && cmd->current_cs.cs &&
+       cmd->current_cs.cs->stats.calls > 0 &&
+       !hk_cs_has_query_access(cmd->current_cs.cs) &&
+       hk_cmd_tracks_query_ranges(cmd))
+      hk_cmd_buffer_end_compute(cmd);
 }
 
 /* The stream for an M5 launch that does or does not drive the intersector

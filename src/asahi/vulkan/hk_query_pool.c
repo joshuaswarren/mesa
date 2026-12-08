@@ -247,7 +247,10 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
-   if (!accelerationStructureCount || !hk_query_command_cs(cmd))
+   if (!accelerationStructureCount)
+      return;
+   hk_cmd_split_compute_before_query_access(cmd, pool->handle);
+   if (!hk_query_command_cs(cmd))
       return;
    for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
       VK_FROM_HANDLE(vk_acceleration_structure, as, pAccelerationStructures[i]);
@@ -1291,6 +1294,8 @@ hk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    /* Additions recorded before the reset must not land after it. */
    if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION)
       hk_flush_oq_merges(cmd);
+
+   hk_cmd_split_compute_before_query_access(cmd, pool->handle);
 
    const bool stamps = pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
    cmd->sync.kind_override = stamps ? HK_SYNC_QRESET : HK_SYNC_ALL;
@@ -2581,6 +2586,8 @@ hk_cmd_copy_query_pool_results(struct hk_cmd_buffer *cmd,
       hk_cmd_buffer_end_graphics(cmd);
       hk_cmd_buffer_end_compute(cmd);
    }
+
+   hk_cmd_split_compute_before_query_access(cmd, pool->handle);
 
    /* The copy reads results and availability every earlier stream may still
     * be producing. Ordering the destination buffer against later use is the

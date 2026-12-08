@@ -871,6 +871,123 @@ main(int argc, char **argv)
       free(imm_cmd);
    }
 
+   /* Query-access CDM stream isolation helpers: user compute dispatches must
+    * not piggyback onto a query-access CDM stream, and bound query meta
+    * operations must close a query-free user compute stream while keeping
+    * back-to-back query meta commands coalesced. */
+   {
+      struct hk_cmd_buffer *qcmd = calloc(1, sizeof(*qcmd));
+      assert(qcmd);
+      qcmd->vk.base.device = &dev.vk;
+      list_inithead(&qcmd->control_streams);
+
+      uint32_t qcs_buf[64];
+      struct hk_cs qcs;
+      init_cdm_cs(&qcs);
+      qcs.current = qcs_buf;
+      qcs.end = qcs_buf + ARRAY_SIZE(qcs_buf);
+      qcs.stats.cmds = 1;
+      qcs.stats.calls = 1;
+      qcmd->current_cs.cs = &qcs;
+
+      assert(!hk_cs_has_query_access(NULL));
+      assert(!hk_cs_has_query_access(&qcs));
+
+      /* Query-free stream is left open by hk_cmd_split_query_access_cs(). */
+      hk_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == &qcs);
+
+      /* Bound query meta splits a query-free user compute stream when
+       * NO_QUERY_ACCESS is supported, unless pool_handle == 0 or pin_cs. */
+      dev.dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      hk_cmd_split_compute_before_query_access(qcmd, 8);
+      assert(qcmd->current_cs.cs == &qcs);
+
+      dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      hk_cmd_split_compute_before_query_access(qcmd, 0);
+      assert(qcmd->current_cs.cs == &qcs);
+
+      qcmd->sync.pin_cs = true;
+      hk_cmd_split_compute_before_query_access(qcmd, 8);
+      assert(qcmd->current_cs.cs == &qcs);
+      qcmd->sync.pin_cs = false;
+
+      qcs.stats.calls = 0;
+      hk_cmd_split_compute_before_query_access(qcmd, 8);
+      assert(qcmd->current_cs.cs == &qcs);
+
+      qcs.stats.calls = 1;
+      hk_cmd_split_compute_before_query_access(qcmd, 8);
+      assert(qcmd->current_cs.cs == NULL);
+
+      /* Already query-access stream stays coalesced across back-to-back query
+       * meta commands, and is split when a user compute dispatch arrives. */
+      init_cdm_cs(&qcs);
+      qcs.current = qcs_buf;
+      qcs.end = qcs_buf + ARRAY_SIZE(qcs_buf);
+      qcs.stats.cmds = 1;
+      qcs.stats.calls = 1;
+      hk_cs_note_query_range(&qcs, 8, 32, 8);
+      assert(hk_cs_has_query_access(&qcs));
+      qcmd->current_cs.cs = &qcs;
+
+      hk_cmd_split_compute_before_query_access(qcmd, 8);
+      assert(qcmd->current_cs.cs == &qcs);
+
+      qcmd->in_meta = true;
+      hk_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == &qcs);
+      qcmd->in_meta = false;
+
+      qcmd->sync.pin_cs = true;
+      hk_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == &qcs);
+      qcmd->sync.pin_cs = false;
+
+      dev.dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+      hk_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == &qcs);
+      dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+
+      hk_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == NULL);
+
+      /* Untracked and pending imm_write query access also trigger splitting. */
+      util_dynarray_fini(&qcs.query_access_ranges);
+      init_cdm_cs(&qcs);
+      qcs.current = qcs_buf;
+      qcs.end = qcs_buf + ARRAY_SIZE(qcs_buf);
+      qcs.stats.cmds = 1;
+      qcs.query_access_untracked = true;
+      assert(hk_cs_has_query_access(&qcs));
+      qcmd->current_cs.cs = &qcs;
+      hk_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == NULL);
+
+      init_cdm_cs(&qcs);
+      qcs.current = qcs_buf;
+      qcs.end = qcs_buf + ARRAY_SIZE(qcs_buf);
+      qcs.stats.cmds = 1;
+      hk_cs_note_imm_write_query_range(&qcs, 8, 32, 8);
+      assert(hk_cs_has_query_access(&qcs));
+      qcmd->current_cs.cs = &qcs;
+      hk_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == NULL);
+      util_dynarray_fini(&qcs.imm_write_query_ranges);
+
+      init_cdm_cs(&qcs);
+      qcs.current = qcs_buf;
+      qcs.end = qcs_buf + ARRAY_SIZE(qcs_buf);
+      qcs.stats.cmds = 1;
+      qcs.imm_write_query_untracked = true;
+      assert(hk_cs_has_query_access(&qcs));
+      qcmd->current_cs.cs = &qcs;
+      hk_cmd_split_query_access_cs(qcmd);
+      assert(qcmd->current_cs.cs == NULL);
+
+      free(qcmd);
+   }
+
    hk_query_stamps_finish(&dev);
    check_results_bounds();
    check_reset_oob();
