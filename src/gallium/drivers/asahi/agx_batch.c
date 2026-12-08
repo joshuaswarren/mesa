@@ -430,6 +430,26 @@ agx_append_m5_render_resources(struct agx_device *dev, struct agx_batch *batch,
    return true;
 }
 
+static struct agx_timestamps *
+agx_batch_timestamps(struct agx_batch *batch)
+{
+   if (!batch->ctx->timestamps)
+      return NULL;
+
+   struct agx_timestamps *ts = agx_bo_map(batch->ctx->timestamps);
+   return ts ? ts + agx_batch_idx(batch) : NULL;
+}
+
+static void
+agx_batch_clear_timestamps(struct agx_device *dev, struct agx_batch *batch)
+{
+   util_dynarray_foreach(&batch->timestamps, struct agx_batch_timestamp, it) {
+      if (it->bo)
+         agx_bo_unreference(dev, it->bo);
+   }
+   util_dynarray_clear(&batch->timestamps);
+}
+
 static void
 agx_batch_init(struct agx_context *ctx,
                const struct pipe_framebuffer_state *key,
@@ -495,7 +515,13 @@ agx_batch_init(struct agx_context *ctx,
    batch->bo_list.recent_range_next = 0;
    batch->submitted_has_vdm = false;
    batch->submitted_has_cdm = false;
+   batch->has_vdm_end_ts = false;
+   batch->has_cdm_end_ts = false;
    batch->barrier_untracked = false;
+
+   struct agx_timestamps *ts = agx_batch_timestamps(batch);
+   if (ts)
+      memset(ts, 0, sizeof(*ts));
 
    if (agx_batch_is_compute(batch)) {
       batch->cdm = agx_encoder_allocate(batch, dev);
@@ -576,16 +602,6 @@ agx_batch_init(struct agx_context *ctx,
    agx_batch_mark_active(batch);
 }
 
-static struct agx_timestamps *
-agx_batch_timestamps(struct agx_batch *batch)
-{
-   if (!batch->ctx->timestamps)
-      return NULL;
-
-   struct agx_timestamps *ts = agx_bo_map(batch->ctx->timestamps);
-   return ts ? ts + agx_batch_idx(batch) : NULL;
-}
-
 static void
 agx_batch_print_stats(struct agx_device *dev, struct agx_batch *batch)
 {
@@ -647,23 +663,30 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    assert(ctx->batch != batch);
 
    uint64_t begin_ts = ~0, end_ts = 0;
+   bool missing_end_ts = false;
    if (batch->timestamps.size) {
       struct agx_timestamps *ts = agx_batch_timestamps(batch);
 
-      if (ts) {
-         if (batch->cdm.bo && !batch->compute_dropped) {
+      if (batch->cdm.bo && !batch->compute_dropped) {
+         if (ts && batch->has_cdm_end_ts) {
             begin_ts = MIN2(begin_ts, ts->comp_start);
             end_ts = MAX2(end_ts, ts->comp_end);
+         } else {
+            missing_end_ts = true;
          }
+      }
 
-         if (batch->vdm.bo && !batch->render_dropped) {
+      if (batch->vdm.bo && !batch->render_dropped) {
+         if (ts && batch->has_vdm_end_ts) {
             begin_ts = MIN2(begin_ts, ts->vtx_start);
             end_ts = MAX2(end_ts, ts->frag_end);
+         } else {
+            missing_end_ts = true;
          }
       }
    }
 
-   agx_finish_batch_queries(batch, begin_ts, end_ts);
+   agx_finish_batch_queries(batch, begin_ts, end_ts, missing_end_ts);
 
    /* Diagnostic CPU observation after retirement distinguishes an empty
     * multisample store from a later texture-fetch or resolve problem. */
@@ -741,6 +764,7 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    util_dynarray_fini(&batch->cdm_dispatch);
    util_dynarray_fini(&batch->scissor);
    util_dynarray_fini(&batch->depth_bias);
+   agx_batch_clear_timestamps(dev, batch);
    util_dynarray_fini(&batch->timestamps);
    util_dynarray_fini(&batch->g17p_vdm_aliases);
    util_dynarray_fini(&batch->faulttrace_cmdbuf);
@@ -1670,6 +1694,7 @@ agx_publish_batch_query_state(struct agx_context *ctx, struct agx_batch *batch,
 
    simple_mtx_lock(&ctx->query_lock);
    ctx->batches.query_state[idx].generation = ctx->batches.generation[idx];
+   ctx->batches.query_state[idx].fallback_end_ts = 0;
    if (!quarantined)
       ctx->batches.query_state[idx].syncobj = batch->syncobj;
    ctx->batches.query_state[idx].submitted = true;
@@ -1678,6 +1703,11 @@ agx_publish_batch_query_state(struct agx_context *ctx, struct agx_batch *batch,
       !quarantined && batch->cdm.bo && !batch->compute_dropped;
    ctx->batches.query_state[idx].has_vdm =
       !quarantined && batch->vdm.bo && !batch->render_dropped;
+   ctx->batches.query_state[idx].has_cdm_end_ts =
+      ctx->batches.query_state[idx].has_cdm && batch->has_cdm_end_ts;
+   ctx->batches.query_state[idx].has_vdm_end_ts =
+      ctx->batches.query_state[idx].has_vdm && batch->has_vdm_end_ts;
+   ctx->batches.query_state[idx].has_fallback_end_ts = false;
    simple_mtx_unlock(&ctx->query_lock);
 }
 
@@ -2199,7 +2229,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
          ctx->batch = NULL;
       batch->compute_dropped = true;
       batch->render_dropped = true;
-      util_dynarray_clear(&batch->timestamps);
+      agx_batch_clear_timestamps(dev, batch);
       agx_batch_mark_submitted(batch);
       agx_batch_cleanup(ctx, batch, false);
       return false;
@@ -2241,7 +2271,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
          if (ctx->batch == batch)
             ctx->batch = NULL;
          /* No GPU timestamps were written for it. */
-         util_dynarray_clear(&batch->timestamps);
+         agx_batch_clear_timestamps(dev, batch);
          agx_batch_mark_submitted(batch);
          agx_batch_cleanup(ctx, batch, false);
          return false;
@@ -2279,7 +2309,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
          ctx->batch = NULL;
       batch->compute_dropped = true;
       batch->render_dropped = true;
-      util_dynarray_clear(&batch->timestamps);
+      agx_batch_clear_timestamps(dev, batch);
       agx_batch_mark_submitted(batch);
       agx_batch_cleanup(ctx, batch, false);
       return false;
@@ -3960,8 +3990,9 @@ agx_batch_reset(struct agx_context *ctx, struct agx_batch *batch)
 /*
  * Timestamp queries record the time after all current work is finished,
  * which we handle as the time after all current batches finish (since we're a
- * tiler and would rather not split the batch). So add a query to all active
- * batches and to the tail of any queued submission.
+ * tiler and would rather not split the batch). Attach to all active batches,
+ * the tail of any queued submission, and any still-in-flight submitted batches
+ * (e.g. after glFlush() or an EGL native-fence flush).
  */
 void
 agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q)
@@ -3984,6 +4015,7 @@ agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q)
                agx_timestamp_offset(last->batch, comp_start);
             last->compute.ts.end.offset =
                agx_timestamp_offset(last->batch, comp_end);
+            last->batch->has_cdm_end_ts = true;
          }
          if (last->has_render) {
             last->render.ts_vtx.start.handle = ctx->timestamp_handle;
@@ -3992,8 +4024,16 @@ agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q)
                agx_timestamp_offset(last->batch, vtx_start);
             last->render.ts_frag.end.offset =
                agx_timestamp_offset(last->batch, frag_end);
+            last->batch->has_vdm_end_ts = true;
          }
       }
+   }
+
+   foreach_submitted(ctx, idx) {
+      struct agx_batch *slot = &ctx->batches.slots[idx];
+      if (slot->submit_quarantined)
+         continue;
+      agx_batch_add_submitted_timestamp_query(slot, q);
    }
 }
 

@@ -1666,8 +1666,9 @@ run_g18_compute_resources(struct pipe_screen *screen)
          mixed->draws = 0;
 
          uint64_t qvals[2] = {0, UINT64_MAX};
-         struct agx_ptr qptr = {.cpu = qvals};
-         util_dynarray_append(&mixed->timestamps, qptr);
+         struct agx_batch_timestamp qts = {.cpu = qvals};
+         util_dynarray_append(&mixed->timestamps, qts);
+         mixed->has_cdm_end_ts = true;
          struct agx_timestamps *ts_map =
             ctx->timestamps ? agx_bo_map(ctx->timestamps) : NULL;
          CHECK(ts_map);
@@ -1708,8 +1709,8 @@ run_g18_compute_resources(struct pipe_screen *screen)
       rejected->native_rejected = true;
 
       uint64_t rqvals[2] = {0, UINT64_MAX};
-      struct agx_ptr rqptr = {.cpu = rqvals};
-      util_dynarray_append(&rejected->timestamps, rqptr);
+      struct agx_batch_timestamp rqts = {.cpu = rqvals};
+      util_dynarray_append(&rejected->timestamps, rqts);
       struct agx_timestamps *rts_map =
          ctx->timestamps ? agx_bo_map(ctx->timestamps) : NULL;
       CHECK(rts_map);
