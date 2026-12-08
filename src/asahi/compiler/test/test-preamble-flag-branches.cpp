@@ -161,3 +161,81 @@ TEST_F(PreambleFlagBranches, PreambleTimeKeepsABranchedFlag)
    EXPECT_GT(r.flag_loads, 0u);
    EXPECT_FALSE(r.branch_on_word);
 }
+
+/* On AGX3C, 1-bit preamble branch flags are widened to clean 32-bit 0/1 words
+ * in the already-reserved 2-half slot so main-shader branches compare directly
+ * against #0 without a uniform-to-GPR copy. */
+TEST_F(PreambleFlagBranches, AGX3CWidensBranchFlagTo32BitWord)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c branch flag widen");
+   nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *preexisting_flag = agx_test_load_preamble(&b, 1, 1, 4);
+   nir_def *flag = nir_ine_imm(
+      &b,
+      agx_test_load_global_constant(&b, 1, 32, nir_iadd_imm(&b, addr, 64), 4,
+                                    (gl_access_qualifier)0),
+      0);
+
+   nir_def *idx = nir_load_local_invocation_index(&b);
+   nir_push_if(&b, preexisting_flag);
+   nir_push_if(&b, flag);
+   nir_intrinsic_instr *st = nir_store_global(
+      &b, idx, nir_iadd(&b, addr, nir_u2u64(&b, nir_ishl_imm(&b, idx, 2))));
+   nir_intrinsic_set_align(st, 4, 0);
+   nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before agx3c preamble");
+   unsigned sizes[] = {6, 1000, 1000};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, true, NULL));
+   nir_validate_shader(b.shader, "after agx3c preamble");
+   EXPECT_EQ(sizes[0], 8u);
+
+   bool branch_on_word = false;
+   bool preexisting_kept_1bit = false;
+   bool store_word_01 = false;
+   unsigned word_base = ~0u, store_base = ~1u;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_if *nif = nir_block_get_following_if(block);
+         if (nif && !impl->function->is_preamble) {
+            nir_alu_instr *ine = nir_def_as_alu_or_null(nif->condition.ssa);
+            unsigned pre_base = ~0u;
+            if (ine && ine->op == nir_op_ine &&
+                nir_src_is_const(ine->src[1].src) &&
+                nir_src_as_uint(ine->src[1].src) == 0 &&
+                is_load_preamble(ine->src[0].src.ssa, 32, &word_base))
+               branch_on_word = true;
+            else if (is_load_preamble(nif->condition.ssa, 1, &pre_base) &&
+                     pre_base == 4)
+               preexisting_kept_1bit = true;
+         }
+         nir_foreach_instr(instr, block) {
+            if (!impl->function->is_preamble ||
+                instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
+            if (I->intrinsic == nir_intrinsic_store_preamble &&
+                I->src[0].ssa->bit_size == 32) {
+               nir_alu_instr *sel = nir_def_as_alu_or_null(I->src[0].ssa);
+               if (sel && sel->op == nir_op_bcsel &&
+                   nir_src_is_const(sel->src[1].src) &&
+                   nir_src_as_uint(sel->src[1].src) == 1 &&
+                   nir_src_is_const(sel->src[2].src) &&
+                   nir_src_as_uint(sel->src[2].src) == 0) {
+                  store_word_01 = true;
+                  store_base = nir_intrinsic_base(I);
+               }
+            }
+         }
+      }
+   }
+
+   EXPECT_TRUE(branch_on_word);
+   EXPECT_TRUE(preexisting_kept_1bit);
+   EXPECT_TRUE(store_word_01);
+   EXPECT_EQ(word_base, store_base);
+   EXPECT_EQ(store_base, 6u);
+   ralloc_free(b.shader);
+}

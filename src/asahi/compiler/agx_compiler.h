@@ -1812,8 +1812,8 @@ bool agx_nir_shrink_high_zero_hi_preamble_exports(nir_shader *s, unsigned reserv
 bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
-                                         bool load_bases, bool branch_flags,
-                                         bool select_flags);
+                                         bool load_bases, bool store_bases,
+                                         bool branch_flags, bool select_flags);
 bool agx_nir_place_preamble_bases_low(nir_shader *nir, unsigned reserved,
                                       unsigned exports_end,
                                       unsigned *allocated_inout);

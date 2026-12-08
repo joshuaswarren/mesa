@@ -8941,12 +8941,12 @@ TEST(NativeForms, BoundsPassesClearMetadataAcrossPreambleAndMain)
    ralloc_free(b.shader);
 }
 
-TEST(NativeForms, AGX3CCompilePlacesPreambleLoadBasesLow)
+TEST(NativeForms, AGX3CCompilePlacesPreambleStoreBasesLow)
 {
    for (bool emit_agx3d : {false, true}) {
       SCOPED_TRACE(emit_agx3d ? "G18G (AGX3D control)" : "G17S (AGX3C)");
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c preamble load base low");
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c preamble store base low");
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = 1;
       b.shader->info.workgroup_size[2] = 1;
@@ -8955,8 +8955,9 @@ TEST(NativeForms, AGX3CCompilePlacesPreambleLoadBasesLow)
       nir_def *idx = nir_load_local_invocation_index(&b);
 
       /* Fill > AGX3_SMP_HANDLE_MAX_HALF (252) uniform halves in the preamble
-       * before exporting the 64-bit load base, using per-thread products on each
-       * component so every uniform scalar stays live into the main shader. */
+       * before exporting the 64-bit load and store bases, using per-thread
+       * products on each component so every uniform scalar stays live into
+       * the main shader. */
       nir_def *acc = nir_imm_int(&b, 0);
       for (unsigned i = 0; i < 36; ++i) {
          nir_def *u = _nir_build_load_global_constant(
@@ -8967,14 +8968,16 @@ TEST(NativeForms, AGX3CCompilePlacesPreambleLoadBasesLow)
          }
       }
 
-      nir_def *base = _nir_build_load_global_constant(
+      nir_def *load_base = _nir_build_load_global_constant(
          &b, 1, 64, nir_iadd_imm(&b, table, 4096), {.align_mul = 8});
+      nir_def *store_base = _nir_build_load_global_constant(
+         &b, 1, 64, nir_iadd_imm(&b, table, 4104), {.align_mul = 8});
       nir_def *val = _nir_build_load_constant_agx(
-         &b, 1, 32, base, idx,
+         &b, 1, 32, load_base, idx,
          {.access = ACCESS_CAN_REORDER, .base = 2, .format = PIPE_FORMAT_R32_UINT});
-      nir_def *out_addr =
-         nir_iadd(&b, table, nir_u2u64(&b, nir_ishl_imm(&b, idx, 2)));
-      _nir_build_store_global(&b, nir_iadd(&b, acc, val), out_addr, {.align_mul = 4});
+      _nir_build_store_agx(
+         &b, nir_iadd(&b, acc, val), store_base, idx,
+         {.access = (gl_access_qualifier)0, .base = 2, .format = PIPE_FORMAT_R32_UINT});
 
       agx_preprocess_nir_m5(b.shader);
 
@@ -8989,23 +8992,36 @@ TEST(NativeForms, AGX3CCompilePlacesPreambleLoadBasesLow)
       ASSERT_TRUE(part.info.has_preamble);
 
       int load_base_slot = -1;
+      int store_base_slot = -1;
       nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
          nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic ||
-                nir_instr_as_intrinsic(instr)->intrinsic !=
-                   nir_intrinsic_load_constant_agx)
+            if (instr->type != nir_instr_type_intrinsic)
                continue;
-            nir_intrinsic_instr *base_load =
-               nir_src_as_intrinsic(nir_instr_as_intrinsic(instr)->src[0]);
-            ASSERT_NE(base_load, nullptr);
-            ASSERT_EQ(base_load->intrinsic, nir_intrinsic_load_preamble);
-            load_base_slot = (int)nir_intrinsic_base(base_load);
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+               nir_intrinsic_instr *base_load =
+                  nir_src_as_intrinsic(intr->src[0]);
+               ASSERT_NE(base_load, nullptr);
+               ASSERT_EQ(base_load->intrinsic, nir_intrinsic_load_preamble);
+               load_base_slot = (int)nir_intrinsic_base(base_load);
+            } else if (intr->intrinsic == nir_intrinsic_store_agx) {
+               nir_intrinsic_instr *base_load =
+                  nir_src_as_intrinsic(intr->src[1]);
+               ASSERT_NE(base_load, nullptr);
+               ASSERT_EQ(base_load->intrinsic, nir_intrinsic_load_preamble);
+               store_base_slot = (int)nir_intrinsic_base(base_load);
+            }
          }
       }
       ASSERT_GE(load_base_slot, 0);
+      ASSERT_GE(store_base_slot, 0);
       if (!emit_agx3d) {
-         EXPECT_EQ(load_base_slot, 8);
+         /* AGX3C reads aligned 64-bit device_load bases across u0..u508
+          * directly, so only store_agx / atomic bases need low slots. */
+         EXPECT_EQ(store_base_slot, 8);
+         EXPECT_GT(load_base_slot, AGX3_SMP_HANDLE_MAX_HALF);
       } else {
+         EXPECT_GT(store_base_slot, AGX3_SMP_HANDLE_MAX_HALF);
          EXPECT_GT(load_base_slot, AGX3_SMP_HANDLE_MAX_HALF);
       }
 
