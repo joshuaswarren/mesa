@@ -174,11 +174,20 @@ Gates kept, with evidence
        and rely on soft faults (``hk_sparse_buffer_unmapped()``). The g16
        kernel runtime also advertises ``DRM_ASAHI_FEATURE_SOFT_FAULTS``, so
        the G17P scheme may apply; see "Still to measure".
-   * - ``AGX_CAP_PBE_QUEUED_BUFFER_COPY`` on G17P
-     - Off on G17P
-     - On an A18 Pro (J700), queued PBE copies serialize: -2.3% at depth 4,
-       -7.1% at depth 8 (mesa#1240). The M4 Pro shares the G17P row but has
-       not been measured; see "Still to measure".
+   * - The G17P soft-fault sparse scheme on the g16 kernel runtime
+     - Off on G15G, G15S, G16G
+     - Not a hardware finding. With the scheme forced on for G16G (J713,
+       2026-12-09), the g16 kernel refuses every submission that touches
+       the unmapped writable alias (its span coverage check returns
+       ``ENOENT``), so the GPU never runs the work. The kernel would have to
+       accept unmapped spans when soft faults are on before the hardware
+       question can be asked.
+   * - Queued PBE buffer copies on a G17P with fewer than 8 GPU cores
+     - Off on the 5-core A18 Pro
+     - On the A18 Pro (J700) queued PBE copies serialize: -2.3% at depth 4,
+       -7.1% at depth 8 (mesa#1240). The 20-core M4 Pro gains +6.5% to
+       +8.5% at depth 8 and about +8% at depth 16, so the gate is the active
+       core count, not the chip (mesa#2169).
    * - ``few_primitives``, ``fragment_busy`` on M4 Pro firmware V25G83
      - Off on M4 Pro
      - Firmware hangs or loses memory with them set (see the kernel's g17
@@ -200,12 +209,11 @@ Still to measure
   unverified.
 * ``VK_NV_cooperative_matrix2`` on AGX3B: the lowering exists only for AGX3C
   (M5).
-* ``AGX_CAP_PBE_QUEUED_BUFFER_COPY`` on the M4 Pro: G17P is off from an A18
-  Pro measurement only. If the M4 Pro gains, the gate needs a property that
-  separates the two (for example the GPU core count), not the chip id.
 * Strict sparse residency on G15G, G15S and G16G: check on hardware whether
   an unmapped access on the g16 runtime reads zero and drops stores, as
-  ``DRM_ASAHI_FEATURE_SOFT_FAULTS`` implies. If it does, the G17P path
+  ``DRM_ASAHI_FEATURE_SOFT_FAULTS`` implies. That first needs the kernel to
+  accept submissions whose spans are unmapped when soft faults are on (see
+  the kept gate above). If it does, the G17P path
   (``agx_chip_g17p_or_m5()`` in ``hk_buffer.c``, ``hk_descriptor_set.c``,
   ``hk_queue.c``, ``hk_shader.c``) can move to a soft-fault predicate.
 * G15C (M3 Max) capability rows, after linux#4168.
