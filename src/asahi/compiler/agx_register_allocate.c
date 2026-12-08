@@ -4257,9 +4257,10 @@ agx_ra(agx_context *ctx)
 
    if (force_spilling) {
       /* Even when testing spilling, we need enough room for preloaded/exported
-       * regs.
+       * regs and for every instruction's own late-kill sources, destinations,
+       * and spill-swap reserve.
        */
-      unsigned d = 24;
+      unsigned d = MAX2(24u, agx_spill_min_registers(ctx));
       unsigned max_ncomps = 8;
 
       agx_foreach_instr_global(ctx, I) {
@@ -4284,7 +4285,9 @@ agx_ra(agx_context *ctx)
          }
       }
 
-      max_possible_regs = ALIGN_POT(d, util_next_power_of_two(max_ncomps));
+      max_possible_regs =
+         MIN2(ALIGN_POT(d, util_next_power_of_two(max_ncomps)),
+              max_possible_regs);
    } else if (ctx->key->is_helper) {
       /* The helper program is unspillable and has a limited register file */
       max_possible_regs = 32;
