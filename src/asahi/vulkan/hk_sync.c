@@ -3706,6 +3706,10 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
    if (!tail && !start_stamps_ordered(cmd)) {
       st->lead_ts = req;
       st->lead_scope = src_kinds ? scope : HK_SYNC_QRESET;
+      if (cmd->render_pack.head_open &&
+          cmd->render_pack.head_epoch + 1 == cmd->sync.epoch) {
+         cmd->render_pack.head_epoch = cmd->sync.epoch;
+      }
       return;
    }
 
