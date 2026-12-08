@@ -2778,8 +2778,9 @@ hk_CmdBindDescriptorBuffersEXT(
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   /* The push descriptor buffer (bufferlessPushDescriptors is false) is never
-    * read: push descriptors keep their own command-buffer storage. */
+   /* Push descriptors keep their own command-buffer storage
+    * (bufferlessPushDescriptors is true) and do not require or read a bound
+    * push descriptor buffer. */
    assert(bufferCount <= HK_MAX_DESCRIPTOR_BUFFERS);
    for (uint32_t i = 0; i < bufferCount; i++)
       cmd->state.descriptor_buffers[i] = pBindingInfos[i].address;

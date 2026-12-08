@@ -119,11 +119,14 @@ main(int argc, char **argv)
       return check_m5_rt_layout_pack_overflow();
    if (argc > 1 && !strcmp(argv[1], "--check-m5-rt-layout-nulls"))
       return check_m5_rt_layout_nulls();
-   /* Shipped M5 layout: 24 cliques (768 thread slots), depth 232, 1 level,
-    * 512 B driver payload. Verify it stays within the occupancy ceiling. */
-   CHECK(HK_M5_RT_SHIPPED_CLIQUES == 24u);
-   CHECK(HK_M5_RT_SHIPPED_CLIQUES * 32u <=
+   /* Shipped M5 layout: 40 cliques (1280 thread slots), depth 232, 1 level,
+    * 128 B driver payload. Verify it covers the full 1024-thread workgroup
+    * occupancy ceiling, stays within the 12-bit Stage-B ray_id cap (128
+    * cliques = 4096 threads), and stays within the 24-bit driver-end limit. */
+   CHECK(HK_M5_RT_SHIPPED_CLIQUES == 40u);
+   CHECK(HK_M5_RT_SHIPPED_CLIQUES * 32u >=
          agx_occupancy_for_register_count(1).max_threads);
+   CHECK(HK_M5_RT_SHIPPED_CLIQUES <= 128u);
    const struct hk_m5_rt_layout shipped = {
       .cliques = HK_M5_RT_SHIPPED_CLIQUES,
       .depth = 232,
@@ -132,11 +135,11 @@ main(int argc, char **argv)
       .driver_B = HK_M5_RT_S10_STRIDE_B,
    };
    const uint64_t shipped_packed = hk_m5_rt_pack_layout(&shipped);
-   CHECK(shipped_packed == UINT64_C(0x02000000180100e8));
+   CHECK(shipped_packed == UINT64_C(0x00800000280100e8));
    uint32_t stacks, driver, total;
    CHECK(hk_m5_rt_layout_ends(shipped_packed, &stacks, &driver, &total));
    CHECK(stacks == 0x68000u + HK_M5_RT_SHIPPED_CLIQUES * 32u * 232u * 8u);
-   CHECK(driver == stacks + HK_M5_RT_SHIPPED_CLIQUES * 32u * 512u);
+   CHECK(driver == stacks + HK_M5_RT_SHIPPED_CLIQUES * 32u * 128u);
    CHECK(driver <= 0xffffffu);
    CHECK(total == driver + HK_M5_RT_SHIPPED_CLIQUES * 256u);
 

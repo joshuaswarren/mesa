@@ -630,10 +630,11 @@ nv50_draw_elements(struct nv50_context *nv50, bool shorten,
          nouveau_fence_wait(buf->fence_wr, &nv50->base.debug);
 
       while (instance_count--) {
+         if (!PUSH_SPACE_EX(push, 18, 0, 1))
+            return;
          BEGIN_NV04(push, NV50_3D(VERTEX_BEGIN_GL), 1);
          PUSH_DATA (push, prim);
 
-         PUSH_SPACE_EX(push, 16, 0, 1);
          PUSH_REF1(push, buf->bo, NOUVEAU_BO_RD | buf->domain);
 
          switch (index_size) {

@@ -473,7 +473,7 @@ nve4_state_validate_cp(struct nvc0_context *nvc0, uint32_t mask)
    return ret;
 }
 
-static void
+static bool
 nve4_compute_upload_input(struct nvc0_context *nvc0,
                           const struct pipe_grid_info *info)
 {
@@ -482,6 +482,14 @@ nve4_compute_upload_input(struct nvc0_context *nvc0,
    uint64_t address;
 
    address = screen->uniform_bo->offset + NVC0_CB_AUX_INFO(5);
+
+   if (unlikely(info->indirect)) {
+      if (!PUSH_SPACE_EX(push, 32, 0, 1))
+         return false;
+   } else {
+      if (!PUSH_SPACE(push, 18))
+         return false;
+   }
 
    BEGIN_NVC0(push, NVE4_CP(UPLOAD_DST_ADDRESS_HIGH), 2);
    PUSH_DATAh(push, address + NVC0_CB_AUX_GRID_INFO(0));
@@ -494,7 +502,6 @@ nve4_compute_upload_input(struct nvc0_context *nvc0,
       struct nv04_resource *res = nv04_resource(info->indirect);
       uint32_t offset = res->offset + info->indirect_offset;
 
-      PUSH_SPACE_EX(push, 32, 0, 1);
       PUSH_REF1(push, res->bo, NOUVEAU_BO_RD | res->domain);
 
       BEGIN_1IC0(push, NVE4_CP(UPLOAD_EXEC), 1 + 8);
@@ -513,6 +520,7 @@ nve4_compute_upload_input(struct nvc0_context *nvc0,
 
    BEGIN_NVC0(push, NVE4_CP(FLUSH), 1);
    PUSH_DATA (push, NVE4_COMPUTE_FLUSH_CB);
+   return true;
 }
 
 static inline void
@@ -760,11 +768,14 @@ nve4_compute_alloc_launch_desc(struct nouveau_context *nv,
    return ptr;
 }
 
-static void
+static bool
 nve4_upload_indirect_desc(struct nouveau_pushbuf *push,
                           struct nv04_resource *res,  uint64_t gpuaddr,
                           uint32_t length, uint32_t bo_offset)
 {
+   if (!PUSH_SPACE_EX(push, 32, 0, 1))
+      return false;
+
    BEGIN_NVC0(push, NVE4_CP(UPLOAD_DST_ADDRESS_HIGH), 2);
    PUSH_DATAh(push, gpuaddr);
    PUSH_DATA (push, gpuaddr);
@@ -772,13 +783,13 @@ nve4_upload_indirect_desc(struct nouveau_pushbuf *push,
    PUSH_DATA (push, length);
    PUSH_DATA (push, 1);
 
-   PUSH_SPACE_EX(push, 32, 0, 1);
    PUSH_REF1(push, res->bo, NOUVEAU_BO_RD | res->domain);
 
    BEGIN_1IC0(push, NVE4_CP(UPLOAD_EXEC), 1 + (length / 4));
    PUSH_DATA (push, NVE4_COMPUTE_UPLOAD_EXEC_LINEAR | (0x08 << 1));
    nouveau_pushbuf_data(push, res->bo, bo_offset,
                         NVC0_IB_ENTRY_1_NO_PREFETCH | length);
+   return true;
 }
 
 void
@@ -823,7 +834,10 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    else
       nve4_compute_setup_launch_desc(nvc0, desc, info);
 
-   nve4_compute_upload_input(nvc0, info);
+   if (!nve4_compute_upload_input(nvc0, info)) {
+      ret = -1;
+      goto out_unlock;
+   }
 
 #ifndef NDEBUG
    if (debug_get_num_option("NV50_PROG_DEBUG", 0)) {
@@ -842,6 +856,11 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       struct nv04_resource *res = nv04_resource(info->indirect);
       uint32_t offset = res->offset + info->indirect_offset;
 
+      if (!PUSH_SPACE(push, 72)) {
+         ret = -1;
+         goto out_unlock;
+      }
+
       /* upload the descriptor */
       BEGIN_NVC0(push, NVE4_CP(UPLOAD_DST_ADDRESS_HIGH), 2);
       PUSH_DATAh(push, desc_gpuaddr);
@@ -854,20 +873,28 @@ nve4_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       PUSH_DATAp(push, (const uint32_t *)desc, 256 / 4);
 
       if (nvc0->screen->compute->oclass >= GP100_COMPUTE_CLASS) {
-         nve4_upload_indirect_desc(push, res, desc_gpuaddr + 48, 12, offset);
+         if (!nve4_upload_indirect_desc(push, res, desc_gpuaddr + 48, 12, offset)) {
+            ret = -1;
+            goto out_unlock;
+         }
       } else {
          /* overwrite griddim_x and griddim_y as two 32-bits integers even
           * if griddim_y must be a 16-bits integer */
-         nve4_upload_indirect_desc(push, res, desc_gpuaddr + 48, 8, offset);
-
-         /* overwrite the 16 high bits of griddim_y with griddim_z because
-          * we need (z << 16) | x */
-         nve4_upload_indirect_desc(push, res, desc_gpuaddr + 54, 4, offset + 8);
+         if (!nve4_upload_indirect_desc(push, res, desc_gpuaddr + 48, 8, offset) ||
+             /* overwrite the 16 high bits of griddim_y with griddim_z because
+              * we need (z << 16) | x */
+             !nve4_upload_indirect_desc(push, res, desc_gpuaddr + 54, 4, offset + 8)) {
+            ret = -1;
+            goto out_unlock;
+         }
       }
    }
 
    /* upload descriptor and flush */
-   PUSH_SPACE_EX(push, 32, 1, 0);
+   if (!PUSH_SPACE_EX(push, 32, 1, 0)) {
+      ret = -1;
+      goto out_unlock;
+   }
    PUSH_REF1(push, screen->text, NV_VRAM_DOMAIN(&screen->base) | NOUVEAU_BO_RD);
    BEGIN_NVC0(push, NVE4_CP(LAUNCH_DESC_ADDRESS), 1);
    PUSH_DATA (push, desc_gpuaddr >> 8);

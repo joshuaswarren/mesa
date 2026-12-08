@@ -294,6 +294,63 @@ agx3_scs_encode_epilogue(enum agx_isa_encoding enc,
                            sizeof(fields) / sizeof(fields[0]), out, length);
 }
 
+bool
+agx3_scs_decode_epilogue(enum agx_isa_encoding enc, const uint8_t *bytes,
+                         size_t length, struct agx3_scs_epilogue_desc *out)
+{
+   if (out == NULL)
+      return false;
+   memset(out, 0, sizeof(*out));
+   if (enc != AGX_ISA_ENCODING_AGX3C || bytes == NULL || length != 16)
+      return false;
+
+   const uint16_t w0 = word(bytes, 0), w1 = word(bytes, 1);
+   const uint16_t w2 = word(bytes, 2), w3 = word(bytes, 3);
+   const uint16_t w4 = word(bytes, 4), w5 = word(bytes, 5);
+   const uint16_t base =
+      (uint16_t)(((w2 >> 12) & 0xfu) | (((w3 >> 14) & 1u) << 4) |
+                 (((w1 >> 10) & 1u) << 5) | (((w1 >> 15) & 1u) << 6) |
+                 (((w0 >> 8) & 3u) << 7));
+   const uint16_t index =
+      (uint16_t)(((w5 >> 4) & 3u) | (((w5 >> 7) & 0x1fu) << 2) |
+                 (((w5 >> 13) & 1u) << 7) | ((w4 & 1u) << 8));
+   if (base >= 256 || index >= 256)
+      return false;
+
+   const int16_t byte_offset = (int16_t)decode_c_offset(bytes, true);
+   const bool index_kill = (w4 >> 6) & 1u;
+   const bool base_kill = (w2 >> 7) & 1u;
+   static const uint8_t masks[] = {1, 3, 15, 2, 4, 5, 6, 7,
+                                   8, 9, 10, 11, 12, 13, 14};
+   static const uint8_t selectors[] = {2, 4};
+
+   for (unsigned m = 0; m < sizeof(masks); ++m) {
+      for (unsigned s = 0; s < sizeof(selectors); ++s) {
+         for (unsigned mk = 0; mk < 2; ++mk) {
+            const struct agx3_scs_epilogue_desc d = {
+               .index = index,
+               .base_register = base,
+               .byte_offset = byte_offset,
+               .component_mask = masks[m],
+               .address_selector = selectors[s],
+               .index_kill = index_kill,
+               .base_kill = base_kill,
+               .c_load_marker = mk != 0,
+            };
+            uint8_t canonical[AGX3_SCS_MAX_LENGTH], canonical_length = 0;
+            if (agx3_scs_encode_epilogue(enc, &d, canonical,
+                                         &canonical_length) &&
+                canonical_length == length &&
+                !memcmp(canonical, bytes, length)) {
+               *out = d;
+               return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 /* G17P's register file is 192 halves. */
 #define AGX3B_SCS_TOUCH_HALVES 192u
 
