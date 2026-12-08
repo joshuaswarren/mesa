@@ -49,8 +49,9 @@ enum agx_chip_cap {
    /* Large buffer-to-buffer copies (>= 32 MiB, >= 64 MiB combined working set)
     * benefit from writing the destination through a linear RGBA32_UINT PBE
     * storage texel buffer instead of batched compute stores without serializing
-    * across queued copies. Measured on G16G, G17C, and G17G; G17P serializes
-    * queued PBE copies. */
+    * across queued copies. Measured on G15G, G15S, G16G, G17P (M4 Pro), G17C,
+    * G17G and G17S. The 5-core A18 Pro (G17P) serializes queued PBE copies, so
+    * Borealis also requires 8 active GPU cores (hk_pbe_queued_buffer_copy()). */
    AGX_CAP_PBE_QUEUED_BUFFER_COPY = 1u << 6,
 
    /* The vertex state can carry 128 API output components and their
@@ -73,7 +74,7 @@ enum agx_chip_cap {
 #define AGX_CAPS_G17P                                                          \
    (AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |   \
     AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |                   \
-    AGX_CAP_VARYING_OUTPUT_128)
+    AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY)
 
 /* What the M5 parts (G17G, G17S, G17C, G17D) share. */
 #define AGX_CAPS_M5                                                            \
