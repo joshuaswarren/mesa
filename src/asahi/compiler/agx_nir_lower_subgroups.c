@@ -726,15 +726,12 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
    /* The native float reduce treats denormals as zeros of their sign and does
     * not preserve them. Under DenormFlushToZero 32,
     * agx_nir_flush_subgroup_minmax() flushes every lane's FP32 input to zero
-    * before the reduction, so M5's 1-instruction native simd_reduce produces
-    * exact flushed results while DenormPreserve 32 keeps the shuffle tree.
-    * Both native_shuffle_xor and m5_float_minmax encode identically across
-    * compute and graphics stages on AGX3C. */
+    * before the reduction, so both G17P compute and M5's 1-instruction native
+    * simd_reduce produce exact flushed results while DenormPreserve 32 keeps
+    * the shuffle tree. Both native_shuffle_xor and m5_float_minmax encode
+    * identically across compute and graphics stages on AGX3C. */
    const bool preserve32 =
       nir_is_denorm_preserve(s->info.float_controls_execution_mode, 32);
-   const bool denorm32_exact =
-      nir_is_denorm_flush_to_zero(s->info.float_controls_execution_mode, 32) ||
-      preserve32;
 
    if (g17p) {
       return (struct agx_subgroup_lower_options){
@@ -742,7 +739,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .g17p_clustered_float = true,
          .emulates_ufind_msb = true,
          .native_shuffle_xor = compute,
-         .m5_float_minmax = compute && !denorm32_exact,
+         .m5_float_minmax = compute && !preserve32,
          .native_quad = true,
       };
    } else if (m5) {
