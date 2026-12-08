@@ -4361,6 +4361,12 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          return NULL;
    }
 
+   if ((*ptr) != NULL && compute && ptr == &cmd->current_cs.post_gfx &&
+       (*ptr)->sync.heap_reset_only && !cmd->sync.heap_reset_recording &&
+       !cmd->sync.pin_cs) {
+      hk_sync_promote_heap_reset(cmd, *ptr);
+   }
+
    if ((*ptr) == NULL) {
       /* Close any earlier post-graphics stream before creating a new render
        * stream (for example, a resumed pass that recorded a marker before its
@@ -4972,10 +4978,13 @@ hk_flush_oq_pending(struct hk_cmd_buffer *cmd)
 
    const uint8_t saved_kind = cmd->sync.kind_override;
    const bool saved_oq_single = cmd->sync.oq_single_render_post_gfx;
+   const bool saved_heap_rec = cmd->sync.heap_reset_recording;
    cmd->sync.kind_override = HK_SYNC_STAMP;
    cmd->sync.oq_single_render_post_gfx = true;
+   cmd->sync.heap_reset_recording = false;
    struct hk_cs *cs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
+   cmd->sync.heap_reset_recording = saved_heap_rec;
    cmd->sync.oq_single_render_post_gfx = saved_oq_single;
    cmd->sync.kind_override = saved_kind;
    if (!cs || vk_command_buffer_has_error(&cmd->vk))

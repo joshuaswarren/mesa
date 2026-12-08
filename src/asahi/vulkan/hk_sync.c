@@ -1510,6 +1510,20 @@ note_last(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 void
+hk_sync_promote_heap_reset(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!cs || !cs->sync.heap_reset_only)
+      return;
+   cs->sync.heap_reset_only = false;
+   cs->sync.kind |= HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   note_last(cmd, cs);
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
+   req_for_kinds(cmd, cs->sync.kind, dep);
+   hk_sync_stream_wait(cs, dep);
+   cmd->sync.epoch++;
+}
+
+void
 hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                        struct hk_cs **slot, bool compute)
 {
@@ -1554,7 +1568,11 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->sync.seq = ++st->next_seq;
    }
 
-   cs->sync.kind = stream_kind(cmd, slot, compute);
+   const bool heap_reset_only =
+      post_gfx && st->heap_reset_recording && st->pass_heap_slot != 0 &&
+      !st->kind_override;
+   cs->sync.heap_reset_only = heap_reset_only;
+   cs->sync.kind = heap_reset_only ? 0 : stream_kind(cmd, slot, compute);
    if (compute && (cs->sync.kind & HK_SYNC_XFER)) {
       if (cmd->sync.xfer_depth && !cmd->sync.brl_transition_active &&
           !cmd->sync.kind_override && cmd->sync.xfer_dst.img_bloom_known)
@@ -1568,7 +1586,7 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool xfer_render = !compute && cs->sync.kind == HK_SYNC_XFER;
    const bool query_only = cs->sync.kind == HK_SYNC_STAMP ||
                            cs->sync.kind == HK_SYNC_QRESET;
-   if (!query_only &&
+   if (!heap_reset_only && !query_only &&
        ((cs->sync.kind != HK_SYNC_GFX && !xfer_render) ||
         slot == &cmd->current_cs.pre_gfx || slot == &cmd->current_cs.post_gfx))
       cs->sync.kind |= HK_SYNC_GFX_MEM;
@@ -1625,6 +1643,10 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
             dep_max(&dep[sq], &st->req[k][sq]);
       }
+   } else if (heap_reset_only) {
+      /* A pure ring-heap-slot reset depends only on the render using its slot
+       * (added below) and earlier users of the same slot (pass_heap_slot). */
+      memset(dep, 0, sizeof(dep));
    } else if (post_gfx && cs->sync.kind == HK_SYNC_STAMP &&
               st->oq_single_render_post_gfx) {
       /* Single-render occlusion availability depends only on this render
@@ -1750,7 +1772,8 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       st->pass_heap_last[sq] = hk_sync_later(st->pass_heap_last[sq], cs);
    }
 
-   note_last(cmd, cs);
+   if (!heap_reset_only)
+      note_last(cmd, cs);
    if (st->brl_transition_active) {
       cs->sync.brl_transition = true;
       cs->sync.brl_carry = st->brl_transition_carry;
@@ -2893,7 +2916,7 @@ stamp_covered(struct hk_cmd_buffer *cmd, struct hk_cs *tail,
 static bool
 stamp_only(const struct hk_cs *cs)
 {
-   return !(cs->sync.kind & HK_SYNC_ALL);
+   return !cs->sync.heap_reset_only && !(cs->sync.kind & HK_SYNC_ALL);
 }
 
 /* Whether tail ends HK_SYNC_STAMP_CARRIER_RUN timestamp streams in a row:
@@ -3454,6 +3477,8 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
          if (!carrier)
             carrier = hk_cmd_buffer_get_cs_general(
                cmd, &cmd->current_cs.post_gfx, true);
+         else if (carrier->sync.heap_reset_only)
+            hk_sync_promote_heap_reset(cmd, carrier);
          if (carrier && carrier->imm_writes.size) {
             hk_dispatch_imm_writes(cmd, carrier);
             carrier = cmd->current_cs.post_gfx;
@@ -3978,6 +4003,7 @@ hk_sync_heap_used(struct hk_cmd_buffer *cmd)
        * appends the heap-reset write to it, so promote it to HK_SYNC_GFX so
        * later heap passes and graphics barriers wait for the reset. */
       struct hk_cs *post = cmd->current_cs.post_gfx;
+      post->sync.heap_reset_only = false;
       if (!(post->sync.kind & HK_SYNC_GFX)) {
          post->sync.kind |= HK_SYNC_GFX | HK_SYNC_GFX_MEM;
          note_last(cmd, post);
@@ -4974,6 +5000,156 @@ resolve_submit_single_stream(struct hk_queue *queue,
    return true;
 }
 
+bool
+hk_sync_cs_is_deferrable_heap_reset(const struct hk_queue *queue,
+                                    const struct hk_cs *cs)
+{
+   return !queue->sync.serialize && cs && cs->type == HK_CS_CDM &&
+          cs->sync.heap_reset_only && cs->sync.heap_slot > 0 &&
+          cs->sync.heap_slot <= HK_HEAP_SLOTS && cs->stats.calls == 0 &&
+          !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
+          !cs->timestamp.vtx_end.handle && !cs->oq_pending_count &&
+          !cs->oq_stamps.size && !cs->query_access &&
+          !cs->query_access_untracked && !cs->query_access_ranges.size &&
+          !cs->imm_write_query_ranges.size && !cs->imm_write_query_untracked &&
+          !cs->query_reset_pending;
+}
+
+struct hk_sync_deferred_reset {
+   struct hk_cs *cs;
+   struct hk_sync_resolved res;
+   struct hk_sync_resolved *slot_ptr;
+   struct hk_sync_resolved *out_ptr;
+   bool simultaneous;
+};
+
+struct hk_sync_flushed_reset {
+   struct hk_cs *before_cs;
+   struct hk_sync_deferred_reset entry;
+};
+
+static void
+sync_finish_resolved_chain_and_prune(struct hk_queue *queue, bool chain,
+                                     bool *seen_first,
+                                     uint32_t covered[HK_SYNC_NUM_SQ],
+                                     enum hk_sync_sq first_sq,
+                                     struct hk_cs *cs,
+                                     struct hk_sync_resolved *r,
+                                     bool chain_first, bool first_cdm_is_flush)
+{
+   const unsigned sq = hk_sync_sq(cs);
+   if (chain) {
+      bool covers = false;
+
+      if (!*seen_first) {
+         /* This is the first command. */
+         *seen_first = true;
+         covers = true;
+      } else {
+         for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
+            const uint16_t b = r->barrier[d];
+            if (b != DRM_ASAHI_BARRIER_NONE && covered[d] != 0 &&
+                covered[d] <= b)
+               covers = true;
+         }
+         if (!covers) {
+            /* The first command is index 1 on its subqueue. */
+            r->barrier[first_sq] = 1;
+            covers = true;
+         }
+      }
+
+      if (covers && covered[sq] == 0)
+         covered[sq] = r->index;
+   }
+
+   /* Prune exact historical priors already retired on the queue timeline
+    * before computing ta_split so stale ordinals (e.g. an old GFX_MEM
+    * render) do not block fragment-only barriers or direct submission. */
+   if (queue->sync.exact_prior) {
+      for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
+         const uint64_t ret = queue->sync.retired_ord[d];
+         if (ret) {
+            if (r->prior[d] <= ret)
+               r->prior[d] = 0;
+            if (r->prior_ta[d] <= ret)
+               r->prior_ta[d] = 0;
+         }
+      }
+   }
+
+   /* A render's vertex half may wait for less than its fragment half
+    * only when the kernel orders the halves separately and nothing
+    * above raised the whole render's fields afterwards (the
+    * first-command chain only touches barrier[]; tile hazards raise
+    * both halves): recompute, and keep the vertex half at least as
+    * strict as before. */
+   r->ta_split = false;
+   if (cs->type != HK_CS_CDM && (chain_first || first_cdm_is_flush)) {
+      memcpy(r->barrier_ta, r->barrier, sizeof(r->barrier_ta));
+      memcpy(r->prior_ta, r->prior, sizeof(r->prior_ta));
+   } else if (cs->type != HK_CS_CDM) {
+      if (cs->m5_vertex_tps) {
+         r->barrier_ta[HK_SYNC_VDM] = r->barrier[HK_SYNC_VDM];
+         r->prior_ta[HK_SYNC_VDM] = r->prior[HK_SYNC_VDM];
+      }
+      for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
+         r->ta_split |= r->barrier_ta[d] != r->barrier[d] ||
+                        r->prior_ta[d] != r->prior[d];
+      }
+   }
+}
+
+static void
+sync_flush_deferred_slot(struct hk_queue *queue, struct submit_state *ss,
+                         struct hk_sync_deferred_reset deferred[HK_HEAP_SLOTS],
+                         uint8_t defer_order[HK_HEAP_SLOTS],
+                         unsigned *defer_count, unsigned hs, bool chain,
+                         bool *seen_first, uint32_t covered[HK_SYNC_NUM_SQ],
+                         enum hk_sync_sq first_sq, bool chain_first,
+                         bool first_cdm_is_flush, struct hk_cs *before_cs,
+                         struct util_dynarray *flushed_in_cb)
+{
+   struct hk_sync_deferred_reset *d = &deferred[hs];
+   if (!d->cs)
+      return;
+
+   d->res.index = ++ss->count[HK_SYNC_CDM];
+   const hk_sync_value idx = (hk_sync_value)d->res.index;
+   if (ss->heap_mask[HK_SYNC_CDM] & BITFIELD_BIT(hs)) {
+      ss->last_heap_slot[hs][HK_SYNC_CDM] =
+         value_max(ss->last_heap_slot[hs][HK_SYNC_CDM], idx);
+   } else {
+      ss->last_heap_slot[hs][HK_SYNC_CDM] = idx;
+      ss->heap_mask[HK_SYNC_CDM] |= BITFIELD_BIT(hs);
+   }
+   if (before_cs) {
+      *d->slot_ptr = d->res;
+      struct hk_sync_flushed_reset f = {
+         .before_cs = before_cs,
+         .entry = *d,
+      };
+      util_dynarray_append(flushed_in_cb, f);
+   } else {
+      sync_finish_resolved_chain_and_prune(queue, chain, seen_first, covered,
+                                           first_sq, d->cs, &d->res,
+                                           chain_first, first_cdm_is_flush);
+      *d->slot_ptr = d->res;
+      if (d->out_ptr && !d->simultaneous)
+         *d->out_ptr = d->res;
+   }
+
+   d->cs = NULL;
+   for (unsigned i = 0; i < *defer_count; ++i) {
+      if (defer_order[i] == hs) {
+         memmove(&defer_order[i], &defer_order[i + 1],
+                 (*defer_count - 1 - i) * sizeof(defer_order[0]));
+         (*defer_count)--;
+         break;
+      }
+   }
+}
+
 static ATTRIBUTE_NOINLINE bool
 resolve_submit_general(struct hk_queue *queue,
                        struct hk_cmd_buffer *const *cmdbufs, unsigned count,
@@ -5109,6 +5285,10 @@ resolve_submit_general(struct hk_queue *queue,
 
    struct util_dynarray submitted;
    util_dynarray_init(&submitted, NULL);
+   struct hk_sync_deferred_reset deferred[HK_HEAP_SLOTS] = {0};
+   uint8_t defer_order[HK_HEAP_SLOTS] = {0};
+   unsigned defer_count = 0;
+   struct util_dynarray flushed_in_cb = UTIL_DYNARRAY_INIT;
 
    if (first_cdm_is_flush) {
       /* A sparse-binding flush opens the payload; it is a compute command
@@ -5159,16 +5339,71 @@ resolve_submit_general(struct hk_queue *queue,
             p_atomic_read(&hk_cmd_buffer_device(cmd)->buffer_alias_mem_gen);
 
       assert(!cmd->sync.lead_ts_vdm);
-      /* Positions first: cuts point at streams of this command buffer. */
+      if (cmd->sync.heap_pass && defer_count) {
+         while (defer_count)
+            sync_flush_deferred_slot(queue, &ss, deferred, defer_order,
+                                     &defer_count, defer_order[0], chain,
+                                     &seen_first, covered, first_sq,
+                                     chain_first, first_cdm_is_flush, NULL,
+                                     NULL);
+      }
+
+      util_dynarray_clear(&flushed_in_cb);
+
+      struct hk_sync_resolved *cmd_out_base = out;
+      unsigned cmd_stream_idx = 0;
       list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-         submit_sync(&ss, cs)->index = ++ss.count[hk_sync_sq(cs)];
          if (!simultaneous && unlikely(alias_mem_stale) &&
              cs->sync.alias_image_render)
             cs->sync.kind |= HK_SYNC_GFX_MEM;
-      }
 
-      list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
-         struct hk_sync_resolved *r = submit_sync(&ss, cs);
+         struct hk_sync_resolved *slot_ptr = submit_sync(&ss, cs);
+         struct hk_sync_resolved *stream_out_ptr =
+            cmd_out_base ? &cmd_out_base[cmd_stream_idx] : NULL;
+         cmd_stream_idx++;
+
+         const bool deferrable = hk_sync_cs_is_deferrable_heap_reset(queue, cs);
+
+         if (!deferrable && hk_sync_heap_slots(&cs->sync)) {
+            u_foreach_bit(hs, hk_sync_heap_slots(&cs->sync)) {
+               if (deferred[hs].cs)
+                  sync_flush_deferred_slot(queue, &ss, deferred, defer_order,
+                                           &defer_count, hs, chain, &seen_first,
+                                           covered, first_sq, chain_first,
+                                           first_cdm_is_flush, cs,
+                                           &flushed_in_cb);
+            }
+         }
+         if (defer_count) {
+            for (unsigned j = 0; j < defer_count; ) {
+               const unsigned hs = defer_order[j];
+               if (cs->sync.dep[HK_SYNC_CDM].cut == deferred[hs].cs ||
+                   cs->sync.dep_ta[HK_SYNC_CDM].cut == deferred[hs].cs) {
+                  sync_flush_deferred_slot(queue, &ss, deferred, defer_order,
+                                           &defer_count, hs, chain, &seen_first,
+                                           covered, first_sq, chain_first,
+                                           first_cdm_is_flush, cs,
+                                           &flushed_in_cb);
+               } else {
+                  j++;
+               }
+            }
+         }
+         if (deferrable) {
+            const unsigned hs = cs->sync.heap_slot - 1;
+            if (deferred[hs].cs)
+               sync_flush_deferred_slot(queue, &ss, deferred, defer_order,
+                                        &defer_count, hs, chain, &seen_first,
+                                        covered, first_sq, chain_first,
+                                        first_cdm_is_flush, cs, &flushed_in_cb);
+         }
+
+         struct hk_sync_resolved tmp_res;
+         struct hk_sync_resolved *r = deferrable ? &tmp_res : slot_ptr;
+         if (!deferrable)
+            r->index = ++ss.count[hk_sync_sq(cs)];
+         else
+            r->index = 0;
          const uint8_t kind = submit_stream_kind(cs, alias_mem_stale);
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
             /* Safety net: a wait on a stream positioned after
@@ -5269,6 +5504,18 @@ resolve_submit_general(struct hk_queue *queue,
                                    &r->prior_ta[sq], 0);
                }
             }
+         }
+
+         if (deferrable) {
+            const unsigned hs = cs->sync.heap_slot - 1;
+            deferred[hs] = (struct hk_sync_deferred_reset){
+               .cs = cs,
+               .res = tmp_res,
+               .slot_ptr = slot_ptr,
+               .out_ptr = stream_out_ptr,
+               .simultaneous = simultaneous,
+            };
+            defer_order[defer_count++] = hs;
          }
       }
 
@@ -5423,11 +5670,37 @@ resolve_submit_general(struct hk_queue *queue,
 
       const uint64_t vdm_base = queue->sync.submitted[HK_SYNC_VDM];
       const unsigned mem_k = util_logbase2(HK_SYNC_GFX_MEM);
+      unsigned flushed_pos = 0;
+      const unsigned flushed_total =
+         util_dynarray_num_elements(&flushed_in_cb,
+                                    struct hk_sync_flushed_reset);
       list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+         while (flushed_pos < flushed_total) {
+            struct hk_sync_flushed_reset *f =
+               util_dynarray_element(&flushed_in_cb,
+                                     struct hk_sync_flushed_reset, flushed_pos);
+            if (f->before_cs != cs)
+               break;
+            sync_finish_resolved_chain_and_prune(queue, chain, &seen_first,
+                                                 covered, first_sq, f->entry.cs,
+                                                 &f->entry.res, chain_first,
+                                                 first_cdm_is_flush);
+            *f->entry.slot_ptr = f->entry.res;
+            if (f->entry.out_ptr && !f->entry.simultaneous)
+               *f->entry.out_ptr = f->entry.res;
+            flushed_pos++;
+         }
+
          const unsigned sq = hk_sync_sq(cs);
          struct hk_sync_resolved *r = submit_sync(&ss, cs);
          const uint8_t kind = submit_stream_kind(cs, alias_mem_stale);
          submit_ever[sq] |= kind;
+
+         if (hk_sync_cs_is_deferrable_heap_reset(queue, cs)) {
+            if (out)
+               out++;
+            continue;
+         }
 
          u_foreach_bit(hs, hk_sync_heap_slots(&cs->sync)) {
             const hk_sync_value idx = (hk_sync_value)r->index;
@@ -5451,76 +5724,13 @@ resolve_submit_general(struct hk_queue *queue,
          if (queue->sync.exact_prior && cs->type == HK_CS_VDM) {
             const uint64_t bloom =
                (kind & HK_SYNC_GFX_MEM) ? UINT64_MAX
-                                                 : cs->sync.att_bloom;
+                                        : cs->sync.att_bloom;
             vdm_att_ring_add(&queue->sync, vdm_base + r->index, bloom);
          }
 
-         if (chain) {
-            bool covers = false;
-
-            if (!seen_first) {
-               /* This is the first command. */
-               seen_first = true;
-               covers = true;
-            } else {
-               for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
-                  const uint16_t b = r->barrier[d];
-                  if (b != DRM_ASAHI_BARRIER_NONE && covered[d] != 0 &&
-                      covered[d] <= b)
-                     covers = true;
-               }
-               if (!covers) {
-                  /* The first command is index 1 on its subqueue. */
-                  r->barrier[first_sq] = 1;
-                  covers = true;
-               }
-            }
-
-            if (covers && covered[sq] == 0)
-               covered[sq] = r->index;
-         }
-
-         /* Prune exact historical priors already retired on the queue timeline
-          * before computing ta_split so stale ordinals (e.g. an old GFX_MEM
-          * render) do not block fragment-only barriers or direct submission. */
-         if (queue->sync.exact_prior) {
-            for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
-               const uint64_t ret = queue->sync.retired_ord[d];
-               if (ret) {
-                  if (r->prior[d] <= ret)
-                     r->prior[d] = 0;
-                  if (r->prior_ta[d] <= ret)
-                     r->prior_ta[d] = 0;
-               }
-            }
-         }
-
-         /* A render's vertex half may wait for less than its fragment half
-          * only when the kernel orders the halves separately and nothing
-          * above raised the whole render's fields afterwards (the
-          * first-command chain only touches barrier[]; tile hazards raise
-          * both halves): recompute, and keep the vertex half at least as
-          * strict as before. */
-         r->ta_split = false;
-         if (cs->type != HK_CS_CDM && (chain_first || first_cdm_is_flush)) {
-            memcpy(r->barrier_ta, r->barrier, sizeof(r->barrier_ta));
-            memcpy(r->prior_ta, r->prior, sizeof(r->prior_ta));
-         } else if (cs->type != HK_CS_CDM) {
-            /* M5: tiling whose pre-rasterization programs keep state in
-             * thread-private storage corrupts that state when it overlaps an
-             * earlier render's fragment work (Counter-Strike 2: one-frame
-             * garbage geometry and blocks, only for such renders). Such a
-             * render's vertex half keeps the whole render-subqueue prefix;
-             * its compute prefix may still be narrower. */
-            if (cs->m5_vertex_tps) {
-               r->barrier_ta[HK_SYNC_VDM] = r->barrier[HK_SYNC_VDM];
-               r->prior_ta[HK_SYNC_VDM] = r->prior[HK_SYNC_VDM];
-            }
-            for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
-               r->ta_split |= r->barrier_ta[d] != r->barrier[d] ||
-                              r->prior_ta[d] != r->prior[d];
-            }
-         }
+         sync_finish_resolved_chain_and_prune(queue, chain, &seen_first,
+                                              covered, first_sq, cs, r,
+                                              chain_first, first_cdm_is_flush);
 
          if (out) {
             if (!simultaneous)
@@ -5529,6 +5739,14 @@ resolve_submit_general(struct hk_queue *queue,
          }
       }
    }
+
+   while (defer_count) {
+      sync_flush_deferred_slot(queue, &ss, deferred, defer_order, &defer_count,
+                               defer_order[0], chain, &seen_first, covered,
+                               first_sq, chain_first, first_cdm_is_flush, NULL,
+                               NULL);
+   }
+   util_dynarray_fini(&flushed_in_cb);
 
    /* Every footprint of this ioctl stays live on the queue until the
     * timeline point it signals (queue_submit has already advanced it).

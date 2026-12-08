@@ -518,7 +518,8 @@ hk_render_pack_post_is_heap_reset(const struct hk_cs *post)
 {
    return post && post->type == HK_CS_CDM && post->stats.calls == 0 &&
           post->sync.heap_slot != 0 &&
-          post->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM) &&
+          (post->sync.heap_reset_only ||
+           post->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM)) &&
           !post->query_access && !post->query_access_untracked &&
           !post->query_access_ranges.size &&
           !post->imm_write_query_untracked &&
@@ -777,7 +778,8 @@ hk_render_pack_aux_cdm_refusal(const struct hk_cs *cs, bool is_post,
          return "api compute";
       if (!cs->stats.cmds)
          return "empty post-graphics";
-      if (cs->sync.kind != (HK_SYNC_GFX | HK_SYNC_GFX_MEM))
+      if (!cs->sync.heap_reset_only &&
+          cs->sync.kind != (HK_SYNC_GFX | HK_SYNC_GFX_MEM))
          return "aux sync kind";
    } else if (cs->stats.calls != 0) {
       if (!is_first && cs->render_pack_compute_internal)

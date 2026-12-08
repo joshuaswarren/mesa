@@ -436,6 +436,10 @@ struct hk_sync_stream {
    bool depth_only_pre_gfx;
    /* 1..HK_HEAP_SLOTS when this stream belongs to a geometry-heap slot pass. */
    uint8_t heap_slot;
+   /* Pure ring-heap-slot reset post-graphics stream: carries no application
+    * work, queries, markers, or timestamps, so barriers do not wait on it and
+    * submission can defer it behind disjoint-slot CDM work. */
+   bool heap_reset_only;
    /* A render packet can use several disjoint slots in one VDM stream. */
    uint8_t packed_heap_slots;
 };
@@ -516,6 +520,7 @@ struct hk_sync_state {
    /* Kind for streams created now. 0 infers from the recording context. */
    uint8_t kind_override;
    bool oq_single_render_post_gfx;
+   bool heap_reset_recording;
 
    /* Depth of transfer entry points on the stack. */
    uint16_t xfer_depth;
@@ -1066,6 +1071,9 @@ void hk_sync_end_rendering(struct hk_cmd_buffer *cmd, bool suspending);
 void hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_heap_used(struct hk_cmd_buffer *cmd);
 void hk_sync_heap_slot_used(struct hk_cmd_buffer *cmd, uint8_t slot);
+void hk_sync_promote_heap_reset(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+bool hk_sync_cs_is_deferrable_heap_reset(const struct hk_queue *queue,
+                                         const struct hk_cs *cs);
 
 /* Tile hazards: a written attachment of the pass instance being begun, then
  * the end of the list, before the instance creates its first stream. */

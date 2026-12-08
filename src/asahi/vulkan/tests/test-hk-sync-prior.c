@@ -5532,6 +5532,148 @@ main(void)
       T("two narrowed VDM priors union their blooms",
         d_two.rpack_vdm_img_bloom ==
            (hk_image_att_bloom(&img_a.vk) | hk_image_att_bloom(&img_b.vk)));
+
+      /* Pure ring-heap-slot post-graphics reset deferral behind disjoint CDM
+       * work, promotion on non-heap work, same-slot flush, and cross-submit
+       * last_heap_slot writeback. */
+      {
+         struct hk_queue *hq = new_queue(true);
+         struct hk_cmd_buffer *hc = new_cmd();
+
+         /* Pass 1 on ring slot 0 (encoded heap_slot = 1) with a pure
+          * heap_reset_only post_gfx CDM. */
+         hk_sync_begin_rendering(hc, false);
+         struct hk_cs *r1 = test_alloc(sizeof(*r1));
+         r1->type = HK_CS_VDM;
+         list_addtail(&r1->node, &hc->control_streams);
+         hk_sync_stream_created(hc, r1, &hc->current_cs.gfx, false);
+         hc->current_cs.gfx = r1;
+         hk_sync_heap_slot_used(hc, 0);
+
+         hc->sync.heap_reset_recording = true;
+         struct hk_cs *hr1 = test_alloc(sizeof(*hr1));
+         hr1->type = HK_CS_CDM;
+         list_addtail(&hr1->node, &hc->control_streams);
+         hk_sync_stream_created(hc, hr1, &hc->current_cs.post_gfx, true);
+         hc->sync.heap_reset_recording = false;
+         hc->current_cs.post_gfx = hr1;
+         hr1->stats.cmds = 1;
+         hk_sync_end_rendering(hc, false);
+         hc->current_cs.gfx = NULL;
+         hc->current_cs.post_gfx = NULL;
+
+         T("pure ring-heap-slot post_gfx marks heap_reset_only and kind 0",
+           hr1->sync.heap_reset_only && hr1->sync.kind == 0 &&
+           hr1->sync.heap_slot == 1 &&
+           hk_sync_cs_is_deferrable_heap_reset(hq, hr1));
+         T("heap_reset_only post_gfx does not advance last_any[CDM]",
+           hc->sync.last_any[HK_SYNC_CDM] == NULL);
+
+         /* Independent CDM dispatch after the pass does not wait on hr1. */
+         struct hk_cs *c1 = add(hc, true);
+         c1->stats.cmds = 1;
+         T("independent CDM after heap_reset_only does not cut on hr1",
+           c1->sync.dep[HK_SYNC_CDM].cut == NULL);
+
+         /* Resolve: c1 gets CDM ordinal 1, deferred hr1 flushes at submit end
+          * as CDM ordinal 2, waiting only on r1 (VDM 1), not on c1! */
+         T("deferred heap_reset_only submit resolves", submit(hq, hc));
+         T("disjoint CDM runs before deferred heap_reset_only",
+           c1->sync.resolved.index == 1 && hr1->sync.resolved.index == 2 &&
+           hr1->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           hr1->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+         T("deferred heap_reset_only updates queue last_heap_slot[0][CDM]",
+           hq->sync.last_heap_slot[0][HK_SYNC_CDM] == 2);
+
+         /* Next submit reusing slot 0 waits on previous submit's deferred
+          * heap reset (CDM ordinal 2). */
+         struct hk_cmd_buffer *hc2 = new_cmd();
+         hk_sync_begin_rendering(hc2, false);
+         struct hk_cs *r2 = test_alloc(sizeof(*r2));
+         r2->type = HK_CS_VDM;
+         list_addtail(&r2->node, &hc2->control_streams);
+         hk_sync_stream_created(hc2, r2, &hc2->current_cs.gfx, false);
+         hc2->current_cs.gfx = r2;
+         hk_sync_heap_slot_used(hc2, 0);
+         hk_sync_end_rendering(hc2, false);
+         T("cross-submit slot-1 reuse resolves", submit(hq, hc2));
+         T("cross-submit slot-1 reuse waits on prior deferred reset ordinal",
+           r2->sync.resolved.prior[HK_SYNC_CDM] == 2 &&
+           r2->sync.resolved.prior_ta[HK_SYNC_CDM] == 2);
+
+         /* Same-submit slot-1 reuse flushes hr_a before r_b, while disjoint
+          * CDM c_mid still overtakes hr_a. */
+         struct hk_queue *hq2 = new_queue(true);
+         struct hk_cmd_buffer *hc3 = new_cmd();
+         hk_sync_begin_rendering(hc3, false);
+         struct hk_cs *r_a = test_alloc(sizeof(*r_a));
+         r_a->type = HK_CS_VDM;
+         list_addtail(&r_a->node, &hc3->control_streams);
+         hk_sync_stream_created(hc3, r_a, &hc3->current_cs.gfx, false);
+         hc3->current_cs.gfx = r_a;
+         hk_sync_heap_slot_used(hc3, 1);
+         hc3->sync.heap_reset_recording = true;
+         struct hk_cs *hr_a = test_alloc(sizeof(*hr_a));
+         hr_a->type = HK_CS_CDM;
+         list_addtail(&hr_a->node, &hc3->control_streams);
+         hk_sync_stream_created(hc3, hr_a, &hc3->current_cs.post_gfx, true);
+         hc3->sync.heap_reset_recording = false;
+         hr_a->stats.cmds = 1;
+         hk_sync_end_rendering(hc3, false);
+         hc3->current_cs.gfx = NULL;
+         hc3->current_cs.post_gfx = NULL;
+
+         struct hk_cs *c_mid = add(hc3, true);
+         c_mid->stats.cmds = 1;
+
+         hk_sync_begin_rendering(hc3, false);
+         struct hk_cs *r_b = test_alloc(sizeof(*r_b));
+         r_b->type = HK_CS_VDM;
+         list_addtail(&r_b->node, &hc3->control_streams);
+         hk_sync_stream_created(hc3, r_b, &hc3->current_cs.gfx, false);
+         hc3->current_cs.gfx = r_b;
+         hk_sync_heap_slot_used(hc3, 1);
+         hk_sync_end_rendering(hc3, false);
+
+         T("same-submit slot-1 reuse resolves", submit(hq2, hc3));
+         T("same-submit slot-1 reuse flushes deferred reset after disjoint CDM and before r_b",
+           c_mid->sync.resolved.index == 1 && hr_a->sync.resolved.index == 2 &&
+           r_b->sync.resolved.barrier[HK_SYNC_CDM] == 2 &&
+           r_b->sync.resolved.barrier_ta[HK_SYNC_CDM] == 2);
+
+         /* Promotion turns heap_reset_only into a regular GFX|GFX_MEM post_gfx
+          * stream and advances last_any[CDM] so later barriers see it. */
+         struct hk_cmd_buffer *hc4 = new_cmd();
+         hk_sync_begin_rendering(hc4, false);
+         struct hk_cs *r_p = test_alloc(sizeof(*r_p));
+         r_p->type = HK_CS_VDM;
+         list_addtail(&r_p->node, &hc4->control_streams);
+         hk_sync_stream_created(hc4, r_p, &hc4->current_cs.gfx, false);
+         hc4->current_cs.gfx = r_p;
+         hk_sync_heap_slot_used(hc4, 2);
+         hc4->sync.heap_reset_recording = true;
+         struct hk_cs *hr_p = test_alloc(sizeof(*hr_p));
+         hr_p->type = HK_CS_CDM;
+         list_addtail(&hr_p->node, &hc4->control_streams);
+         hk_sync_stream_created(hc4, hr_p, &hc4->current_cs.post_gfx, true);
+         hc4->sync.heap_reset_recording = false;
+         hk_sync_promote_heap_reset(hc4, hr_p);
+         T("hk_sync_promote_heap_reset clears heap_reset_only and restores GFX|GFX_MEM",
+           !hr_p->sync.heap_reset_only &&
+           hr_p->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM) &&
+           hc4->sync.last_any[HK_SYNC_CDM] == hr_p &&
+           !hk_sync_cs_is_deferrable_heap_reset(hq2, hr_p));
+
+         /* Untracked query access or vtx_end timestamp prevents deferral. */
+         struct hk_cs hr_bad = *hr1;
+         hr_bad.query_access_untracked = true;
+         T("query_access_untracked blocks heap-reset deferral",
+           !hk_sync_cs_is_deferrable_heap_reset(hq2, &hr_bad));
+         hr_bad = *hr1;
+         hr_bad.timestamp.vtx_end.handle = 1;
+         T("vtx_end timestamp blocks heap-reset deferral",
+           !hk_sync_cs_is_deferrable_heap_reset(hq2, &hr_bad));
+      }
    }
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);

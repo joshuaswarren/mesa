@@ -967,6 +967,185 @@ test_heap_rodata_writeback(void)
    }
 }
 
+/* Exercise the full M5 (unpinned AGX_POSTGFX) ring-heap-slot recording path:
+ * hk_queue_reset_heap() -> hk_cmd_buffer_end_graphics() ->
+ * hk_dispatch_imm_writes() -> libagx_write_u32s() -> hk_dispatch_precomp_m5()
+ * -> hk_cmd_buffer_get_cs_general() -> hk_sync_resolve_submit().
+ *
+ * A pure heap reset must preserve heap_reset_only across emission of its own
+ * write helper so disjoint CDM work can overtake it; a separate post-graphics
+ * command or non-heap immediate write joining the stream must still promote it
+ * to a regular GFX|GFX_MEM post-graphics stream. */
+enum m5_heap_reset_case {
+   M5_HEAP_RESET_PURE,
+   M5_HEAP_RESET_JOIN_NON_HEAP_WRITE,
+   M5_HEAP_RESET_JOIN_POSTGFX_CMD,
+};
+
+static void
+run_m5_heap_reset_recording_case(enum m5_heap_reset_case mode)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S, true);
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   f.dev.dev.params.num_clusters_total = 2;
+   f.pdev.vk.properties.maxComputeSharedMemorySize = 32768;
+   f.pdev.vk.properties.maxComputeWorkGroupInvocations = 1024;
+   f.dev.rodata.heap = UINT64_C(0x10000000);
+   f.dev.rodata.heap_overflow_addr =
+      f.dev.rodata.heap + HK_HEAP_SLOTS * sizeof(struct poly_heap);
+   list_inithead(&f.pool.free_cs);
+
+   struct agx_bo prog_bo = {0};
+   prog_bo.dev = &f.dev.dev;
+   p_atomic_set(&prog_bo.refcnt, 16);
+   struct agx_precompiled_shader prog = {0};
+   prog.bo = &prog_bo;
+   prog.ptr = UINT64_C(0x100000003c0);
+   prog.info.main_size = 64;
+   prog.info.nr_gprs = 8;
+   prog.info.agx3_staging_known = true;
+   prog.b.workgroup = (struct agx_workgroup){32, 1, 1};
+   f.dev.bg_eot.precomp[LIBAGX_WRITE_U32S] = &prog;
+   f.dev.bg_eot.precomp[LIBAGX_WRITE_U32S_ORDERED] = &prog;
+
+   struct hk_cmd_buffer cmd;
+   cmd_init(&f, &cmd);
+   list_inithead(&cmd.control_streams);
+   cmd.large_bos = UTIL_DYNARRAY_INIT;
+
+   static uint8_t streams_buf[HK_G17P_VDM_ROOT_SIZE + 4 * HK_M5_CDM_ROOT_SIZE];
+   static uint8_t main_buf[4096];
+   static uint8_t ioto_buf[4096];
+   memset(streams_buf, 0, sizeof(streams_buf));
+   memset(main_buf, 0, sizeof(main_buf));
+   memset(ioto_buf, 0, sizeof(ioto_buf));
+
+   cmd.uploader.streams.map = streams_buf;
+   cmd.uploader.streams.capacity = sizeof(streams_buf);
+   cmd.uploader.streams.base = UINT64_C(0x20000000);
+   cmd.uploader.main.map = main_buf;
+   cmd.uploader.main.capacity = sizeof(main_buf);
+   cmd.uploader.main.base = UINT64_C(0x30000000);
+
+   struct agx_va ioto_va = {
+      .addr = UINT64_C(0x10000090000),
+      .size_B = sizeof(ioto_buf),
+   };
+   struct agx_bo ioto_bo = {0};
+   ioto_bo.dev = &f.dev.dev;
+   ioto_bo.va = &ioto_va;
+   ioto_bo.size = sizeof(ioto_buf);
+   ioto_bo.flags = AGX_BO_HOST_PTR;
+   ioto_bo._map = ioto_buf;
+   cmd.ioto.bo = &ioto_bo;
+   cmd.ioto.map = ioto_buf;
+   cmd.ioto.base = ioto_va.addr;
+   cmd.ioto.capacity = sizeof(ioto_buf);
+
+   /* Begin a render pass using ring slot 0 (encoded heap_slot = 1) and queue
+    * its geometry-heap reset onto post_gfx. */
+   hk_sync_begin_rendering(&cmd, false);
+   struct hk_cs *r1 = hk_cs_create(&cmd, false);
+   CHECK(r1 != NULL);
+   list_addtail(&r1->node, &cmd.control_streams);
+   cmd.current_cs.gfx = r1;
+   hk_sync_stream_created(&cmd, r1, &cmd.current_cs.gfx, false);
+   r1->stats.cmds = 1;
+   hk_sync_heap_slot_used(&cmd, 0);
+   hk_queue_reset_heap(&cmd, f.dev.rodata.heap);
+
+   struct hk_cs *hr = cmd.current_cs.post_gfx;
+   CHECK(hr != NULL && !vk_command_buffer_has_error(&cmd.vk));
+   CHECK(hr->sync.heap_reset_only && hr->sync.kind == 0 &&
+         hr->sync.heap_slot == 1);
+   CHECK(cmd.sync.last_any[HK_SYNC_CDM] == NULL);
+
+   if (mode == M5_HEAP_RESET_JOIN_NON_HEAP_WRITE) {
+      hk_queue_write(&cmd, UINT64_C(0x40000000), 1, true);
+      CHECK(!vk_command_buffer_has_error(&cmd.vk));
+      CHECK(!hr->sync.heap_reset_only &&
+            hr->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM) &&
+            cmd.sync.last_any[HK_SYNC_CDM] == hr);
+   } else if (mode == M5_HEAP_RESET_JOIN_POSTGFX_CMD) {
+      uint64_t dummy_params = UINT64_C(0x40000000);
+      hk_dispatch_precomp(&cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
+                          LIBAGX_WRITE_U32S, &dummy_params,
+                          sizeof(dummy_params));
+      CHECK(!vk_command_buffer_has_error(&cmd.vk));
+      CHECK(cmd.current_cs.post_gfx == hr && hr->stats.cmds == 1);
+      CHECK(!hr->sync.heap_reset_only &&
+            hr->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM) &&
+            cmd.sync.last_any[HK_SYNC_CDM] == hr);
+   }
+
+   /* End graphics: triggers hk_cmd_buffer_end_compute_internal(&post_gfx) ->
+    * hk_dispatch_imm_writes() -> libagx_write_u32s(AGX_POSTGFX) ->
+    * hk_dispatch_precomp_m5() -> hk_cmd_buffer_get_cs_general(). */
+   CHECK(hk_cmd_buffer_end_graphics(&cmd));
+   hk_sync_end_rendering(&cmd, false);
+   CHECK(!vk_command_buffer_has_error(&cmd.vk));
+   CHECK(cmd.current_cs.post_gfx == NULL);
+   CHECK(hr->stats.calls == 0);
+
+   struct hk_queue queue = {0};
+   queue.sync.exact_prior = true;
+
+   if (mode == M5_HEAP_RESET_PURE) {
+      CHECK(hr->stats.cmds == 1);
+      CHECK(hr->sync.heap_reset_only && hr->sync.kind == 0 &&
+            hr->sync.heap_slot == 1);
+      CHECK(cmd.sync.last_any[HK_SYNC_CDM] == NULL);
+      CHECK(hk_sync_cs_is_deferrable_heap_reset(&queue, hr));
+   } else {
+      CHECK(hr->stats.cmds ==
+            (mode == M5_HEAP_RESET_JOIN_POSTGFX_CMD ? 2u : 1u));
+      CHECK(!hr->sync.heap_reset_only &&
+            hr->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM));
+      CHECK(cmd.sync.last_any[HK_SYNC_CDM] == hr);
+      CHECK(!hk_sync_cs_is_deferrable_heap_reset(&queue, hr));
+   }
+
+   /* Record an independent CDM stream after the pass and resolve submission. */
+   struct hk_cs *c1 = hk_cmd_buffer_get_cs(&cmd, true);
+   CHECK(c1 != NULL && !vk_command_buffer_has_error(&cmd.vk));
+   c1->stats.cmds = 1;
+   hk_cmd_buffer_end_compute(&cmd);
+
+   struct hk_cmd_buffer *cmds[] = {&cmd};
+   CHECK(hk_sync_resolve_submit(&queue, cmds, 1, false, false, 0, NULL));
+
+   if (mode == M5_HEAP_RESET_PURE) {
+      CHECK(c1->sync.resolved.index == 1 && hr->sync.resolved.index == 2);
+      CHECK(hr->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+            hr->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+      CHECK(queue.sync.last_heap_slot[0][HK_SYNC_CDM] == 2);
+   } else {
+      CHECK(hr->sync.resolved.index == 1 && c1->sync.resolved.index == 2);
+      CHECK(queue.sync.last_heap_slot[0][HK_SYNC_CDM] == 1);
+   }
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   list_for_each_entry_safe(struct hk_cs, cs, &f.pool.free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd.large_bos);
+   util_dynarray_fini(&cmd.sync_pass_records);
+   fixture_fini(&f);
+}
+
+static void
+test_m5_heap_reset_recording_path(void)
+{
+   run_m5_heap_reset_recording_case(M5_HEAP_RESET_PURE);
+   run_m5_heap_reset_recording_case(M5_HEAP_RESET_JOIN_NON_HEAP_WRITE);
+   run_m5_heap_reset_recording_case(M5_HEAP_RESET_JOIN_POSTGFX_CMD);
+}
+
 int
 main(void)
 {
@@ -989,5 +1168,6 @@ main(void)
    test_multithreaded_stress();
    test_overflow_grows_slots();
    test_heap_rodata_writeback();
+   test_m5_heap_reset_recording_path();
    return 0;
 }
