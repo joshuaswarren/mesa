@@ -2373,7 +2373,7 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
        (I->dest[0].size != AGX_SIZE_16 &&
         I->dest[0].size != AGX_SIZE_32) ||
        (agx_channels(I->dest[0]) != (I->sparse ? 8u : 4u) &&
-        !(m5 && !g18g && !I->sparse &&
+        !((enc == AGX_ISA_ENCODING_AGX3B || (m5 && !g18g)) && !I->sparse &&
           I->dest[0].size == AGX_SIZE_32 &&
           agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
           util_bitcount(I->mask) >= 1 && util_bitcount(I->mask) <= 3)) ||
@@ -4695,7 +4695,8 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
        /* Sparse residency widens only the destination reservation: the extra
         * register the instruction writes after its masked channels. */
        (agx_channels(I->dest[0]) != (I->sparse ? 8u : 4u) &&
-        !(enc == AGX_ISA_ENCODING_AGX3C && !g18g &&
+        !((enc == AGX_ISA_ENCODING_AGX3B ||
+           (enc == AGX_ISA_ENCODING_AGX3C && !g18g)) &&
           agx_channels(I->dest[0]) == util_bitcount(I->mask) &&
           I->dest[0].size == AGX_SIZE_32 &&
           !I->sparse && !query_lod && !gather &&

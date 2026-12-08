@@ -3405,10 +3405,12 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
    const unsigned img_channels = util_bitcount(nir_def_components_read(&intr->def));
    const bool compact_img =
       masked &&
-      b->shader->stage == MESA_SHADER_COMPUTE &&
-      b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !agx_is_g18g(&b->shader->key->dev) && !sparse &&
-      dst.size == AGX_SIZE_32 && img_channels >= 1 && img_channels <= 3;
+      (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       (b->shader->stage == MESA_SHADER_COMPUTE &&
+        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+        !agx_is_g18g(&b->shader->key->dev))) &&
+      !sparse && dst.size == AGX_SIZE_32 &&
+      img_channels >= 1 && img_channels <= 3;
    agx_index tmp = agx_vec_temp(b->shader, dst.size,
                                 compact_img ? img_channels : (sparse ? 8 : 4));
 
@@ -11267,15 +11269,18 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    if (is_txf)
       masked = agx_fetch_masked(b, &instr->def, masked);
 
-   /* On M5 a masked texture sample or fetch packs its requested components
-    * contiguously at the destination and leaves the following registers alone,
-    * so reserve only those components instead of four. */
-   unsigned sampled_channels = util_bitcount(nir_def_components_read(&instr->def));
+   /* On AGX3B and non-G18G AGX3C compute, a masked 32-bit texture sample or
+    * fetch writes its requested components contiguously at the destination
+    * without clobbering the following registers, so reserve only those
+    * components instead of four. */
+   const unsigned sampled_channels =
+      util_bitcount(nir_def_components_read(&instr->def));
    const bool compact_sample =
       masked &&
-      b->shader->stage == MESA_SHADER_COMPUTE &&
-      b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !agx_is_g18g(&b->shader->key->dev) &&
+      (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+       (b->shader->stage == MESA_SHADER_COMPUTE &&
+        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+        !agx_is_g18g(&b->shader->key->dev))) &&
       instr->op != nir_texop_tg4 && instr->op != nir_texop_lod &&
       !instr->is_sparse && dst.size == AGX_SIZE_32 &&
       sampled_channels >= 1 && sampled_channels <= 3;
