@@ -16837,6 +16837,11 @@ hk_agx2_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
+static bool
+hk_g17p_fill_mesh_state(const struct hk_shader *hw_vs, uint64_t object_program,
+                        uint64_t mesh_program,
+                        struct agx_vdm_mesh_state_info *state);
+
 static __attribute__((noinline)) void
 hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             uint32_t draw_id, struct agx_draw draw,
@@ -17397,45 +17402,24 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
-         struct agx_vdm_mesh_state_info state = {
-            
-
-
-            .raw_prefix = {agx_chip_gen1_mesh(dev->dev.chip)
-                           ? hw_vs->info.uvs.size |
-                             ((hw_vs->info.uvs.size + 1) << 8)
-                           : 0x500u|hw_vs->info.uvs.size,
-                           agx_chip_gen1_mesh(dev->dev.chip)
-                              ? 0x30 |
-                                (hw_vs->info.mesh.primitive_stride_B ? 0x80 : 0)
-                              : 0, 0, 0},
-            .object_pipeline = object_program,
-            .mesh_pipeline = pipeline_program,
-            .raw_object_template = 0,
-            
-
-            .raw_mesh_template = 0x40,
-            
-
-
-
-            .raw_tail = {0,
-               agx_chip_gen1_mesh(dev->dev.chip)
-                  ? ((hw_vs->info.mesh.max_primitives - 1) & 0x1ff) |
-                    (((hw_vs->info.mesh.max_primitives - 1) >> 4) << 16)
-                  : 1,
-               mesh_threadgroup,
-               agx_chip_gen1_mesh(dev->dev.chip)
-                  ? DIV_ROUND_UP(hw_vs->info.mesh.primitive_stride_B *
-                                 hw_vs->info.mesh.max_primitives, 4) : 0,
-               0},
-         };
-         /* G17P replays views rather than amplifying them in hardware. Its
-          * ordinary mesh output extent uses the same encoding as G17S.
-          * Threadgroup memory is allocated separately by the shader program.
-          */
-         if ((agx_chip_gen1_mesh(dev->dev.chip) || agx_chip_g17_m5(dev->dev.chip))) {
-            if (!agx_vdm_m5_mesh_set_output_limits(
+         struct agx_vdm_mesh_state_info state;
+         if (agx_chip_gen1_mesh(dev->dev.chip)) {
+            if (!hk_g17p_fill_mesh_state(hw_vs, object_program, pipeline_program,
+                                         &state)) {
+               vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+               return;
+            }
+         } else {
+            state = (struct agx_vdm_mesh_state_info){
+               .raw_prefix = {0x500u | hw_vs->info.uvs.size, 0, 0, 0},
+               .object_pipeline = object_program,
+               .mesh_pipeline = pipeline_program,
+               .raw_object_template = 0,
+               .raw_mesh_template = 0x40,
+               .raw_tail = {0, 1, mesh_threadgroup, 0, 0},
+            };
+            if (agx_chip_g17_m5(dev->dev.chip) &&
+                !agx_vdm_m5_mesh_set_output_limits(
                    &state, hw_vs->info.mesh.max_vertices,
                    hw_vs->info.mesh.max_primitives, hw_vs->info.uvs.size)) {
                vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -19600,6 +19584,73 @@ hk_queue_robust_index(struct hk_cmd_buffer *cmd, struct hk_cs *gfx,
    ((struct libagx_robust_index_job *)pre->robust_index_pending.jobs.cpu)
       [pre->robust_index_pending.count++] = *job;
    return true;
+}
+
+/* Records of one allocation for hk_cs::g17p_mesh_skip_pending. */
+#define HK_G17P_MESH_SKIP_PENDING_JOBS 512
+
+void
+hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   const uint32_t count = cs->g17p_mesh_skip_pending.count;
+   if (!count)
+      return;
+
+   const uint64_t jobs = cs->g17p_mesh_skip_pending.jobs.gpu;
+   const size_t used_B =
+      (size_t)count * sizeof(struct libagx_g17p_mesh_skip_job);
+   cs->g17p_mesh_skip_pending.jobs.cpu =
+      (uint8_t *)cs->g17p_mesh_skip_pending.jobs.cpu + used_B;
+   cs->g17p_mesh_skip_pending.jobs.gpu += used_B;
+   cs->g17p_mesh_skip_pending.capacity -= count;
+   cs->g17p_mesh_skip_pending.count = 0;
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   if (cmd->current_cs.pre_gfx != cs) {
+      assert(!"G17P mesh skip jobs pending outside the pre-graphics slot");
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+
+   libagx_g17p_patch_mesh_skip(cmd, agx_1d(count),
+                               AGX_BARRIER_ALL | AGX_PREGFX, jobs, count);
+}
+
+static void
+hk_queue_g17p_mesh_skip(struct hk_cmd_buffer *cmd,
+                        const struct libagx_g17p_mesh_skip_job *job)
+{
+   struct hk_cs *pre;
+   for (;;) {
+      cmd->state.g17p_mesh_skip_recording = true;
+      pre = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+      cmd->state.g17p_mesh_skip_recording = false;
+      if (!pre)
+         return;
+
+      if (!pre->g17p_mesh_skip_pending.count ||
+          pre->g17p_mesh_skip_pending.count <
+             pre->g17p_mesh_skip_pending.capacity)
+         break;
+
+      hk_flush_g17p_mesh_skip_pending(cmd, pre);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
+
+   if (!pre->g17p_mesh_skip_pending.capacity) {
+      pre->g17p_mesh_skip_pending.jobs = hk_pool_alloc(
+         cmd, HK_G17P_MESH_SKIP_PENDING_JOBS * sizeof(*job), 8);
+      if (!pre->g17p_mesh_skip_pending.jobs.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      pre->g17p_mesh_skip_pending.capacity = HK_G17P_MESH_SKIP_PENDING_JOBS;
+   }
+
+   ((struct libagx_g17p_mesh_skip_job *)pre->g17p_mesh_skip_pending.jobs.cpu)
+      [pre->g17p_mesh_skip_pending.count++] = *job;
 }
 
 static void
@@ -21812,6 +21863,136 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw)
    hk_draw_impl(cmd, draw_id, draw, NULL);
 }
 
+/* Populate the chip-specific G17P mesh VDM state template for hw_vs. */
+static bool
+hk_g17p_fill_mesh_state(const struct hk_shader *hw_vs, uint64_t object_program,
+                        uint64_t mesh_program,
+                        struct agx_vdm_mesh_state_info *state)
+{
+   uint32_t mesh_dimensions[3] = {
+      hw_vs->b.info.workgroup_size[0],
+      hw_vs->b.info.workgroup_size[1],
+      hw_vs->b.info.workgroup_size[2],
+   };
+   uint32_t mesh_threadgroup;
+   if (!agx_vdm_mesh_threadgroup_pack(mesh_dimensions, &mesh_threadgroup))
+      return false;
+
+   *state = (struct agx_vdm_mesh_state_info){
+      .raw_prefix = {
+         hw_vs->info.uvs.size | ((hw_vs->info.uvs.size + 1) << 8),
+         0x30 | (hw_vs->info.mesh.primitive_stride_B ? 0x80 : 0),
+         0, 0,
+      },
+      .object_pipeline = object_program,
+      .mesh_pipeline = mesh_program,
+      .raw_object_template = 0,
+      .raw_mesh_template = 0x40,
+      .raw_tail = {
+         0,
+         ((hw_vs->info.mesh.max_primitives - 1) & 0x1ff) |
+            (((hw_vs->info.mesh.max_primitives - 1) >> 4) << 16),
+         mesh_threadgroup,
+         DIV_ROUND_UP(hw_vs->info.mesh.primitive_stride_B *
+                         hw_vs->info.mesh.max_primitives,
+                      4),
+         0,
+      },
+   };
+   return agx_vdm_m5_mesh_set_output_limits(state,
+                                            hw_vs->info.mesh.max_vertices,
+                                            hw_vs->info.mesh.max_primitives,
+                                            hw_vs->info.uvs.size);
+}
+
+static struct agx_vdm_mesh_dispatch_info
+hk_g17p_mesh_dispatch_info(const struct hk_mesh_info *mesh_info)
+{
+   return (struct agx_vdm_mesh_dispatch_info){
+      .threads = {3, 1, 1}, .local_size = {3, 1, 1},
+      .primitive = mesh_info->prim == MESA_PRIM_POINTS ? 0
+                 : mesh_info->prim == MESA_PRIM_LINES  ? 1 : 6,
+   };
+}
+
+/* Emit a compact continuation launch (launches 1..N-1) of an already-flushed
+ * G17P mesh draw without re-running hk_flush_gfx_state(), re-uploading the
+ * root table, or re-emitting PPP bind tails / fragment Ioto programs. */
+static bool
+hk_record_mesh_launch_continuation(
+   struct hk_cmd_buffer *cmd, struct hk_cs *cs, struct hk_shader *hw_vs,
+   struct hk_linked_shader *linked_hw_vs, struct hk_shader *object, bool task,
+   const struct agx_vdm_mesh_state_info *state_tpl,
+   const struct agx_vdm_mesh_dispatch_info *dispatch)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const uint64_t pipeline_program =
+      hk_upload_native_mesh_program(cmd, hw_vs, linked_hw_vs, false, false);
+   const uint64_t object_program = hk_upload_native_mesh_program(
+      cmd, object, object->only_linked, true, task);
+   if (!pipeline_program || !object_program ||
+       vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   struct agx_vdm_mesh_state_info state = *state_tpl;
+   state.object_pipeline = object_program;
+   state.mesh_pipeline = pipeline_program;
+   if (!agx_vdm_mesh_state_pack(dev->dev.chip, &state, cs->current)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return false;
+   }
+   cs->current += AGX_VDM_MESH_STATE_LENGTH;
+   /* Continuation updates the VDM's active mesh state directly; invalidate
+    * the cached launch-0 mesh state so the next draw does not elide its
+    * state update. */
+   hk_cs_invalidate_vdm_vertex_state(cs);
+
+   if (!agx_vdm_mesh_dispatch_pack(dev->dev.chip, dispatch, cs->current)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return false;
+   }
+   cs->current += AGX_VDM_MESH_DISPATCH_LENGTH;
+   cs->stats.calls++;
+   hk_note_attachmentless_draws(cmd, cs, 1);
+   cs->stats.cmds++;
+   return true;
+}
+
+static bool
+hk_record_mesh_launch_continuations(struct hk_cmd_buffer *cmd,
+                                    struct hk_cs *cs,
+                                    const struct hk_mesh_info *mesh_info,
+                                    uint32_t launches, uint64_t params_gpu,
+                                    size_t params_stride)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+   struct hk_linked_shader *linked_hw_vs =
+      hk_linked_hw_vs(cmd, hw_vs, hw_vs, gfx->linked[MESA_SHADER_VERTEX]);
+   bool is_task = false;
+   struct hk_shader *object = hk_native_mesh_object(gfx, &is_task);
+   struct agx_vdm_mesh_state_info state_tpl;
+   if (!linked_hw_vs || !hk_g17p_fill_mesh_state(hw_vs, 0, 0, &state_tpl)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return false;
+   }
+   const struct agx_vdm_mesh_dispatch_info dispatch =
+      hk_g17p_mesh_dispatch_info(mesh_info);
+
+   for (uint32_t launch = 1; launch < launches; ++launch) {
+      gfx->mesh.launch = launch;
+      gfx->mesh.object_params = params_gpu + (uint64_t)launch * params_stride;
+      if (!hk_record_mesh_launch_continuation(cmd, cs, hw_vs, linked_hw_vs,
+                                              object, is_task, &state_tpl,
+                                              &dispatch)) {
+         gfx->mesh.launch = 0;
+         return false;
+      }
+   }
+   gfx->mesh.launch = 0;
+   return true;
+}
+
 /* Record the VDM mesh launch of a draw whose object program, root and
  * object parameters are already set up. */
 static void
@@ -21842,11 +22023,8 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
       memcpy(cs->current, &draw_state_offset, sizeof(draw_state_offset));
       cs->current += sizeof(draw_state_offset);
    }
-   struct agx_vdm_mesh_dispatch_info dispatch = {
-      .threads = {3, 1, 1}, .local_size = {3, 1, 1},
-      .primitive = mesh_info->prim == MESA_PRIM_POINTS ? 0
-                 : mesh_info->prim == MESA_PRIM_LINES  ? 1 : 6,
-   };
+   const struct agx_vdm_mesh_dispatch_info dispatch =
+      hk_g17p_mesh_dispatch_info(mesh_info);
    if (!agx_vdm_mesh_dispatch_pack(dev->dev.chip, &dispatch, cs->current)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
@@ -21976,42 +22154,126 @@ hk_draw_mesh_sw_task(struct hk_cmd_buffer *cmd, uint64_t grid,
    desc->root.mesh_task_flag = record;
    desc->root.mesh_grid_addr = grid;
    desc->root.mesh_draw_id = draw_id;
-   desc->root.mesh_launch = 0;
    hk_root_mark_dirty(desc);
    gfx->mesh.grid = grid;
 
-   /* The children are known only on the GPU: record the launches for up to
-    * HK_MESH_LAUNCHES_MAX * HK_MESH_LAUNCH_WGS mesh workgroups; the objects of
-    * launches past the last row publish none. Flushing the first uploads the
-    * root the task kernel reads. */
+   struct hk_g17p_sw_task_params {
+      uint64_t record;
+      uint32_t launch, pad;
+   };
+   struct agx_ptr params_alloc = hk_pool_alloc(
+      cmd, HK_MESH_LAUNCHES_MAX * sizeof(struct hk_g17p_sw_task_params), 8);
+   if (!params_alloc.cpu) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   struct hk_g17p_sw_task_params *params_cpu = params_alloc.cpu;
    for (uint32_t launch = 0; launch < HK_MESH_LAUNCHES_MAX; ++launch) {
-      const struct {
-         uint64_t record;
-         uint32_t launch, pad;
-      } params = {record, launch};
-      gfx->mesh.object_params = hk_pool_upload(cmd, &params, sizeof(params), 8);
-      if (desc->root.mesh_launch != launch) {
-         desc->root.mesh_launch = launch;
-         hk_root_mark_dirty(desc);
-      }
-      hk_record_mesh_launch(cmd, draw_id);
+      params_cpu[launch] = (struct hk_g17p_sw_task_params){
+         .record = record,
+         .launch = launch,
+      };
+   }
+
+   const size_t tail_bytes = (size_t)(HK_MESH_LAUNCHES_MAX - 1) *
+                             (AGX_VDM_MESH_STATE_LENGTH +
+                              AGX_VDM_MESH_DISPATCH_LENGTH);
+   if (cmd->current_cs.gfx) {
+      hk_ensure_cs_has_space(cmd, cmd->current_cs.gfx,
+                             HK_GFX_DRAW_RESERVATION + tail_bytes);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
-      if (launch == 0)
-         hk_dispatch_task_kernel(cmd, task, record, grid, cpu_grid, draw_id,
-                                 count_address, conditional, gpu_setup,
-                                 pool_entries);
    }
+
+   /* The children are known only on the GPU: record launch 0 through full
+    * graphics flush (which uploads the root the task kernel reads), then emit
+    * compact continuation launches 1..9 for up to HK_MESH_LAUNCHES_MAX *
+    * HK_MESH_LAUNCH_WGS mesh workgroups. */
+   gfx->mesh.launch = 0;
+   gfx->mesh.object_params = params_alloc.gpu;
+   hk_record_mesh_launch(cmd, draw_id);
+   if (vk_command_buffer_has_error(&cmd->vk) || !cmd->current_cs.gfx)
+      return;
+   hk_dispatch_task_kernel(cmd, task, record, grid, cpu_grid, draw_id,
+                           count_address, conditional, gpu_setup, pool_entries);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   struct hk_cs *cs = cmd->current_cs.gfx;
+   /* Upfront reservation above (or a fresh root CS opened by launch 0) keeps
+    * launch 0 and continuations 1..9 in the same chunk without a mid-draw
+    * VDM_STREAM_LINK invalidating the HAL200 bind tail. */
+   assert(hk_cs_space_fits((uint8_t *)cs->end - (uint8_t *)cs->current,
+                           tail_bytes, AGX_VDM_STREAM_LINK_LENGTH));
+
+   hk_record_mesh_launch_continuations(cmd, cs, mesh_info, HK_MESH_LAUNCHES_MAX,
+                                       params_alloc.gpu, sizeof(params_cpu[0]));
+}
+
+void
+hk_g17p_queue_mesh_skip_link(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             const uint8_t *patch_cpu, uint64_t patch_addr,
+                             uint64_t grid, uint64_t count_address,
+                             uint64_t pred_addr, uint32_t draw_id,
+                             uint32_t inverted)
+{
+   const uint64_t skip_target = hk_cs_current_addr(cs);
+   assert(patch_addr >= cs->chunk.gpu &&
+          skip_target <=
+             cs->chunk.gpu +
+                (uint64_t)((uint8_t *)cs->end - (uint8_t *)cs->chunk.cpu));
+   uint32_t orig_words[2];
+   memcpy(orig_words, patch_cpu, sizeof(orig_words));
+
+   uint32_t skip_words[2] = {0, 0};
+   static_assert(sizeof(skip_words) == AGX_VDM_STREAM_LINK_LENGTH,
+                 "VDM stream link must be 8 bytes");
+   void *link_end =
+      hk_cmd_buffer_emit_cs_jump(cmd, skip_words, skip_target, true);
+   if ((uint8_t *)link_end != (uint8_t *)skip_words + sizeof(skip_words) ||
+       vk_command_buffer_has_error(&cmd->vk))
+      return;
+
+   /* skip_words is on the stack, so hk_cmd_buffer_emit_cs_jump() only marked
+    * skip_target's BO. Mark patch_addr's BO and the control stream as linked
+    * so cache publication and stream merging never treat this GPU-patched VDM
+    * stream as unlinked. */
+   hk_cmd_buffer_mark_stream_linked_gpu(cmd, patch_addr);
+   cs->stream_linked = true;
+
+   const struct libagx_g17p_mesh_skip_job skip_job = {
+      .patch_addr = patch_addr,
+      .grid_addr = grid,
+      .count_addr = count_address,
+      .pred_addr = pred_addr,
+      .draw_id = draw_id,
+      .inverted = inverted,
+      .orig_w0 = orig_words[0],
+      .orig_w1 = orig_words[1],
+      .skip_w0 = skip_words[0],
+      .skip_w1 = skip_words[1],
+   };
+   hk_queue_g17p_mesh_skip(cmd, &skip_job);
+
+   /* Runtime VDM_STREAM_LINK over launches 1..9 invalidates cached VDM and
+    * PPP bind-tail state on G17P. */
+   cs->restart_index_set = false;
+   cs->g17p_bind_tail.valid = false;
+   hk_cs_invalidate_vdm_vertex_state(cs);
 }
 
 /* A G17P mesh draw without a task stage. The predicated object publishes one
  * launch's rows of the grid (HK_MESH_LAUNCH_WGS): a grid known at recording
- * takes exactly the launches it needs, one in GPU memory the most it can. */
+ * takes exactly the launches it needs, one in GPU memory emits compact
+ * continuation launches 1..9 and queues a batched pre-graphics skip-link job
+ * so grids fitting launch 0 (<= 524,287 workgroups, Y <= 65,535) execute only
+ * launch 0 on the GPU. */
 static void
 hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
                   const uint32_t *cpu_grid, uint32_t draw_id,
                   uint64_t count_address)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
    hk_xfer_check_draw(cmd, grid, grid + 3 * sizeof(uint32_t));
@@ -22050,20 +22312,21 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
                      hk_mesh_launch_rows(cpu_grid[0]));
    const uint64_t pred_addr = conditional ? cmd->state.conditional.address : 0;
    const uint32_t pred_inv = conditional && cmd->state.conditional.inverted;
-   for (uint32_t launch = 0; launch < launches; ++launch) {
+
+   if (launches == 1) {
       if (gfx->mesh.last_g17p_params.va &&
           gfx->mesh.last_g17p_params.grid == grid &&
           gfx->mesh.last_g17p_params.count == count_address &&
           gfx->mesh.last_g17p_params.predicate == pred_addr &&
           gfx->mesh.last_g17p_params.draw_id == draw_id &&
           gfx->mesh.last_g17p_params.inverted == pred_inv &&
-          gfx->mesh.last_g17p_params.launch == launch) {
+          gfx->mesh.last_g17p_params.launch == 0) {
          gfx->mesh.object_params = gfx->mesh.last_g17p_params.va;
       } else {
          const struct {
             uint64_t grid, count, predicate;
             uint32_t draw_id, inverted, launch, pad;
-         } params = {grid, count_address, pred_addr, draw_id, pred_inv, launch};
+         } params = {grid, count_address, pred_addr, draw_id, pred_inv, 0};
          gfx->mesh.object_params = hk_pool_upload(cmd, &params, sizeof(params), 8);
          if (!gfx->mesh.object_params)
             return;
@@ -22072,16 +22335,72 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
          gfx->mesh.last_g17p_params.predicate = pred_addr;
          gfx->mesh.last_g17p_params.draw_id = draw_id;
          gfx->mesh.last_g17p_params.inverted = pred_inv;
-         gfx->mesh.last_g17p_params.launch = launch;
+         gfx->mesh.last_g17p_params.launch = 0;
          gfx->mesh.last_g17p_params.va = gfx->mesh.object_params;
       }
-      if (!whole && desc->root.mesh_launch != launch) {
-         desc->root.mesh_launch = launch;
-         hk_root_mark_dirty(desc);
-      }
+      gfx->mesh.launch = 0;
       hk_record_mesh_launch(cmd, draw_id);
+      return;
+   }
+
+   struct hk_g17p_mesh_object_params {
+      uint64_t grid, count, predicate;
+      uint32_t draw_id, inverted, launch, pad;
+   };
+   struct agx_ptr params_alloc = hk_pool_alloc(
+      cmd, (size_t)launches * sizeof(struct hk_g17p_mesh_object_params), 8);
+   if (!params_alloc.cpu) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   struct hk_g17p_mesh_object_params *params_cpu = params_alloc.cpu;
+   for (uint32_t launch = 0; launch < launches; ++launch) {
+      params_cpu[launch] = (struct hk_g17p_mesh_object_params){
+         .grid = grid,
+         .count = count_address,
+         .predicate = pred_addr,
+         .draw_id = draw_id,
+         .inverted = pred_inv,
+         .launch = launch,
+      };
+   }
+
+   const uint32_t tail_launches = launches - 1;
+   const size_t tail_bytes = (size_t)tail_launches *
+                             (AGX_VDM_MESH_STATE_LENGTH +
+                              AGX_VDM_MESH_DISPATCH_LENGTH);
+   if (cmd->current_cs.gfx) {
+      hk_ensure_cs_has_space(cmd, cmd->current_cs.gfx,
+                             HK_GFX_DRAW_RESERVATION + tail_bytes);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
+   }
+
+   gfx->mesh.launch = 0;
+   gfx->mesh.object_params = params_alloc.gpu;
+   hk_record_mesh_launch(cmd, draw_id);
+   if (vk_command_buffer_has_error(&cmd->vk) || !cmd->current_cs.gfx)
+      return;
+
+   struct hk_cs *cs = cmd->current_cs.gfx;
+   /* Upfront reservation above (or a fresh root CS opened by launch 0) keeps
+    * launch 0, patch_addr, and skip_target in the same chunk without a
+    * mid-draw VDM_STREAM_LINK invalidating the HAL200 bind tail. */
+   assert(hk_cs_space_fits((uint8_t *)cs->end - (uint8_t *)cs->current,
+                           tail_bytes, AGX_VDM_STREAM_LINK_LENGTH));
+
+   uint8_t *patch_cpu = cs->current;
+   const uint64_t patch_addr = hk_cs_current_addr(cs);
+
+   if (!hk_record_mesh_launch_continuations(cmd, cs, mesh_info, launches,
+                                            params_alloc.gpu,
+                                            sizeof(params_cpu[0])))
+      return;
+
+   if (!cpu_grid && agx_vdm_stream_link_core_supported(dev->dev.chip) &&
+       !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) {
+      hk_g17p_queue_mesh_skip_link(cmd, cs, patch_cpu, patch_addr, grid,
+                                   count_address, pred_addr, draw_id, pred_inv);
    }
 }
 
@@ -22209,11 +22528,8 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
     * mesh output topology. With the triangle value, point and line meshes
     * of 22 or more primitives (more than 64 bytes at three index bytes per
     * primitive) lost primitives on hardware. */
-   struct agx_vdm_mesh_dispatch_info dispatch = {
-      .threads = {3, 1, 1}, .local_size = {3, 1, 1},
-      .primitive = mesh_info->prim == MESA_PRIM_POINTS ? 0
-                 : mesh_info->prim == MESA_PRIM_LINES  ? 1 : 6,
-   };
+   struct agx_vdm_mesh_dispatch_info dispatch =
+      hk_g17p_mesh_dispatch_info(mesh_info);
    if (task) {
       for (unsigned i = 0; i < 3; ++i) {
          const uint64_t threads =

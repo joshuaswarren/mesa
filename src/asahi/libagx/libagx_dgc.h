@@ -1143,6 +1143,60 @@ struct libagx_robust_index_job {
 static_assert(sizeof(struct libagx_robust_index_job) == 48,
               "robust index job host/device ABI");
 
+/* G17P indirect mesh draw tail-skip job (libagx_g17p_patch_mesh_skip). */
+struct libagx_g17p_mesh_skip_job {
+   uint64_t patch_addr;
+   uint64_t grid_addr;
+   uint64_t count_addr;
+   uint64_t pred_addr;
+   uint32_t draw_id;
+   uint32_t inverted;
+   uint32_t orig_w0;
+   uint32_t orig_w1;
+   uint32_t skip_w0;
+   uint32_t skip_w1;
+};
+static_assert(sizeof(struct libagx_g17p_mesh_skip_job) == 56,
+              "G17P mesh skip job host/device ABI");
+
+static inline void
+libagx_g17p_patch_mesh_skip_one(CONST struct libagx_g17p_mesh_skip_job *job)
+{
+   /* Check indirect count and conditional rendering before dereferencing
+    * grid_addr: for vkCmdDrawMeshTasksIndirectCountEXT, entries at
+    * draw_id >= *draw_count may lie past the end of the indirect buffer. */
+   bool enabled = true;
+   if (job->count_addr != 0) {
+      CONST uint32_t *draw_count =
+         (CONST uint32_t *)(uintptr_t)job->count_addr;
+      enabled = job->draw_id < *draw_count;
+   }
+   if (enabled && job->pred_addr != 0) {
+      CONST uint32_t *pred = (CONST uint32_t *)(uintptr_t)job->pred_addr;
+      enabled = ((*pred != 0u) != (job->inverted != 0u));
+   }
+
+   bool needs_tail = false;
+   if (enabled) {
+      CONST uint32_t *grid = (CONST uint32_t *)(uintptr_t)job->grid_addr;
+      const uint32_t x = grid[0];
+      const uint32_t y = grid[1];
+      const uint32_t z = grid[2];
+      if (x != 0u && y != 0u && z != 0u) {
+         if (y > 65535u || z > 524287u / y) {
+            needs_tail = true;
+         } else {
+            const uint32_t rows = y * z;
+            needs_tail = x > 524287u / rows;
+         }
+      }
+   }
+
+   GLOBAL uint32_t *dst = (GLOBAL uint32_t *)(uintptr_t)job->patch_addr;
+   dst[0] = needs_tail ? job->orig_w0 : job->skip_w0;
+   dst[1] = needs_tail ? job->orig_w1 : job->skip_w1;
+}
+
 static inline bool
 libagx_robust_index_cmd_is_empty(uint64_t command)
 {

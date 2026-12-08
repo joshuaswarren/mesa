@@ -19,6 +19,7 @@
 
 #include "asahi/compiler/agx3_graphics_program.h"
 #include "asahi/lib/agx_chip_caps.h"
+#include "asahi/lib/agx_vdm_stream_link_core.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
 #include "hk_device.h"
@@ -107,6 +108,7 @@ fixture_init(struct test_fixture *f)
    f->dev.dev.fd = -1;
    f->dev.dev.shader_base = shader_base;
    f->dev.dev.params.num_clusters_total = 1;
+   f->dev.rodata.mesh_launch_indices = UINT64_C(0x1000080000);
    simple_mtx_init(&f->dev.dev.bo_map_lock, mtx_plain);
    simple_mtx_init(&f->dev.dev.bo_mmap_lock, mtx_plain);
    hk_cmd_pending_init(&f->dev);
@@ -178,7 +180,7 @@ fixture_init(struct test_fixture *f)
    f->mesh_s.b.info.rodata.size_16 = 8;
    f->mesh_s.b.info.rodata.offset = 64;
    f->mesh_s.info.agx3_uses_root = true;
-   f->mesh_s.info.agx3_root_uniform = 0;
+   f->mesh_s.info.agx3_root_uniform = 4;
    f->mesh_s.info.set_count = 2;
 
    f->mesh_linked.b.bo = &f->mesh_linked_bo;
@@ -272,13 +274,15 @@ test_mesh_and_object_loader_caching(void)
    CHECK(cmd->used_gfx);
    CHECK(count_loaders(&f.mesh_linked) == 1);
    const uint32_t m_len0 = cmd->ioto.cursor - (uint32_t)(m_va0 - f.arena_va.addr);
-   struct agx3_ioto_uniform_range m_ranges[2] = {
-      {.start_halfs = 0, .size_halfs = 12, .address = root0},
+   struct agx3_ioto_uniform_range m_ranges[3] = {
+      {.start_halfs = 0, .size_halfs = 2,
+       .address = f.dev.rodata.mesh_launch_indices},
+      {.start_halfs = 4, .size_halfs = 12, .address = root0},
       {.start_halfs = 64, .size_halfs = 8,
        .address = f.mesh_code_va.addr + f.mesh_s.b.info.rodata.offset},
    };
    assert_matches_fresh(&f, m_va0, m_len0, &f.mesh_s, &f.mesh_linked,
-                        m_ranges, 2, false, false);
+                        m_ranges, 3, false, false);
 
    /* 2. Exact reuse on unchanged root emits 0 new Ioto bytes. */
    const uint32_t cursor_after_m0 = cmd->ioto.cursor;
@@ -352,9 +356,23 @@ test_mesh_and_object_loader_caching(void)
    CHECK(cmd->ioto.programs == 4);
    CHECK(count_loaders(&f.mesh_linked) == 1);
    const uint32_t m_len1 = cmd->ioto.cursor - (uint32_t)(m_va1 - f.arena_va.addr);
-   m_ranges[0].address = root1;
+   m_ranges[1].address = root1;
    assert_matches_fresh(&f, m_va1, m_len1, &f.mesh_s, &f.mesh_linked,
-                        m_ranges, 2, false, false);
+                        m_ranges, 3, false, false);
+
+   /* 7b. Advancing mesh.launch patches the cached mesh loader in-place without
+    *     rebuilding or touching the descriptor root. */
+   cmd->state.gfx.mesh.launch = 1;
+   const uint64_t m_va2 = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(m_va2 != 0 && m_va2 != m_va1);
+   CHECK(cmd->ioto.programs == 5);
+   CHECK(count_loaders(&f.mesh_linked) == 1);
+   const uint32_t m_len2 = cmd->ioto.cursor - (uint32_t)(m_va2 - f.arena_va.addr);
+   m_ranges[0].address = f.dev.rodata.mesh_launch_indices + 4;
+   assert_matches_fresh(&f, m_va2, m_len2, &f.mesh_s, &f.mesh_linked,
+                        m_ranges, 3, false, false);
+   cmd->state.gfx.mesh.launch = 0;
 
    /* 8. Command-buffer reset clears all 3 g17p_ioto slots and mesh upload
     *    caches cleanly, while cached loaders on linked shaders survive. */
@@ -492,11 +510,177 @@ test_vdm_mesh_state_elision(void)
    printf("PASS test_vdm_mesh_state_elision\n");
 }
 
+static void
+test_mesh_skip_marks_stream_linked_and_patch_bo(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+
+   uint8_t *stream_mem = calloc(1, 32768);
+   CHECK(stream_mem);
+
+   struct hk_cmd_bo stream_bo;
+   memset(&stream_bo, 0, sizeof(stream_bo));
+   stream_bo.map = stream_mem;
+   stream_bo.addr = AGX_G17P_VDM_USER_BASE + 0x100000ULL;
+   stream_bo.size = 32768;
+   stream_bo.stream_only = true;
+   list_addtail(&stream_bo.link, &f.cmd.uploader.main.bos);
+
+   struct hk_cs cs, pre_cs;
+   memset(&cs, 0, sizeof(cs));
+   memset(&pre_cs, 0, sizeof(pre_cs));
+   cs.cmd = &f.cmd;
+   cs.type = HK_CS_VDM;
+   cs.start = stream_mem;
+   cs.current = stream_mem + 256;
+   cs.end = stream_mem + 32768;
+   cs.chunk.cpu = stream_mem;
+   cs.chunk.gpu = stream_bo.addr;
+   cs.g17p_bind_tail.valid = true;
+   cs.restart_index_set = true;
+   cs.agx3_vdm_vs_emitted_valid = true;
+
+   pre_cs.cmd = &f.cmd;
+   pre_cs.type = HK_CS_CDM;
+   f.cmd.current_cs.gfx = &cs;
+   f.cmd.current_cs.pre_gfx = &pre_cs;
+
+   uint8_t *patch_cpu = cs.current;
+   const uint64_t patch_addr = hk_cs_current_addr(&cs);
+   const uint32_t orig[2] = {UINT32_C(0x40000d2c), UINT32_C(0x11223344)};
+   memcpy(patch_cpu, orig, sizeof(orig));
+   cs.current += 9 * (AGX_VDM_MESH_STATE_LENGTH + AGX_VDM_MESH_DISPATCH_LENGTH);
+
+   CHECK(!cs.stream_linked);
+   CHECK(!stream_bo.stream_linked);
+
+   hk_g17p_queue_mesh_skip_link(&f.cmd, &cs, patch_cpu, patch_addr,
+                                UINT64_C(0x500000), 0, 0, 7, 0);
+
+   CHECK(!vk_command_buffer_has_error(&f.cmd.vk));
+   CHECK(cs.stream_linked);
+   CHECK(stream_bo.stream_linked);
+   CHECK(!cs.g17p_bind_tail.valid);
+   CHECK(!cs.restart_index_set);
+   CHECK(!cs.agx3_vdm_vs_emitted_valid);
+   CHECK(pre_cs.g17p_mesh_skip_pending.count == 1);
+
+   const struct libagx_g17p_mesh_skip_job *job =
+      pre_cs.g17p_mesh_skip_pending.jobs.cpu;
+   CHECK(job->patch_addr == patch_addr);
+   CHECK(job->orig_w0 == orig[0] && job->orig_w1 == orig[1]);
+   CHECK((job->skip_w0 & AGX_VDM_STREAM_LINK_CORE_HEADER_MASK) ==
+         AGX_VDM_STREAM_LINK_CORE_HEADER);
+
+   list_del(&stream_bo.link);
+   free(stream_mem);
+   fixture_fini(&f);
+   printf("PASS test_mesh_skip_marks_stream_linked_and_patch_bo\n");
+}
+
+static void
+test_mesh_skip_decision_logic(void)
+{
+   const uint32_t orig_w0 = UINT32_C(0x40000d2c), orig_w1 = UINT32_C(0x11223344);
+   const uint32_t skip_w0 = UINT32_C(0x30000000), skip_w1 = UINT32_C(0x55667788);
+   uint32_t target[2] = {0, 0};
+
+   struct {
+      uint32_t grid[3];
+      bool has_count;
+      uint32_t draw_id, draw_count;
+      bool has_pred;
+      uint32_t pred, inverted;
+      bool expect_tail;
+   } cases[] = {
+      /* Fits in launch 0 (<= 524287 and y <= 65535) -> patch skip link. */
+      {{1, 1, 1}, false, 0, 0, false, 0, 0, false},
+      {{524287, 1, 1}, false, 0, 0, false, 0, 0, false},
+      {{1, 65535, 1}, false, 0, 0, false, 0, 0, false},
+      {{8, 65535, 1}, false, 0, 0, false, 0, 0, false}, /* 524280 */
+      /* Exceeds launch 0 -> restore orig words. */
+      {{524288, 1, 1}, false, 0, 0, false, 0, 0, true},
+      {{1, 65536, 1}, false, 0, 0, false, 0, 0, true},
+      {{8, 65536, 1}, false, 0, 0, false, 0, 0, true},
+      /* 32-bit overflow in y*z or x*(y*z) -> must still detect needs_tail. */
+      {{1, 0x10000u, 0x10000u}, false, 0, 0, false, 0, 0, true},
+      {{0x10000u, 0x10000u, 1}, false, 0, 0, false, 0, 0, true},
+      /* Zero dimension -> disabled/skip even when another axis > 65535. */
+      {{0, 65536, 1}, false, 0, 0, false, 0, 0, false},
+      {{524288, 0, 1}, false, 0, 0, false, 0, 0, false},
+      {{524288, 1, 0}, false, 0, 0, false, 0, 0, false},
+      /* Indirect count enabled vs disabled. */
+      {{524288, 1, 1}, true, 2, 3, false, 0, 0, true},
+      {{524288, 1, 1}, true, 3, 3, false, 0, 0, false},
+      /* Predicated (normal & inverted). */
+      {{524288, 1, 1}, false, 0, 0, true, 1, 0, true},
+      {{524288, 1, 1}, false, 0, 0, true, 0, 0, false},
+      {{524288, 1, 1}, false, 0, 0, true, 0, 1, true},
+      {{524288, 1, 1}, false, 0, 0, true, 1, 1, false},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      uint32_t grid[3] = {cases[i].grid[0], cases[i].grid[1], cases[i].grid[2]};
+      uint32_t count = cases[i].draw_count;
+      uint32_t pred = cases[i].pred;
+      struct libagx_g17p_mesh_skip_job job = {
+         .patch_addr = (uintptr_t)target,
+         .grid_addr = (uintptr_t)grid,
+         .count_addr = cases[i].has_count ? (uintptr_t)&count : 0,
+         .pred_addr = cases[i].has_pred ? (uintptr_t)&pred : 0,
+         .draw_id = cases[i].draw_id,
+         .inverted = cases[i].inverted,
+         .orig_w0 = orig_w0,
+         .orig_w1 = orig_w1,
+         .skip_w0 = skip_w0,
+         .skip_w1 = skip_w1,
+      };
+      target[0] = target[1] = 0;
+      libagx_g17p_patch_mesh_skip_one(&job);
+      CHECK(target[0] == (cases[i].expect_tail ? orig_w0 : skip_w0));
+      CHECK(target[1] == (cases[i].expect_tail ? orig_w1 : skip_w1));
+   }
+
+   /* Disabled by count_addr or pred_addr must NOT dereference grid_addr
+    * (passing NULL catches any out-of-bounds indirect-buffer read). */
+   uint32_t zero_count = 0, zero_pred = 0;
+   struct libagx_g17p_mesh_skip_job oob_count_job = {
+      .patch_addr = (uintptr_t)target,
+      .grid_addr = 0,
+      .count_addr = (uintptr_t)&zero_count,
+      .draw_id = 0,
+      .orig_w0 = orig_w0,
+      .orig_w1 = orig_w1,
+      .skip_w0 = skip_w0,
+      .skip_w1 = skip_w1,
+   };
+   libagx_g17p_patch_mesh_skip_one(&oob_count_job);
+   CHECK(target[0] == skip_w0 && target[1] == skip_w1);
+
+   struct libagx_g17p_mesh_skip_job oob_pred_job = {
+      .patch_addr = (uintptr_t)target,
+      .grid_addr = 0,
+      .pred_addr = (uintptr_t)&zero_pred,
+      .inverted = 0,
+      .orig_w0 = orig_w0,
+      .orig_w1 = orig_w1,
+      .skip_w0 = skip_w0,
+      .skip_w1 = skip_w1,
+   };
+   libagx_g17p_patch_mesh_skip_one(&oob_pred_job);
+   CHECK(target[0] == skip_w0 && target[1] == skip_w1);
+
+   printf("PASS test_mesh_skip_decision_logic\n");
+}
+
 int
 main(void)
 {
    test_mesh_and_object_loader_caching();
    test_g17p_mesh_object_nir_fastpath();
    test_vdm_mesh_state_elision();
+   test_mesh_skip_marks_stream_linked_and_patch_bo();
+   test_mesh_skip_decision_logic();
    return 0;
 }
