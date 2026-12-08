@@ -4417,6 +4417,7 @@ struct g16_ub_ctx {
    struct hash_table *ub_cache;
    struct set *nowrap_checked;
    struct util_dynarray pending_nowrap;
+   bool nowrap_flushed;
    nir_def *valid_cond;
    bool failed;
 };
@@ -4955,9 +4956,26 @@ g16_check_u32_no_wrap(nir_builder *b, struct g16_ub_ctx *ctx, nir_def *v64)
    }
    if (g16_u64_is_u32_bounded(v64, ctx, 0))
       return;
-   if (ctx->nowrap_checked)
+   if (!ctx->nowrap_flushed && ctx->nowrap_checked)
       _mesa_set_add(ctx->nowrap_checked, v64);
    util_dynarray_append(&ctx->pending_nowrap, v64);
+}
+
+static void
+g16_flush_pending_nowrap(nir_builder *b, struct g16_ub_ctx *ctx,
+                         unsigned start_idx)
+{
+   unsigned np = util_dynarray_num_elements(&ctx->pending_nowrap, nir_def *);
+   nir_def **plist = util_dynarray_begin(&ctx->pending_nowrap);
+   for (unsigned i = start_idx; i < np; i++) {
+      nir_def *v = plist[i];
+      if (!g16_u64_is_u32_bounded(v, ctx, 0)) {
+         g16_and_cond(b, ctx, nir_uge(b, nir_imm_int64(b, UINT32_MAX), v));
+         if (ctx->nowrap_checked)
+            _mesa_set_add(ctx->nowrap_checked, v);
+      }
+   }
+   ctx->pending_nowrap.size = start_idx * sizeof(nir_def *);
 }
 
 static bool
@@ -5510,6 +5528,152 @@ g16_buf_record_end(nir_builder *b, struct g16_buf_req *br, nir_def *end64)
    br->max_end64 = br->max_end64 ? g16_u64_max(b, br->max_end64, end64) : end64;
 }
 
+struct g16_aligned_stride_idx {
+   nir_def *idx;
+   nir_def *row_off;
+   nir_def *row_mul;
+   nir_scalar row_arg;
+   nir_def *row_base;
+   uint32_t row_delta;
+   bool row_factored;
+   nir_def *k_a;
+   nir_def *k_b; /* optional second term when idx = (k_a + row_off) + k_b */
+   nir_scalar stride_u;
+   nir_def *stride_pre;
+   uint8_t sh;
+   uint8_t B;
+};
+
+static bool
+g16_match_row_stride_off(nir_def *def, struct g16_ub_ctx *ctx,
+                         nir_scalar *stride_out, uint8_t *sh_out,
+                         nir_def **row_mul_out, nir_scalar *row_arg_out,
+                         nir_def **row_base_out, uint32_t *row_delta_out)
+{
+   nir_scalar s = nir_scalar_resolved(def, 0);
+   uint8_t sh = 0;
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_ushr) {
+      nir_scalar sh_s = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh_s))
+         return false;
+      uint32_t k = (uint32_t)nir_scalar_as_uint(sh_s);
+      if (k == 0 || k > 4)
+         return false;
+      sh = (uint8_t)k;
+      s = nir_scalar_chase_alu_src(s, 0);
+   }
+   if (!nir_scalar_is_alu(s))
+      return false;
+   nir_op op = nir_scalar_alu_op(s);
+   if (op != nir_op_imul && op != nir_op_amul)
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      nir_scalar cand = nir_scalar_chase_alu_src(s, i);
+      if (!nir_scalar_is_const(cand) && cand.def->bit_size == 32 &&
+          g16_is_wg_uniform(cand.def, ctx->loop_blocks, 8)) {
+         nir_scalar r = nir_scalar_chase_alu_src(s, 1 - i);
+         *stride_out = cand;
+         *sh_out = sh;
+         *row_mul_out = s.def;
+         *row_arg_out = r;
+         *row_base_out = NULL;
+         *row_delta_out = 0;
+         if (r.def->bit_size == 32 && r.def->num_components == 1) {
+            if (nir_scalar_is_alu(r) && nir_scalar_alu_op(r) == nir_op_iadd) {
+               for (unsigned j = 0; j < 2; j++) {
+                  nir_scalar c_s = nir_scalar_chase_alu_src(r, j);
+                  nir_scalar b_s = nir_scalar_chase_alu_src(r, 1 - j);
+                  if (nir_scalar_is_const(c_s) && b_s.def->bit_size == 32 &&
+                      b_s.def->num_components == 1 &&
+                      !_mesa_set_search(ctx->loop_blocks,
+                                        nir_def_instr(b_s.def)->block)) {
+                     *row_base_out = b_s.def;
+                     *row_delta_out = (uint32_t)nir_scalar_as_uint(c_s);
+                     break;
+                  }
+               }
+            }
+            if (!*row_base_out &&
+                !_mesa_set_search(ctx->loop_blocks,
+                                  nir_def_instr(r.def)->block)) {
+               *row_base_out = r.def;
+               *row_delta_out = 0;
+            }
+         }
+         return true;
+      }
+   }
+   return false;
+}
+
+/* Match 2-term (row_off + k_a) or 3-term ((k_a + row_off) + k_b) sum. */
+static bool
+g16_match_stride_idx_sum(nir_alu_instr *alu, struct g16_ub_ctx *ctx,
+                         nir_def **row_off_out, nir_def **row_mul_out,
+                         nir_scalar *row_arg_out, nir_def **row_base_out,
+                         uint32_t *row_delta_out, nir_def **k_a_out,
+                         nir_def **k_b_out, nir_scalar *stride_out,
+                         uint8_t *sh_out)
+{
+   nir_def *s0 = alu->src[0].src.ssa;
+   nir_def *s1 = alu->src[1].src.ssa;
+   if (s0->num_components != 1 || s1->num_components != 1)
+      return false;
+   if (g16_match_row_stride_off(s0, ctx, stride_out, sh_out, row_mul_out,
+                                row_arg_out, row_base_out, row_delta_out)) {
+      *row_off_out = s0;
+      *k_a_out = s1;
+      *k_b_out = NULL;
+      return true;
+   }
+   if (g16_match_row_stride_off(s1, ctx, stride_out, sh_out, row_mul_out,
+                                row_arg_out, row_base_out, row_delta_out)) {
+      *row_off_out = s1;
+      *k_a_out = s0;
+      *k_b_out = NULL;
+      return true;
+   }
+   /* Try one level of nested iadd: (a + b) + other. */
+   for (unsigned i = 0; i < 2; i++) {
+      nir_def *inner = i == 0 ? s0 : s1;
+      nir_def *outer = i == 0 ? s1 : s0;
+      nir_instr *ii = nir_def_instr(inner);
+      if (ii->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *ia = nir_instr_as_alu(ii);
+      if (ia->op != nir_op_iadd || ia->def.bit_size != 32 ||
+          ia->def.num_components != 1)
+         continue;
+      nir_def *a = ia->src[0].src.ssa;
+      nir_def *b = ia->src[1].src.ssa;
+      if (a->num_components != 1 || b->num_components != 1)
+         continue;
+      if (g16_match_row_stride_off(a, ctx, stride_out, sh_out, row_mul_out,
+                                   row_arg_out, row_base_out, row_delta_out)) {
+         *row_off_out = a;
+         *k_a_out = b;
+         *k_b_out = outer;
+         return true;
+      }
+      if (g16_match_row_stride_off(b, ctx, stride_out, sh_out, row_mul_out,
+                                   row_arg_out, row_base_out, row_delta_out)) {
+         *row_off_out = b;
+         *k_a_out = a;
+         *k_b_out = outer;
+         return true;
+      }
+   }
+   return false;
+}
+
+static nir_def *
+g16_remap_def(struct hash_table *remap, nir_def *def)
+{
+   struct hash_entry *he = _mesa_hash_table_search(remap, def);
+   return he ? (nir_def *)he->data : def;
+}
+
 static bool
 g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
                              nir_loop *loop, const struct set *loop_blocks)
@@ -5620,7 +5784,9 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
       return false;
    }
 
-   /* Collect candidate bounded loads with invariant WG-uniform bounds. */
+   /* Collect candidate bounded loads with invariant WG-uniform bounds.
+    * In a top-tested loop, the header block runs on the exit iteration
+    * (t_max + 1), outside the proved IV upper bound, so skip it. */
    struct util_dynarray ploads;
    util_dynarray_init(&ploads, NULL);
    struct g16_buf_req bufs[6];
@@ -5836,6 +6002,8 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
                          nir_uge(&b, nir_imm_int64(&b, UINT32_MAX), v));
          }
       }
+      util_dynarray_clear(&ctx.pending_nowrap);
+      ctx.nowrap_flushed = true;
    }
 
    unsigned n_proved =
@@ -5900,6 +6068,229 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
       return false;
    }
 
+   /* Detect multi-row uniform-stride index patterns inside the fast loop:
+    *   idx_r = ushr(imul(row_r, uniform_S), sh) + k_col
+    * used by ushr(idx_r, B) and low-bit masks (< 2^B). Guarding on the single
+    * workgroup-uniform condition (uniform_S & ((1 << (B + sh)) - 1)) == 0
+    * guarantees every row_off_r has its low B bits identically zero, so all
+    * rows share one low-bit decode of k_col and split (row_off_r >> B) from
+    * (k_col >> B) without carry (when idx_r is already proved non-wrapping). */
+   struct util_dynarray stride_idxs;
+   util_dynarray_init(&stride_idxs, NULL);
+   {
+      struct util_dynarray cands;
+      util_dynarray_init(&cands, NULL);
+      set_foreach(loop_blocks, entry) {
+         nir_block *blk = (nir_block *)entry->key;
+         if (top_tested && blk == header)
+            continue;
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_iadd || alu->def.bit_size != 32 ||
+                alu->def.num_components != 1)
+               continue;
+
+            nir_def *row_off = NULL, *row_mul = NULL, *row_base = NULL;
+            nir_scalar row_arg = {0};
+            nir_def *k_a = NULL, *k_b = NULL;
+            uint32_t row_delta = 0;
+            nir_scalar stride_u = {0};
+            uint8_t sh = 0;
+            if (!g16_match_stride_idx_sum(alu, &ctx, &row_off, &row_mul,
+                                          &row_arg, &row_base, &row_delta,
+                                          &k_a, &k_b, &stride_u, &sh))
+               continue;
+
+            /* Find block-shift B (4 <= B <= 10, B + sh <= 12) from a
+             * ushr(idx, B) user paired with at least one low-bit (< B) user. */
+            uint8_t best_B = 0;
+            nir_foreach_use(use, &alu->def) {
+               nir_instr *ui = nir_src_use_instr(use);
+               if (ui->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *ualu = nir_instr_as_alu(ui);
+               if (ualu->def.num_components != 1 || ualu->def.bit_size != 32)
+                  continue;
+               if (ualu->op != nir_op_ushr || ualu->src[0].src.ssa != &alu->def)
+                  continue;
+               nir_scalar b_s =
+                  nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 1);
+               if (!nir_scalar_is_const(b_s))
+                  continue;
+               uint32_t bv = (uint32_t)nir_scalar_as_uint(b_s);
+               if (bv < 4 || bv > 10 || bv + sh > 12)
+                  continue;
+               if (bv > best_B)
+                  best_B = (uint8_t)bv;
+            }
+            if (!best_B)
+               continue;
+            bool has_low_use = false;
+            uint32_t lm = (1u << best_B) - 1u;
+            nir_foreach_use(use, &alu->def) {
+               nir_instr *ui = nir_src_use_instr(use);
+               if (ui->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *ualu = nir_instr_as_alu(ui);
+               if (ualu->def.num_components != 1 || ualu->def.bit_size != 32)
+                  continue;
+               if (ualu->op == nir_op_iand) {
+                  unsigned o = ualu->src[0].src.ssa == &alu->def ? 1 : 0;
+                  nir_scalar ms =
+                     nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), o);
+                  if (nir_scalar_is_const(ms) && nir_scalar_as_uint(ms) <= lm)
+                     has_low_use = true;
+               } else if (ualu->op == nir_op_ubitfield_extract &&
+                          ualu->src[0].src.ssa == &alu->def) {
+                  nir_scalar off_s =
+                     nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 1);
+                  nir_scalar bits_s =
+                     nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 2);
+                  if (nir_scalar_is_const(off_s) && nir_scalar_is_const(bits_s) &&
+                      nir_scalar_as_uint(off_s) + nir_scalar_as_uint(bits_s) <=
+                         best_B)
+                     has_low_use = true;
+               } else if (ualu->op == nir_op_ushr &&
+                          ualu->src[0].src.ssa == &alu->def) {
+                  nir_scalar ks =
+                     nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 1);
+                  if (nir_scalar_is_const(ks) && nir_scalar_as_uint(ks) < best_B)
+                     has_low_use = true;
+               }
+            }
+            if (!has_low_use)
+               continue;
+
+            struct g16_aligned_stride_idx item = {
+               .idx = &alu->def,
+               .row_off = row_off,
+               .row_mul = row_mul,
+               .row_arg = row_arg,
+               .row_base = row_base,
+               .row_delta = row_delta,
+               .k_a = k_a,
+               .k_b = k_b,
+               .stride_u = stride_u,
+               .sh = sh,
+               .B = best_B,
+            };
+            util_dynarray_append(&cands, item);
+         }
+      }
+
+      unsigned nc = util_dynarray_num_elements(&cands, struct g16_aligned_stride_idx);
+      struct g16_aligned_stride_idx *ca = cands.data;
+      bool emitted_guard = false;
+      nir_scalar guard_stride = {0};
+      nir_def *guard_stride_pre = NULL;
+      uint32_t guard_mask = 0;
+      for (unsigned i = 0; i < nc; i++) {
+         unsigned cnt = 0;
+         unsigned base_cnt = 0;
+         for (unsigned j = 0; j < nc; j++) {
+            if (ca[j].stride_u.def == ca[i].stride_u.def &&
+                ca[j].stride_u.comp == ca[i].stride_u.comp &&
+                ca[j].sh == ca[i].sh && ca[j].B == ca[i].B &&
+                ca[j].k_a == ca[i].k_a && ca[j].k_b == ca[i].k_b) {
+               cnt++;
+               if (ca[i].row_base && ca[j].row_base == ca[i].row_base)
+                  base_cnt++;
+            }
+         }
+         if (cnt < 2)
+            continue;
+         uint32_t mask = (1u << (ca[i].B + ca[i].sh)) - 1u;
+         if (emitted_guard &&
+             (ca[i].stride_u.def != guard_stride.def ||
+              ca[i].stride_u.comp != guard_stride.comp ||
+              mask != guard_mask))
+            continue;
+
+         nir_def *u_pre = guard_stride_pre;
+         if (!emitted_guard) {
+            nir_def *u_vec = g16_emit_wg_uniform(&b, ca[i].stride_u.def, &ctx);
+            if (!u_vec || ctx.failed) {
+               ctx.failed = false;
+               continue;
+            }
+            u_pre = u_vec->num_components == 1
+                       ? u_vec
+                       : nir_channel(&b, u_vec, ca[i].stride_u.comp);
+         }
+
+         /* Verify idx_r = row_off + k_a (+ k_b) has a 32-bit non-wrapping upper
+          * bound in explicit 64-bit arithmetic so workgroup-uniform sums cannot
+          * bypass wrap checks via u2u64() of the already-wrapped sum. */
+         unsigned saved_pending =
+            util_dynarray_num_elements(&ctx.pending_nowrap, nir_def *);
+         nir_def *ub_row_off =
+            g16_build_ub64(&b, nir_get_scalar(ca[i].row_off, 0), &ctx, 0);
+         nir_def *ub_ka =
+            g16_build_ub64(&b, nir_get_scalar(ca[i].k_a, 0), &ctx, 0);
+         nir_def *ub_kb =
+            ca[i].k_b ? g16_build_ub64(&b, nir_get_scalar(ca[i].k_b, 0), &ctx, 0)
+                      : NULL;
+         if (!ub_row_off || !ub_ka || (ca[i].k_b && !ub_kb) || ctx.failed) {
+            ctx.pending_nowrap.size = saved_pending * sizeof(nir_def *);
+            ctx.failed = false;
+            continue;
+         }
+         g16_check_u32_no_wrap(&b, &ctx, ub_row_off);
+         g16_check_u32_no_wrap(&b, &ctx, ub_ka);
+         if (ub_kb)
+            g16_check_u32_no_wrap(&b, &ctx, ub_kb);
+         nir_def *ub_idx = g16_u64_add(&b, ub_row_off, ub_ka);
+         if (ub_kb)
+            ub_idx = g16_u64_add(&b, ub_idx, ub_kb);
+         g16_check_u32_no_wrap(&b, &ctx, ub_idx);
+         if (ctx.failed) {
+            ctx.pending_nowrap.size = saved_pending * sizeof(nir_def *);
+            ctx.failed = false;
+            continue;
+         }
+         g16_flush_pending_nowrap(&b, &ctx, saved_pending);
+
+         /* For row-factored indexing ((row * S) >> (B + sh) -> row * s_blk),
+          * emit an explicit 64-bit row_ub * u2u64(S) <= UINT32_MAX guard so
+          * workgroup-uniform row * S products cannot skip wrap checking. */
+         if (base_cnt >= 2 && ca[i].row_mul && ca[i].row_base &&
+             ca[i].row_arg.def) {
+            unsigned mul_pending =
+               util_dynarray_num_elements(&ctx.pending_nowrap, nir_def *);
+            nir_def *row_ub = g16_build_ub64(&b, ca[i].row_arg, &ctx, 0);
+            if (row_ub && !ctx.failed) {
+               g16_check_u32_no_wrap(&b, &ctx, row_ub);
+               nir_def *prod64 = g16_u64_mul(&b, row_ub, nir_u2u64(&b, u_pre));
+               g16_check_u32_no_wrap(&b, &ctx, prod64);
+               if (!ctx.failed) {
+                  g16_flush_pending_nowrap(&b, &ctx, mul_pending);
+                  ca[i].row_factored = true;
+               } else {
+                  ctx.pending_nowrap.size = mul_pending * sizeof(nir_def *);
+                  ctx.failed = false;
+               }
+            } else {
+               ctx.pending_nowrap.size = mul_pending * sizeof(nir_def *);
+               ctx.failed = false;
+            }
+         }
+
+         if (!emitted_guard) {
+            g16_and_cond(&b, &ctx,
+                         nir_ieq_imm(&b, nir_iand_imm(&b, u_pre, mask), 0));
+            emitted_guard = true;
+            guard_stride = ca[i].stride_u;
+            guard_stride_pre = u_pre;
+            guard_mask = mask;
+         }
+         ca[i].stride_pre = guard_stride_pre;
+         util_dynarray_append(&stride_idxs, ca[i]);
+      }
+      util_dynarray_fini(&cands);
+   }
+
    /* Version loop: fast path runs proved loads unbounded; else runs original. */
    nir_cf_list loop_cf;
    nir_cf_extract(&loop_cf, nir_before_cf_node(&loop->cf_node),
@@ -5912,6 +6303,148 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
    nir_push_else(&b, nif);
    nir_cf_reinsert(&loop_cf, nir_after_cf_list(&nif->else_list));
    nir_pop_if(&b, nif);
+
+   /* Rewrite aligned-stride index users inside the cloned fast loop only.
+    * Place workgroup-uniform stride multiples (s_blk, delta * s_blk * C)
+    * BEFORE the if so agx_nir_opt_preamble hoists them into u-regs (0 GPRs). */
+   nir_builder ub = nir_builder_at(nir_before_cf_node(&nif->cf_node));
+   nir_builder pb = nir_builder_at(nir_before_cf_list(&nif->then_list));
+   util_dynarray_foreach(&stride_idxs, struct g16_aligned_stride_idx, si) {
+      nir_def *c_idx = g16_remap_def(remap, si->idx);
+      nir_def *c_row = g16_remap_def(remap, si->row_off);
+      nir_def *c_ka = g16_remap_def(remap, si->k_a);
+      nir_def *c_kb = si->k_b ? g16_remap_def(remap, si->k_b) : NULL;
+      if (c_idx == si->idx)
+         continue;
+      const uint32_t low_mask = (1u << si->B) - 1u;
+      nir_builder ib = nir_builder_at(nir_after_def(c_idx));
+      nir_def *c_k = c_kb ? nir_iadd(&ib, c_ka, c_kb) : c_ka;
+      nir_def *split_ushr_B = NULL;
+      nir_def *s_blk = NULL;
+      nir_def *ib_0 = NULL;
+
+      nir_foreach_use_safe(use, c_idx) {
+         nir_instr *ui = nir_src_use_instr(use);
+         if (ui->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *ualu = nir_instr_as_alu(ui);
+         if (ualu->def.num_components != 1 || ualu->def.bit_size != 32)
+            continue;
+
+         if (ualu->op == nir_op_iand) {
+            unsigned other = ualu->src[0].src.ssa == c_idx ? 1 : 0;
+            nir_scalar m_s =
+               nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), other);
+            if (nir_scalar_is_const(m_s) &&
+                (uint32_t)nir_scalar_as_uint(m_s) <= low_mask) {
+               nir_src_rewrite(use, c_k);
+               continue;
+            }
+         } else if (ualu->op == nir_op_ubitfield_extract &&
+                    ualu->src[0].src.ssa == c_idx) {
+            nir_scalar off_s =
+               nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 1);
+            nir_scalar bits_s =
+               nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 2);
+            if (nir_scalar_is_const(off_s) && nir_scalar_is_const(bits_s) &&
+                nir_scalar_as_uint(off_s) + nir_scalar_as_uint(bits_s) <= si->B) {
+               nir_src_rewrite(use, c_k);
+               continue;
+            }
+         } else if (ualu->op == nir_op_ushr && ualu->src[0].src.ssa == c_idx) {
+            nir_scalar k_s =
+               nir_scalar_chase_alu_src(nir_get_scalar(&ualu->def, 0), 1);
+            if (!nir_scalar_is_const(k_s))
+               continue;
+            uint32_t kv = (uint32_t)nir_scalar_as_uint(k_s);
+            if (kv == si->B) {
+               if (!split_ushr_B) {
+                  if (si->row_factored) {
+                     s_blk = nir_ushr_imm(&ub, si->stride_pre, si->B + si->sh);
+                     nir_def *r0_hi = nir_imul(&pb, si->row_base, s_blk);
+                     nir_def *k_hi = nir_ushr_imm(&ib, c_k, si->B);
+                     ib_0 = nir_iadd(&ib, r0_hi, k_hi);
+                     if (si->row_delta == 0) {
+                        split_ushr_B = ib_0;
+                     } else {
+                        nir_def *u_delta =
+                           nir_imul_imm(&ub, s_blk, si->row_delta);
+                        split_ushr_B = nir_iadd(&ib, ib_0, u_delta);
+                     }
+                  } else {
+                     nir_def *r_hi = nir_ushr_imm(&ib, c_row, si->B);
+                     nir_def *k_hi = nir_ushr_imm(&ib, c_k, si->B);
+                     split_ushr_B = nir_iadd(&ib, r_hi, k_hi);
+                  }
+               }
+               /* Distribute const multiply (e.g. * 144 / * 210) across
+                * ib_r = ib_0 + delta_r * s_blk so (ib_0 * C) CSEs ONCE across
+                * all rows and (s_blk * (delta_r * C)) hoists to a uniform reg! */
+               if (si->row_factored && si->row_delta != 0) {
+                  nir_foreach_use_safe(mu, &ualu->def) {
+                     nir_instr *mi = nir_src_use_instr(mu);
+                     if (mi->type != nir_instr_type_alu)
+                        continue;
+                     nir_alu_instr *malu = nir_instr_as_alu(mi);
+                     if (malu->def.num_components != 1 ||
+                         malu->def.bit_size != 32)
+                        continue;
+                     if (malu->op != nir_op_imul && malu->op != nir_op_amul)
+                        continue;
+                     unsigned mo = malu->src[0].src.ssa == &ualu->def ? 1 : 0;
+                     nir_scalar c_s = nir_scalar_chase_alu_src(
+                        nir_get_scalar(&malu->def, 0), mo);
+                     if (!nir_scalar_is_const(c_s))
+                        continue;
+                     uint32_t cv = (uint32_t)nir_scalar_as_uint(c_s);
+                     nir_builder mb = nir_builder_at(nir_before_instr(&malu->instr));
+                     /* Always emit wrapping imul: row_base + row_delta can wrap
+                      * 32-bit so ib_0 * cv may overflow even if ib_r * cv does
+                      * not, which would violate nir_op_amul's no-overflow rule. */
+                     nir_def *base_mul = nir_imul_imm(&mb, ib_0, cv);
+                     nir_def *u_delta_mul =
+                        nir_imul_imm(&ub, s_blk, (uint32_t)(si->row_delta * cv));
+                     nir_def_replace(&malu->def,
+                                     nir_iadd(&mb, base_mul, u_delta_mul));
+                  }
+               }
+               nir_def_replace(&ualu->def, split_ushr_B);
+               continue;
+            } else if (kv > 0 && kv < si->B) {
+               uint32_t rem_mask = (1u << (si->B - kv)) - 1u;
+               bool all_masked = true;
+               bool any_u2 = false;
+               nir_foreach_use(u2, &ualu->def) {
+                  any_u2 = true;
+                  nir_instr *u2i = nir_src_use_instr(u2);
+                  if (u2i->type != nir_instr_type_alu) {
+                     all_masked = false;
+                     break;
+                  }
+                  nir_alu_instr *u2a = nir_instr_as_alu(u2i);
+                  if (u2a->op != nir_op_iand || u2a->def.num_components != 1 ||
+                      u2a->def.bit_size != 32) {
+                     all_masked = false;
+                     break;
+                  }
+                  unsigned o2 = u2a->src[0].src.ssa == &ualu->def ? 1 : 0;
+                  nir_scalar m2 =
+                     nir_scalar_chase_alu_src(nir_get_scalar(&u2a->def, 0), o2);
+                  if (!nir_scalar_is_const(m2) ||
+                      (uint32_t)nir_scalar_as_uint(m2) > rem_mask) {
+                     all_masked = false;
+                     break;
+                  }
+               }
+               if (any_u2 && all_masked) {
+                  nir_src_rewrite(use, c_k);
+                  continue;
+               }
+            }
+         }
+      }
+   }
+   util_dynarray_fini(&stride_idxs);
 
    struct set *cloned_loop_blocks = _mesa_pointer_set_create(NULL);
    foreach_list_typed(nir_cf_node, cn, node, &nif->then_list) {
