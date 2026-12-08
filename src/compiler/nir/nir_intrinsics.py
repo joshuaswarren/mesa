@@ -662,6 +662,17 @@ intrinsic("inclusive_scan", src_comp=[0], dest_comp=0, bit_sizes=src0,
 intrinsic("exclusive_scan", src_comp=[0], dest_comp=0, bit_sizes=src0,
           indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
 
+# Partitioned subgroup operations from SPV_NV_shader_subgroup_partitioned /
+# SPV_EXT_shader_subgroup_partitioned.
+intrinsic("subgroup_partition_nv", src_comp=[0], dest_comp=4, bit_sizes=[32],
+          indices=[SRC_TYPE], flags=SUBGROUP_FLAGS)
+intrinsic("partitioned_reduce_nv", src_comp=[0, 4], dest_comp=0, bit_sizes=src0,
+          indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
+intrinsic("partitioned_inclusive_scan_nv", src_comp=[0, 4], dest_comp=0, bit_sizes=src0,
+          indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
+intrinsic("partitioned_exclusive_scan_nv", src_comp=[0, 4], dest_comp=0, bit_sizes=src0,
+          indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
+
 # AMD shader ballot operations
 intrinsic("quad_swizzle_amd", src_comp=[0], dest_comp=0, bit_sizes=src0,
           indices=[SWIZZLE_MASK, FETCH_INACTIVE],

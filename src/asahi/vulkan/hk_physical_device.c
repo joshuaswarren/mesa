@@ -381,6 +381,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_stencil_export = true,
       .EXT_shader_subgroup_ballot = true,
+      .EXT_shader_subgroup_partitioned = true,
       .EXT_shader_subgroup_vote = true,
       .EXT_shader_uniform_buffer_unsized_array = true,
       .EXT_shader_viewport_index_layer = true,
@@ -409,6 +410,7 @@ hk_get_device_extensions(const struct agx_device *dev,
 #endif
       .GOOGLE_hlsl_functionality1 = true,
       .GOOGLE_user_type = true,
+      .NV_shader_subgroup_partitioned = true,
       .VALVE_mutable_descriptor_type = true,
    };
 }
@@ -741,6 +743,7 @@ hk_get_device_features(
       /* VK_KHR_shader_subgroup_rotate */
       .shaderSubgroupRotate = true,
       .shaderSubgroupRotateClustered = true,
+      .shaderSubgroupPartitioned = true,
 
       /* VK_KHR_unified_image_layouts
        *
@@ -1540,7 +1543,8 @@ hk_get_device_properties(const struct agx_device *dev,
          VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR |
          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
          VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
-         VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR,
+         VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR |
+         VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV,
       .subgroupQuadOperationsInAllStages = true,
       .meshAndTaskShaderDerivatives =
          (agx_chip_gen1_mesh(dev->chip) || agx_chip_g17_m5(dev->chip)) &&

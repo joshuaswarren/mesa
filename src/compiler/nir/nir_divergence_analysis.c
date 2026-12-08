@@ -629,14 +629,38 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
          is_divergent |= (options & nir_divergence_multiple_workgroup_per_compute_subgroup);
       break;
 
+   case nir_intrinsic_subgroup_partition_nv: {
+      /* Floating-point NaN lanes form singleton partitions even when the
+       * source is uniform (e.g. lane 0 gets 0x1, lane 1 gets 0x2). Treat
+       * non-integer / float partition sources as divergent. */
+      nir_alu_type base_type =
+         nir_alu_type_get_base_type(nir_intrinsic_src_type(instr));
+      if (base_type != nir_type_int && base_type != nir_type_uint &&
+          base_type != nir_type_bool) {
+         is_divergent = true;
+      } else {
+         is_divergent = src_divergent(instr->src[0], state) ||
+                        (state->options & nir_divergence_vertex) ||
+                        (state->options & nir_divergence_across_subgroups);
+      }
+      break;
+   }
+
    /* Clustered reductions are uniform if cluster_size == subgroup_size or
+    * the source is uniform and the operation is invariant.
+    * Partitioned reductions are uniform if the ballot is uniform or
     * the source is uniform and the operation is invariant.
     * Inclusive scans are uniform if
     * the source is uniform and the operation is invariant
     */
    case nir_intrinsic_reduce:
-      if (nir_intrinsic_cluster_size(instr) == 0) {
-         /* Cluster size of 0 means the subgroup size.
+   case nir_intrinsic_partitioned_reduce_nv:
+      if ((instr->intrinsic == nir_intrinsic_reduce &&
+           nir_intrinsic_cluster_size(instr) == 0) ||
+          (instr->intrinsic == nir_intrinsic_partitioned_reduce_nv &&
+           !src_divergent(instr->src[1], state))) {
+         /* Cluster size of 0 means the subgroup size (and a uniform partition
+          * ballot places all active invocations in the same partition).
           * This is uniform within a subgroup, but divergent between
           * vertices of the same primitive because they may be in
           * different subgroups.
@@ -646,6 +670,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
          break;
       }
       FALLTHROUGH;
+   case nir_intrinsic_partitioned_inclusive_scan_nv:
    case nir_intrinsic_inclusive_scan:
    case nir_intrinsic_inclusive_scan_clusters_ir3: {
       nir_op op = nir_intrinsic_reduction_op(instr);
@@ -1068,6 +1093,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_atomic_counter_comp_swap_deref:
    case nir_intrinsic_exclusive_scan:
    case nir_intrinsic_exclusive_scan_clusters_ir3:
+   case nir_intrinsic_partitioned_exclusive_scan_nv:
    case nir_intrinsic_ballot_bit_count_exclusive:
    case nir_intrinsic_ballot_bit_count_inclusive:
    case nir_intrinsic_write_invocation_amd:

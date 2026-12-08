@@ -298,6 +298,29 @@ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
       break;
    }
 
+   case SpvOpGroupNonUniformPartitionEXT: {
+      vtn_fail_if(dest_type->type != glsl_vector_type(GLSL_TYPE_UINT, 4) &&
+                  dest_type->type != glsl_vector_type(GLSL_TYPE_INT, 4),
+                  "OpGroupNonUniformPartitionEXT must return a 4-component 32-bit integer vector");
+      struct vtn_ssa_value *val = vtn_ssa_value(b, w[3]);
+      vtn_assert(glsl_type_is_vector_or_scalar(val->type));
+
+      nir_alu_type src_type =
+         glsl_base_type_is_float(glsl_get_base_type(val->type))
+            ? nir_type_float
+            : nir_type_uint;
+      nir_intrinsic_instr *intrin =
+         nir_intrinsic_instr_create(b->nb.shader,
+                                    nir_intrinsic_subgroup_partition_nv);
+      intrin->num_components = val->def->num_components;
+      intrin->src[0] = nir_src_for_ssa(val->def);
+      nir_intrinsic_set_src_type(intrin, src_type);
+      nir_def_init(&intrin->instr, &intrin->def, 4, 32);
+      nir_builder_instr_insert(&b->nb, &intrin->instr);
+      vtn_push_nir_ssa(b, w[2], &intrin->def);
+      break;
+   }
+
    case SpvOpGroupNonUniformQuadBroadcast:
       /* From the Vulkan spec 1.3.269:
        *
@@ -465,6 +488,7 @@ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
 
       nir_intrinsic_op op;
       unsigned cluster_size = 0;
+      nir_def *ballot = NULL;
       switch ((SpvGroupOperation)w[4]) {
       case SpvGroupOperationReduce:
          op = nir_intrinsic_reduce;
@@ -480,13 +504,47 @@ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
          assert(count == 7);
          cluster_size = vtn_constant_uint(b, w[6]);
          break;
+      case SpvGroupOperationPartitionedReduceEXT:
+         op = nir_intrinsic_partitioned_reduce_nv;
+         assert(count == 7);
+         ballot = vtn_get_nir_ssa(b, w[6]);
+         break;
+      case SpvGroupOperationPartitionedInclusiveScanEXT:
+         op = nir_intrinsic_partitioned_inclusive_scan_nv;
+         assert(count == 7);
+         ballot = vtn_get_nir_ssa(b, w[6]);
+         break;
+      case SpvGroupOperationPartitionedExclusiveScanEXT:
+         op = nir_intrinsic_partitioned_exclusive_scan_nv;
+         assert(count == 7);
+         ballot = vtn_get_nir_ssa(b, w[6]);
+         break;
       default:
          UNREACHABLE("Invalid group operation");
       }
 
-      vtn_push_ssa_value(b, w[2],
-         vtn_build_subgroup_instr(b, op, vtn_ssa_value(b, w[5]), NULL, NULL,
-                                  reduction_op, cluster_size));
+      if (ballot) {
+         vtn_fail_if(ballot->num_components != 4 || ballot->bit_size != 32,
+                     "Partitioned subgroup ballot must be a 4-component 32-bit integer vector");
+         struct vtn_ssa_value *src0 = vtn_ssa_value(b, w[5]);
+         struct vtn_ssa_value *dst = vtn_create_ssa_value(b, src0->type);
+         vtn_assert(glsl_type_is_vector_or_scalar(dst->type));
+
+         nir_intrinsic_instr *intrin =
+            nir_intrinsic_instr_create(b->nb.shader, op);
+         nir_def_init_for_type(&intrin->instr, &intrin->def, dst->type);
+         intrin->num_components = intrin->def.num_components;
+         intrin->src[0] = nir_src_for_ssa(src0->def);
+         intrin->src[1] = nir_src_for_ssa(ballot);
+         nir_intrinsic_set_reduction_op(intrin, reduction_op);
+         nir_builder_instr_insert(&b->nb, &intrin->instr);
+         dst->def = &intrin->def;
+         vtn_push_ssa_value(b, w[2], dst);
+      } else {
+         vtn_push_ssa_value(b, w[2],
+            vtn_build_subgroup_instr(b, op, vtn_ssa_value(b, w[5]), NULL, NULL,
+                                     reduction_op, cluster_size));
+      }
       break;
    }
 

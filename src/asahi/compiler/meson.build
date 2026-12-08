@@ -1312,6 +1312,21 @@ if with_tests
     suite : ['asahi'],
   )
 
+  test(
+    'agx3b_subgroup_partitioned',
+    executable(
+      'agx3b_subgroup_partitioned_test',
+      files('test/test-agx3b-subgroup-partitioned.cpp', '../lib/agx_chip.c'),
+      cpp_args : [cpp_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_vtn, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+
   # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU
   # needed). Builder-level IR through agx3_pack_binary; a reject is a fail.
   # The meson test runs strict in-domain mode (-x); edge probing stays

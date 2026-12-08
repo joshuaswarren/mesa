@@ -693,7 +693,10 @@ flush_reduced_value(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    if ((intr->intrinsic != nir_intrinsic_reduce &&
         intr->intrinsic != nir_intrinsic_inclusive_scan &&
-        intr->intrinsic != nir_intrinsic_exclusive_scan) ||
+        intr->intrinsic != nir_intrinsic_exclusive_scan &&
+        intr->intrinsic != nir_intrinsic_partitioned_reduce_nv &&
+        intr->intrinsic != nir_intrinsic_partitioned_inclusive_scan_nv &&
+        intr->intrinsic != nir_intrinsic_partitioned_exclusive_scan_nv) ||
        intr->def.bit_size != 32)
       return false;
 
@@ -775,6 +778,7 @@ agx_nir_lower_subgroups_internal(nir_shader *s,
       .lower_subgroup_masks = true,
       .lower_reduce = true,
       .lower_vote = true,
+      .lower_partitioned = true,
       .ballot_components = 1,
       .ballot_bit_size = 32,
       .subgroup_size = 32,
@@ -922,6 +926,10 @@ agx_nir_subgroup_intrinsic_needs_lowering(const nir_shader *s,
    case nir_intrinsic_reduce:
    case nir_intrinsic_exclusive_scan:
    case nir_intrinsic_rotate:
+   case nir_intrinsic_subgroup_partition_nv:
+   case nir_intrinsic_partitioned_reduce_nv:
+   case nir_intrinsic_partitioned_inclusive_scan_nv:
+   case nir_intrinsic_partitioned_exclusive_scan_nv:
       return true;
 
    case nir_intrinsic_ballot:

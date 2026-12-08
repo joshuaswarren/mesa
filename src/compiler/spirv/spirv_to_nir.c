@@ -103,6 +103,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .GroupNonUniformArithmetic = true,
    .GroupNonUniformBallot = true,
    .GroupNonUniformClustered = true,
+   .GroupNonUniformPartitionedEXT = true,
    .GroupNonUniformQuad = true,
    .GroupNonUniformRotateKHR = true,
    .GroupNonUniformShuffle = true,
@@ -7667,6 +7668,7 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpSubgroupShuffleUpINTEL:
    case SpvOpSubgroupShuffleXorINTEL:
    case SpvOpGroupNonUniformRotateKHR:
+   case SpvOpGroupNonUniformPartitionEXT:
       vtn_handle_subgroup(b, opcode, w, count);
       break;
 
