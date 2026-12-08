@@ -6231,7 +6231,7 @@ hk_render_pack_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 : HK_M5_MERGE_DEP_LOCAL;
    e->tail_non_local_src = cs->m5_non_local_src;
    e->tail_att_available = cs->m5_att_available;
-   e->tail_att_not_visible = false;
+   e->tail_att_not_visible = cs->m5_ordered && !cs->m5_att_available;
    e->tail_stream = cs;
    e->tail_seq = cs->sync.seq;
    e->tail_current = cs->current;
