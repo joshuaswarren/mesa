@@ -1141,7 +1141,8 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
       nir_def *s3_base = nir_iadd_imm(b, nir_ishl_imm(b, lane, 6), 0x8000u);
       nir_def *s6_base = nir_iadd_imm(b, nir_ishl_imm(b, lane, 3), hw->driver_end);
       nir_def *s10_warp = nir_iadd_imm(
-         b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u), 9), hw->stacks_end);
+         b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u), HK_M5_RT_S10_STRIDE_SHIFT),
+         hw->stacks_end);
       nir_def *s10_lane = nir_iand_imm(b, lane, 31u);
       nir_def *s10_hdr = nir_iadd(b, s10_warp, nir_ishl_imm(b, s10_lane, 4));
 
@@ -1307,7 +1308,8 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
    nir_def *index = p->index;
    nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
    nir_def *s10_warp = nir_iadd_imm(
-      b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u), 9), hw->stacks_end);
+      b, nir_ishl_imm(b, nir_iand_imm(b, lane, ~31u), HK_M5_RT_S10_STRIDE_SHIFT),
+      hw->stacks_end);
    nir_def *s10_lane = nir_iand_imm(b, lane, 31u);
    nir_def *s10_hdr = nir_iadd(b, s10_warp, nir_ishl_imm(b, s10_lane, 4));
    nir_def *tmin = rq_load(b, index, vars->tmin);
@@ -2665,8 +2667,8 @@ add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
    struct m5_rq_site site = m5_site_from_usage(&u);
    /* Hardware queries with no overlapping active traversal intervals have no
     * hw_owner contention, handle subnormal and zero-length directions on
-    * hardware, and cannot overflow the 14-slot s10 candidate ring (Stage-B
-    * suspends at >12 with at most 2 tri / 1 AABB hits per wave, 12 + 2 <= 14),
+    * hardware, and cannot overflow the 2-slot s10 candidate ring (Stage-B
+    * suspends at >0 with at most 2 tri / 1 AABB hits per wave, 0 + 2 <= 2),
     * so the SW traversal fallback is only needed without HW or when multiple
     * ray queries overlap on the hardware intersector. */
    bool needs_sw = !use_hw || hw_overlap;
@@ -2716,7 +2718,8 @@ m5_hw_emit_sweep(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
     * is not written back to DRAM on SLC eviction. */
    nir_def *s3 = nir_iadd_imm(b, nir_ishl_imm(b, first, 6), 0x8000u);
    nir_def *s10_warp =
-      nir_iadd_imm(b, nir_ishl_imm(b, first, 9), hw->stacks_end);
+      nir_iadd_imm(b, nir_ishl_imm(b, first, HK_M5_RT_S10_STRIDE_SHIFT),
+                   hw->stacks_end);
 
    const struct {
       nir_def *base;
