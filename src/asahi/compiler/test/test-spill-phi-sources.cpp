@@ -55,7 +55,7 @@ class SpillPhiSources : public testing::Test {
    /* A value that cannot be computed again */
    agx_index leaf(unsigned i)
    {
-      return agx_rcp(b, u(i));
+      return agx_dfdx(b, u(i));
    }
 
    /* Builds the program with the phi read at the start of merge, or only in
@@ -425,13 +425,13 @@ TEST_F(SpillPhiSources, HoistsAnticipatedSpillsAcrossNestedBranches)
    agx_block_add_successor(b_oelse, b_omerge);
 
    sb->cursor = agx_after_block(b_entry);
-   agx_index y = agx_rcp(sb, u(1));
+   agx_index y = agx_dfdx(sb, u(1));
 
    /* Inner then branch spikes pressure and evicts y to memory. */
    sb->cursor = agx_after_block(b_ithen);
    agx_index t[8];
    for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
-      t[i] = agx_rcp(sb, u(10 + i));
+      t[i] = agx_dfdx(sb, u(10 + i));
    for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
       agx_unit_test(sb, t[i]);
 
@@ -440,7 +440,7 @@ TEST_F(SpillPhiSources, HoistsAnticipatedSpillsAcrossNestedBranches)
    sb->cursor = agx_after_block(b_omerge);
    agx_index m[8];
    for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
-      m[i] = agx_rcp(sb, u(30 + i));
+      m[i] = agx_dfdx(sb, u(30 + i));
    for (unsigned i = 0; i < ARRAY_SIZE(m); ++i)
       agx_unit_test(sb, m[i]);
    agx_unit_test(sb, y);
@@ -479,7 +479,7 @@ TEST_F(SpillPhiSources, HoistsAnticipatedSpillsToUniqueLoopPreheader)
    agx_block_add_successor(body, hdr);
 
    sb->cursor = agx_after_block(pre);
-   agx_index y = agx_rcp(sb, u(1));
+   agx_index y = agx_dfdx(sb, u(1));
 
    /* Header spikes pressure before reading y, so y enters W_entry(hdr) and is
     * evicted inside the header unless anticipated spill hoisting moves its
@@ -487,7 +487,7 @@ TEST_F(SpillPhiSources, HoistsAnticipatedSpillsToUniqueLoopPreheader)
    sb->cursor = agx_after_block(hdr);
    agx_index t[8];
    for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
-      t[i] = agx_rcp(sb, u(10 + i));
+      t[i] = agx_dfdx(sb, u(10 + i));
    for (unsigned i = 0; i < ARRAY_SIZE(t); ++i)
       agx_unit_test(sb, t[i]);
    agx_unit_test(sb, y);
@@ -657,7 +657,7 @@ TEST_F(SpillPhiSources, SpilledPhiImmediateWidthBoundaries)
 {
    b->cursor = agx_after_block(entry);
    agx_index x32 = leaf(1);
-   agx_index x16 = agx_rcp(b, agx_uniform(4, AGX_SIZE_16));
+   agx_index x16 = agx_dfdx(b, agx_uniform(4, AGX_SIZE_16));
    agx_index x64 = agx_temp(b->shader, AGX_SIZE_64);
    agx_iadd_to(b, x64, agx_uniform(6, AGX_SIZE_64), agx_uniform(10, AGX_SIZE_64), 0);
    agx_index imm16 = agx_mov_imm(b, 16, 0xabcdu);

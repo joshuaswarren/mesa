@@ -210,7 +210,7 @@ class UniformRematPressure : public testing::Test {
    {
       agx_index pressure[8];
       for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
-         pressure[i] = agx_rcp(b, agx_uniform(16 + 2 * i, AGX_SIZE_32));
+         pressure[i] = agx_dfdx(b, agx_uniform(16 + 2 * i, AGX_SIZE_32));
       for (agx_index p : pressure)
          agx_unit_test(b, p);
       agx_unit_test(b, value);
