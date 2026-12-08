@@ -67,10 +67,15 @@ struct drm_asahi_cmd_compute_with_prior;
  * clique) so header, committed hit, and each candidate slot coalesce into
  * 512 B / 1024 B blocks and untouched candidate slots consume zero cache lines:
  *   warp_base = stacks_end + (tid & ~31u) * 512u,  lane = tid & 31u
- *   +0x0000..+0x01ff  header (32 x 16 B): {ray_flags, tmin, status, committed_t}
- *                     status: bits 0..7 cand_count (0..14), bit 8 overflow,
- *                     bit 9 suspended, bit 16 committed_valid,
- *                     bit 17 new_committed (written in current HW batch)
+ *   +0x0000..+0x01ff  header (32 x 16 B): {committed_t, status, ray_flags, tmin}
+ *                     +0x00 committed_t (binary32, initialized to tmax)
+ *                     +0x04 status: bits 0..7 cand_count (0..14), bit 8 overflow,
+ *                           bit 9 suspended, bit 16 committed_valid,
+ *                           bit 17 new_committed (written in current HW batch),
+ *                           bits 24..31 (+0x07) reserved zero (dedicated byte
+ *                           read by the hardware completion wait)
+ *                     +0x08 ray_flags (SpvRayFlags)
+ *                     +0x0c tmin (binary32)
  *   +0x0200..+0x05ff  committed opaque triangle hit (32 x 32 B):
  *                     {t, u, v, prim}, {geom, frontface, inst_lo, inst_hi}
  *   +0x0600..+0x3dff  14 candidate slots x (32 x 32 B = 1024 B):
@@ -83,10 +88,11 @@ struct drm_asahi_cmd_compute_with_prior;
 #define HK_M5_RT_S10_CLIQUE_B        (32u * HK_M5_RT_S10_STRIDE_B)
 #define HK_M5_RT_S10_HDR_B           0x0000u
 #define HK_M5_RT_S10_HDR_STRIDE_B    16u
-#define HK_M5_RT_S10_FLAGS_B         0x00u
-#define HK_M5_RT_S10_TMIN_B          0x04u
-#define HK_M5_RT_S10_STATUS_B        0x08u
-#define HK_M5_RT_S10_COMMITTED_T_B   0x0cu
+#define HK_M5_RT_S10_COMMITTED_T_B   0x00u
+#define HK_M5_RT_S10_STATUS_B        0x04u
+#define HK_M5_RT_S10_WAIT_B          0x07u
+#define HK_M5_RT_S10_FLAGS_B         0x08u
+#define HK_M5_RT_S10_TMIN_B          0x0cu
 #define HK_M5_RT_S10_COMMITTED_B     0x0200u
 #define HK_M5_RT_S10_COMMITTED_STRIDE_B 32u
 #define HK_M5_RT_S10_CANDS_B         0x0600u
@@ -129,11 +135,13 @@ static_assert(HK_M5_RT_S10_CANDS_B +
 #define HK_M5_RT_CODE_B     0x40000u
 #define HK_M5_RT_CODE_ALIGN 64u
 
-/* Shipped per-USC resident clique count for compute ray queries: 40 cliques
- * (1280 thread slots), giving a full 1024-thread workgroup plus concurrent
- * Stage-B / overlapping-dispatch headroom. With warp-contiguous SoA section-10
- * layout and the AGX3C kernel-end SCS discard sweep, 40 cliques maximizes
- * intersector occupancy on J714s without overflowing the SLC.
+/* Shipped per-USC SCS clique count for compute ray queries: 40 cliques
+ * (1280 thread slots, ~3.4 MiB per USC, up ~67% from 24 cliques). A single
+ * USC executes at most 1024 resident threads (32 cliques), so the 8 extra
+ * cliques give headroom for overlapping dispatches and Stage-B callback waves
+ * while allowing every fixed-size compute workgroup (up to 1024 threads) on
+ * hardware. Empirically tuned across 32..80 cliques on J714s (M5 Pro, 48 MiB
+ * SLC); this value applies to all M5 parts.
  * On M5 compute shaders, the hardware intersector requires each workgroup's
  * clique count (ceil(wg_threads / 32)) to fit inside the declared SCS clique
  * budget, so hk_nir_lower_m5_ray_queries() falls back to software traversal

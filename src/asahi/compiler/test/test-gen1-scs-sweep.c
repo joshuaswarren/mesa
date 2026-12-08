@@ -266,6 +266,7 @@ scan_binary(const struct agx_shader_part *part, enum agx_isa_encoding enc,
          CHECK(ep.byte_offset == t->offset);
          CHECK(ep.component_mask == (1u << t->words) - 1);
          CHECK(ep.address_selector == t->shift);
+         CHECK(!ep.index_kill && !ep.base_kill && !ep.c_load_marker);
          CHECK(!(ep.base_register & 1) && !(ep.index & 1));
          CHECK(ep.index != ep.base_register);
       } else {
@@ -450,11 +451,22 @@ backend_cases(void)
    for (enum fault f = FAULT_USED; f <= FAULT_ENCODING; ++f, ++cases)
       CHECK(!compile_touches(want, count, f));
 
-   /* AGX3C compiles indexed touches to the SCS epilogue form and refuses
-    * unindexed (base-only) touches. */
+   /* AGX3C compiles indexed touches to the SCS epilogue form (including the
+    * exact 7-row M5 sweep: 4 rows of s3 + 3 rows of s10 header/committed hit
+    * bracketed by traversal barriers) and refuses unindexed (base-only)
+    * touches. */
    const unsigned agx3c_idx = expected(0x3, NULL, 0, want);
    CHECK(compile_touches_enc(want, agx3c_idx, FAULT_NONE, AGX_CHIP_G17S,
                              AGX_ISA_ENCODING_AGX3C));
+   ++cases;
+   static const struct touch m5_sweep[7] = {
+      {true, 0x0000, 4, 4}, {true, 0x0200, 4, 4},
+      {true, 0x0400, 4, 4}, {true, 0x0600, 4, 4},
+      {true, 0x0000, 4, 4}, {true, 0x0200, 4, 4},
+      {true, 0x0400, 4, 4},
+   };
+   CHECK(compile_touches_enc(m5_sweep, ARRAY_SIZE(m5_sweep), FAULT_NONE,
+                             AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C));
    ++cases;
    const unsigned agx3c_base = expected(0x13, NULL, 0, want);
    CHECK(!compile_touches_enc(want, agx3c_base, FAULT_NONE, AGX_CHIP_G17S,

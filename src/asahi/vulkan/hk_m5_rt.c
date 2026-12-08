@@ -35,10 +35,6 @@ static_assert(HK_M5_RT_TRI_SLOT >= HK_M5_RT_TRI_SLOT_BASE &&
                  HK_M5_RT_AABB_SLOT < HK_M5_RT_AABB_SLOT_BASE + HK_M5_RT_AABB_SLOT_COUNT &&
                  HK_M5_RT_SERIAL_SLOT_BASE + HK_M5_RT_SERIAL_SLOT_COUNT <= HK_M5_RT_SLOTS,
               "triangle, AABB, and serial slots fit the table");
-static_assert(HK_M5_RT_S10_CANDS_B +
-                    HK_M5_RT_S10_MAX_CANDS * HK_M5_RT_S10_CAND_SLOT_B <=
-                 HK_M5_RT_S10_CLIQUE_B,
-              "s10 candidate array fits the per-clique driver payload");
 
 #define HK_M5_RT_SCS_STATE_B 0x8000u
 #define HK_M5_RT_SCS_PAGE_B  4096u
@@ -328,10 +324,10 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
    nir_def *leaf_va = nir_pack_64_2x32_split(&b, leaf_lo, leaf_hi);
 
    nir_def *hdr = rt_scs_load(&b, 4, s10_hdr);
-   nir_def *ray_flags = nir_channel(&b, hdr, 0);
-   nir_def *tmin = nir_channel(&b, hdr, 1);
-   nir_def *old_status = nir_channel(&b, hdr, 2);
-   nir_def *old_committed_t = nir_channel(&b, hdr, 3);
+   nir_def *old_committed_t = nir_channel(&b, hdr, 0);
+   nir_def *old_status = nir_channel(&b, hdr, 1);
+   nir_def *ray_flags = nir_channel(&b, hdr, 2);
+   nir_def *tmin = nir_channel(&b, hdr, 3);
    nir_def *old_cv = nir_test_mask(&b, old_status, HK_M5_RT_S10_COMMITTED);
    nir_def *old_cnt = nir_iand_imm(&b, old_status, HK_M5_RT_S10_CAND_MASK);
    nir_def *term_first =
@@ -578,8 +574,7 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
       nir_def *st = nir_ior_imm(
          &b, old_status, HK_M5_RT_S10_COMMITTED | HK_M5_RT_S10_NEW_COMMITTED);
       st = nir_bcsel(&b, susp, nir_ior_imm(&b, st, HK_M5_RT_S10_SUSPENDED), st);
-      rt_scs_store(&b, nir_vec2(&b, st, op_t),
-                   nir_iadd_imm(&b, s10_hdr, HK_M5_RT_S10_STATUS_B));
+      rt_scs_store(&b, nir_vec2(&b, op_t, st), s10_hdr);
       rt_scs_store(&b, hk_m5_rt_admit_tmax(&b, op_t),
                    nir_iadd_imm(&b, rt_s3_base(&b, tid), 0x18));
    }
@@ -639,10 +634,10 @@ hk_m5_rt_build_aabb_program(const struct hk_m5_rt *rt)
    nir_def *leaf_va = nir_pack_64_2x32_split(&b, leaf_lo, leaf_hi);
 
    nir_def *hdr = rt_scs_load(&b, 4, s10_hdr);
-   nir_def *ray_flags = nir_channel(&b, hdr, 0);
-   nir_def *tmin = nir_channel(&b, hdr, 1);
-   nir_def *old_status = nir_channel(&b, hdr, 2);
-   nir_def *old_committed_t = nir_channel(&b, hdr, 3);
+   nir_def *old_committed_t = nir_channel(&b, hdr, 0);
+   nir_def *old_status = nir_channel(&b, hdr, 1);
+   nir_def *ray_flags = nir_channel(&b, hdr, 2);
+   nir_def *tmin = nir_channel(&b, hdr, 3);
    nir_def *old_cv = nir_test_mask(&b, old_status, HK_M5_RT_S10_COMMITTED);
    nir_def *old_cnt = nir_iand_imm(&b, old_status, HK_M5_RT_S10_CAND_MASK);
    nir_def *term_first =

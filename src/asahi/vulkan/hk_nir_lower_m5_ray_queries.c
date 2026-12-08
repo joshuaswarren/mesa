@@ -37,7 +37,6 @@
 
 #include <float.h>
 #include <math.h>
-#include <stdlib.h>
 
 #include "asahi/compiler/agx_nir.h"
 #include "hk_m5_rt.h"
@@ -1146,9 +1145,11 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
       nir_def *s10_lane = nir_iand_imm(b, lane, 31u);
       nir_def *s10_hdr = nir_iadd(b, s10_warp, nir_ishl_imm(b, s10_lane, 4));
 
-      /* Clear s6 and initialize the warp-contiguous s10 header (16 bytes). */
+      /* Clear s6 and initialize the warp-contiguous s10 header (16 bytes):
+       * {committed_t, status (0, keeping reserved byte +0x07 zero), ray_flags,
+       * tmin}. */
       m5_scs_store(b, nir_imm_ivec2(b, 0, 0), s6_base);
-      m5_scs_store(b, nir_vec4(b, s10_flags, tmin_hw, nir_imm_int(b, 0), tmax_hw),
+      m5_scs_store(b, nir_vec4(b, tmax_hw, nir_imm_int(b, 0), s10_flags, tmin_hw),
                    s10_hdr);
 
       /* Write s3 q0, q1, q3 before loading root bounds for q2 so bounds and
@@ -1184,10 +1185,10 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
       nir_intersect_ray_agx(b, nir_imm_int64(b, 0), nir_u2u64(b, as_id),
                             nir_imm_int(b, HK_M5_RT_INTERSECT_CONFIG),
                             nir_imm_int(b, 0), lane);
-      nir_def *wait_b = nir_load_scs_base_agx(b, 1, 16, s10_hdr,
-                                              .base = 0,
-                                              .format = PIPE_FORMAT_R8_UINT,
-                                              .component = 4, .flags = 13);
+      nir_def *wait_b = nir_load_scs_base_agx(
+         b, 1, 16, nir_iadd_imm(b, s10_hdr, HK_M5_RT_S10_WAIT_B),
+         .base = 0, .format = PIPE_FORMAT_R8_UINT,
+         .component = 4, .flags = 13);
       nir_def *s10_warp_done = nir_bcsel(b, nir_ieq_imm(b, nir_u2u32(b, wait_b), 0xdead),
                                          nir_imm_int(b, 0), s10_warp);
       nir_def *s10_hdr_done = nir_iadd(b, s10_warp_done, nir_ishl_imm(b, s10_lane, 4));
@@ -1345,13 +1346,13 @@ m5_hw_drain(nir_builder *b, struct m5_proceed *p,
             nir_def *s3_base = nir_iadd_imm(b, nir_ishl_imm(b, lane, 6), 0x8000u);
             m5_scs_store(b, hk_m5_rt_admit_tmax(b, cur_t_hw),
                          nir_iadd_imm(b, s3_base, 0x18));
-            m5_scs_store(b, nir_vec2(b, init_st, cur_t_hw),
-                         nir_iadd_imm(b, s10_hdr, HK_M5_RT_S10_STATUS_B));
+            m5_scs_store(b, nir_vec2(b, cur_t_hw, init_st), s10_hdr);
             nir_continue_ray_agx(b, lane);
             nir_def *wait_b =
-               nir_load_scs_base_agx(b, 1, 16, s10_hdr,
-                                     .base = 0, .format = PIPE_FORMAT_R8_UINT,
-                                     .component = 4, .flags = 13);
+               nir_load_scs_base_agx(
+                  b, 1, 16, nir_iadd_imm(b, s10_hdr, HK_M5_RT_S10_WAIT_B),
+                  .base = 0, .format = PIPE_FORMAT_R8_UINT,
+                  .component = 4, .flags = 13);
             nir_def *s10_warp_done =
                nir_bcsel(b, nir_ieq_imm(b, nir_u2u32(b, wait_b), 0xdead),
                          nir_imm_int(b, 0), s10_warp);
