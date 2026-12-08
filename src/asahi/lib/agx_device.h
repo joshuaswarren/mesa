@@ -236,6 +236,10 @@ struct agx_device {
    struct util_vma_heap extra_heap;
    struct util_vma_heap usc_heap;
    struct util_vma_heap replay_heap;
+   /* Caller opts in before agx_open_device() to reserve a capture/replay
+    * subheap out of main_heap so captured addresses stay isolated across
+    * replay. */
+   bool reserve_capture_replay;
    /* Heap selection must stay stable when replay_heap.free_size reaches 0. */
    bool replay_heap_initialized;
    bool extra_heap_initialized;

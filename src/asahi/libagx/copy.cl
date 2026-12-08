@@ -115,7 +115,8 @@ libagx_copy_image_offset_pow2(uint x, uint y, uint pitch_B,
 
 KERNEL2D(8, 8)
 libagx_copy_image(global uint8_t *dest, global uint8_t *src,
-                  uint width_el, uint height_el,
+                  uint64_t dest_slice_stride_B, uint64_t src_slice_stride_B,
+                  uint width_el, uint height_el, uint slice_count,
                   uint dest_x_el, uint dest_y_el,
                   uint src_x_el, uint src_y_el,
                   uint dest_pitch_B, uint src_pitch_B,
@@ -127,7 +128,8 @@ libagx_copy_image(global uint8_t *dest, global uint8_t *src,
 {
    uint x = cl_global_id.x;
    uint y = cl_global_id.y;
-   if (x >= width_el || y >= height_el)
+   uint z = cl_global_id.z;
+   if (x >= width_el || y >= height_el || z >= slice_count)
       return;
 
    /* The recorder proves whole-element alignment for variants 1..5. */
@@ -141,8 +143,10 @@ libagx_copy_image(global uint8_t *dest, global uint8_t *src,
       src_x_el + x, src_y_el + y, src_pitch_B, src_tiles_per_row,
       src_tile_width_log2, src_tile_height_log2, blocksize_B, src_tiled);
 
-   global uint8_t *d = dest + dest_offset_B;
-   global uint8_t *s = src + src_offset_B;
+   global uint8_t *d =
+      dest + (uint64_t)z * dest_slice_stride_B + dest_offset_B;
+   global uint8_t *s =
+      src + (uint64_t)z * src_slice_stride_B + src_offset_B;
    uintptr_t align = aligned_width__6 ? 0 : ((uintptr_t)d | (uintptr_t)s);
 
    if (blocksize_B == 16 && (align & 15) == 0) {

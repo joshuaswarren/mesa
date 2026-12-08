@@ -1525,6 +1525,151 @@ check_swtnl_tgsi_linear_inf_and_nan(struct pipe_screen *screen)
    unsetenv("DRAW_USE_LLVM");
 }
 
+/* Negative + positive control: an infinite explicit LOD, or a sampler with an
+ * infinite max_lod, selects the smallest level like any large LOD; only a NaN
+ * LOD falls back to the base level. */
+static void
+check_swtnl_tgsi_infinite_lod(struct pipe_screen *screen)
+{
+   setenv("DRAW_USE_LLVM", "0", 1);
+   struct pipe_context *tpipe = screen->context_create(screen, NULL, 0);
+   CHECK(tpipe);
+   struct agx_context *tctx = agx_context(tpipe);
+
+   void *vs_samp = create_vs_tgsi_sample_coord_attr(tpipe);
+   void *fs_const = create_fs_const(tpipe);
+   tpipe->bind_vs_state(tpipe, vs_samp);
+   tpipe->bind_fs_state(tpipe, fs_const);
+
+   struct pipe_vertex_element ve = {
+      .src_offset = 0,
+      .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+      .src_stride = 16,
+      .vertex_buffer_index = 0,
+   };
+   void *velems = tpipe->create_vertex_elements_state(tpipe, 1, &ve);
+   struct pipe_rasterizer_state rast = {
+      .rasterizer_discard = true,
+      .depth_clip_near = true,
+      .depth_clip_far = true,
+      .clip_halfz = true,
+   };
+   void *rast_state = tpipe->create_rasterizer_state(tpipe, &rast);
+   CHECK(velems && rast_state);
+   tpipe->bind_vertex_elements_state(tpipe, velems);
+   tpipe->bind_rasterizer_state(tpipe, rast_state);
+
+   /* 2x1 RGBA8 texture with two levels: level 0 R = 64/255, level 1 R = 1. */
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 2,
+      .height0 = 1,
+      .depth0 = 1,
+      .array_size = 1,
+      .last_level = 1,
+      .bind = PIPE_BIND_SAMPLER_VIEW,
+   };
+   struct pipe_resource *tex = screen->resource_create(screen, &templ);
+   CHECK(tex);
+   const uint8_t level0[2 * 4] = {64, 0, 0, 255, 64, 0, 0, 255};
+   const uint8_t level1[1 * 4] = {255, 0, 0, 255};
+   struct pipe_box box0 = {.width = 2, .height = 1, .depth = 1};
+   struct pipe_box box1 = {.width = 1, .height = 1, .depth = 1};
+   tpipe->texture_subdata(tpipe, tex, 0, PIPE_MAP_WRITE, &box0, level0,
+                          sizeof(level0), sizeof(level0));
+   tpipe->texture_subdata(tpipe, tex, 1, PIPE_MAP_WRITE, &box1, level1,
+                          sizeof(level1), sizeof(level1));
+
+   struct pipe_sampler_state samp = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST,
+      .min_lod = 0.0f,
+      .max_lod = INFINITY,
+   };
+   void *samp_state = tpipe->create_sampler_state(tpipe, &samp);
+   CHECK(samp_state);
+   tpipe->bind_sampler_states(tpipe, MESA_SHADER_VERTEX, 0, 1, &samp_state);
+
+   struct pipe_sampler_view sv_tmpl;
+   u_sampler_view_default_template(&sv_tmpl, tex, tex->format);
+   struct pipe_sampler_view *sv =
+      tpipe->create_sampler_view(tpipe, tex, &sv_tmpl);
+   CHECK(sv);
+   tpipe->set_sampler_views(tpipe, MESA_SHADER_VERTEX, 0, 1, 0, &sv);
+
+   /* (s, t, lod) per vertex, drawn as points:
+    *   v0: lod +Inf -> level 1
+    *   v1: lod 1.0 under max_lod +Inf -> level 1
+    *   v2: lod 0.0 -> level 0 (positive control)
+    *   v3: lod NaN -> level 0 */
+   const float coords[4 * 4] = {
+      0.5f, 0.5f, INFINITY, 0.0f,
+      0.5f, 0.5f, 1.0f,     0.0f,
+      0.5f, 0.5f, 0.0f,     0.0f,
+      0.5f, 0.5f, NAN,      0.0f,
+   };
+   struct pipe_resource *vb_rsrc = pipe_buffer_create(
+      screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT, sizeof(coords));
+   struct pipe_resource *xfb = pipe_buffer_create(
+      screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, sizeof(coords));
+   CHECK(vb_rsrc && xfb);
+   pipe_buffer_write(tpipe, vb_rsrc, 0, sizeof(coords), coords);
+   const float zeros[4 * 4] = {0};
+   pipe_buffer_write(tpipe, xfb, 0, sizeof(zeros), zeros);
+
+   struct pipe_vertex_buffer vb = {.buffer.resource = vb_rsrc};
+   tpipe->set_vertex_buffers(tpipe, 1, &vb);
+
+   struct pipe_stream_output_target *so =
+      tpipe->create_stream_output_target(tpipe, xfb, 0, sizeof(coords));
+   CHECK(so);
+   uint32_t off = 0;
+   tpipe->set_stream_output_targets(tpipe, 1, &so, &off, MESA_PRIM_POINTS);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_POINTS,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = 4};
+   agx_swtnl_draw(tctx, &info, &range);
+   CHECK(tctx->swtnl_draw != NULL && tctx->swtnl_draw->llvm == NULL);
+   tpipe->flush(tpipe, NULL, 0);
+
+   float out[4 * 4] = {0};
+   pipe_buffer_read(tpipe, xfb, 0, sizeof(out), out);
+
+   CHECK(fabsf(out[0] - 1.0f) < 0.01f);
+   CHECK(fabsf(out[4] - 1.0f) < 0.01f);
+   CHECK(fabsf(out[8] - 64.0f / 255.0f) < 0.01f);
+   CHECK(fabsf(out[12] - 64.0f / 255.0f) < 0.01f);
+
+   tpipe->set_stream_output_targets(tpipe, 0, NULL, NULL, MESA_PRIM_POINTS);
+   pipe_so_target_reference(&so, NULL);
+   tpipe->set_sampler_views(tpipe, MESA_SHADER_VERTEX, 0, 0, 1, NULL);
+   tpipe->bind_sampler_states(tpipe, MESA_SHADER_VERTEX, 0, 1, (void *[]){NULL});
+   pipe_sampler_view_reference(&sv, NULL);
+   tpipe->delete_sampler_state(tpipe, samp_state);
+   pipe_resource_reference(&tex, NULL);
+   pipe_resource_reference(&vb_rsrc, NULL);
+   pipe_resource_reference(&xfb, NULL);
+   tpipe->set_vertex_buffers(tpipe, 0, NULL);
+   tpipe->bind_vertex_elements_state(tpipe, NULL);
+   tpipe->bind_rasterizer_state(tpipe, NULL);
+   tpipe->bind_vs_state(tpipe, NULL);
+   tpipe->bind_fs_state(tpipe, NULL);
+   tpipe->delete_vertex_elements_state(tpipe, velems);
+   tpipe->delete_rasterizer_state(tpipe, rast_state);
+   tpipe->delete_vs_state(tpipe, vs_samp);
+   tpipe->delete_fs_state(tpipe, fs_const);
+   tpipe->destroy(tpipe);
+   unsetenv("DRAW_USE_LLVM");
+}
+
 /* Negative control: non-LLVM TGSI sampler/buffer callbacks must guard NULL
  * arguments and signed integer offset overflow without crashing or UB. */
 static void
@@ -1757,6 +1902,8 @@ main(int argc, char **argv)
          check_swtnl_tgsi_linear_inf_and_nan(screen);
       else if (!strcmp(argv[1], "--check-swtnl-tgsi-null-guards"))
          check_swtnl_tgsi_null_guards(screen);
+      else if (!strcmp(argv[1], "--check-swtnl-tgsi-infinite-lod"))
+         check_swtnl_tgsi_infinite_lod(screen);
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          return 1;
@@ -2079,6 +2226,9 @@ main(int argc, char **argv)
 
    /* Case 22: Non-LLVM TGSI sampler/buffer NULL guards. */
    check_swtnl_tgsi_null_guards(screen);
+
+   /* Case 23: Non-LLVM TGSI sampling with an infinite LOD or max_lod. */
+   check_swtnl_tgsi_infinite_lod(screen);
 
 cleanup:;
    struct pipe_framebuffer_state none = {0};

@@ -1996,8 +1996,19 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
           count * sizeof(struct hk_g17p_pending_indirect));
    util_dynarray_clear(&cs->pending_indirect);
 
+   /* On G15, CDM fetch of an indirect geometry block needs a wide visibility
+    * flush after the grid helpers that wrote them. Upgrade the single trailing
+    * weak barrier after all K grid helpers once before the K mode-2 launches. */
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (agx_chip_indirect_geometry_flush(dev->dev.chip)) {
+      hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+      hk_cdm_cache_flush(dev, cs);
+   }
+
    /* All K grid-helper dispatches have already been emitted and end in a
-    * single weak ordering barrier (cs->weak_barrier_end), so every geometry
+    * single ordering/visibility barrier, so every geometry
     * block is visible to CDM before the first mode-2 indirect launch below.
     * Reserve contiguous stream space for the entire batch so a stream link
     * never separates two bare overlapping launches. Adjacent overlap-eligible
@@ -3392,10 +3403,9 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    const bool batch_indirect =
-      indirect && dev->dev.chip == AGX_CHIP_G17P &&
+      indirect && hk_agx3_can_batch_indirect_compute(dev->dev.chip) &&
       !cmd->in_meta && !internal_graphics &&
       !cmd->state.as_build_recording && !cmd->m5_rt_capture &&
-      !agx_chip_indirect_geometry_flush(dev->dev.chip) &&
       !HK_PERF(dev, FULLCDMBARRIER);
    if (unlikely(cs->pending_indirect.size) &&
        (!batch_indirect ||

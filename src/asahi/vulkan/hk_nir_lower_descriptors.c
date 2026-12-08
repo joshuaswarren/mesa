@@ -1646,6 +1646,9 @@ lower_gen5_custom_border_shadow_gather(nir_builder *b, nir_tex_instr *tex,
 
    nir_deref_instr *texture = nir_src_as_deref(tex->src[tex_idx].src);
    nir_deref_instr *sampler = nir_src_as_deref(tex->src[samp_idx].src);
+   if (hk_sampler_deref_known_no_custom_border(sampler, ctx->set_layouts, NULL,
+                                               HK_MAX_SETS))
+      return false;
    const int plane_idx = nir_tex_instr_src_index(tex, nir_tex_src_plane);
    const uint32_t plane =
       plane_idx >= 0 ? nir_src_as_uint(tex->src[plane_idx].src) : 0;
@@ -1837,7 +1840,8 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
 
       nir_alu_type T = nir_alu_type_get_base_type(tex->dest_type);
       nir_def *kind = NULL;
-      if (ctx->descriptor_generation == 9 && T == nir_type_float) {
+      if (ctx->descriptor_generation == 9 && ctx->scaled_sampling &&
+          T == nir_type_float) {
          /* An integer border (INT_OPAQUE_*, INT_CUSTOM) sampled as float
           * names the texel value, so it is converted rather than
           * reinterpreted; on a scaled view that is before the scale
@@ -1849,18 +1853,14 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
             b, nir_iand_imm(b, clamp_0, HK_BORDER_IS_INT_BIT), 0);
          nir_def *as_int = nir_u2f32(b, border);
 
-         /* Only a scaled view has a nonzero scaled_conversion kind. Without
-          * sampleable scaled formats it is zero in every valid descriptor. */
-         if (ctx->scaled_sampling) {
-            /* Look up the image independently: separate samplers have no
-             * format. */
-            kind = load_resource_deref_desc(
-               b, 1, 16, nir_src_as_deref(nir_src_for_ssa(texture)),
-               plane_offset_B + native.texture + 32 +
-                  offsetof(struct hk_sampled_image_descriptor_sw, scaled_conversion), ctx);
-            as_int = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, kind, 3), 1),
-                               nir_i2f32(b, border), as_int);
-         }
+         /* Only a scaled view has a nonzero scaled_conversion kind. Look up the
+          * image independently: separate samplers have no format. */
+         kind = load_resource_deref_desc(
+            b, 1, 16, nir_src_as_deref(nir_src_for_ssa(texture)),
+            plane_offset_B + native.texture + 32 +
+               offsetof(struct hk_sampled_image_descriptor_sw, scaled_conversion), ctx);
+         as_int = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, kind, 3), 1),
+                            nir_i2f32(b, border), as_int);
          border = nir_bcsel(b, is_int, as_int, border);
       }
       if (kind && !(tex->backend_flags & AGX_TEXTURE_FLAG_BORDER_UNFILTERED)) {

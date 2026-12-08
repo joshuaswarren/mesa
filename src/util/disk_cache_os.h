@@ -26,6 +26,9 @@
 
 #include "util/u_queue.h"
 #include "util/disk_cache.h"
+#include "util/simple_mtx.h"
+
+struct hash_table;
 
 #if DETECT_OS_WINDOWS
 
@@ -105,6 +108,15 @@ struct disk_cache {
 
    /* Internal RO FOZ cache for combined use of RO and RW caches. */
    struct disk_cache *foz_ro_cache;
+
+   /* Tracks async put jobs currently in flight on cache_queue so
+    * disk_cache_get() does not miss an entry whose file has not been written
+    * yet. Entries are removed in the job cleanup callback once the write
+    * finishes, and disk hits never populate this table.
+    */
+   simple_mtx_t in_flight_lock;
+   bool in_flight_lock_initialized;
+   struct hash_table *in_flight_table;
 };
 
 struct cache_entry_file_data {
@@ -124,6 +136,9 @@ struct disk_cache_put_job {
 
    /* Size of data to be compressed and written. */
    size_t size;
+
+   /* Set when removed or superseded before the worker writes to disk. */
+   bool cancelled;
 
    struct cache_item_metadata cache_item_metadata;
 };

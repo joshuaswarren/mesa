@@ -1385,12 +1385,179 @@ test_g17p_flush_pending_indirect(void)
    fixture_fini(&f);
 }
 
+static void
+test_g15s_flush_pending_indirect(void)
+{
+   assert(hk_agx3_can_batch_indirect_compute(AGX_CHIP_G17P));
+   assert(hk_agx3_can_batch_indirect_compute(AGX_CHIP_G15S));
+   assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G13G));
+   assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G14X));
+   assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G15G));
+   assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G15C));
+   assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G17G));
+   assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G18G));
+
+   struct agx3_cdm_direct_template_sources sources;
+   assert(agx3_cdm_direct_template_sources_compute(true, false, false, &sources));
+   const struct agx3_g17p_native_compute_program_desc desc = {
+      .chip = AGX_CHIP_G15S,
+      .program_va = UINT64_C(0x100000b0000),
+      .shader_va = UINT64_C(0x10000000100),
+      .launch_sources = sources,
+   };
+   struct agx3_compute_program prog;
+   assert(agx3_g17p_native_compute_program_bind(&desc, &prog));
+
+   uint8_t weak_bytes[AGX3_CDM_BARRIER_SIZE];
+   const struct agx3_cdm_barrier_info weak_info = {
+      .chip = AGX_CHIP_G15S,
+      .flags = 0,
+      .wide_visibility = false,
+   };
+   assert(agx3_cdm_barrier_pack(&weak_info, weak_bytes));
+
+   uint8_t wide_bytes[AGX3_CDM_BARRIER_SIZE];
+   const struct agx3_cdm_barrier_info wide_info = {
+      .chip = AGX_CHIP_G15S,
+      .flags = 0x5,
+      .wide_visibility = true,
+   };
+   assert(agx3_cdm_barrier_pack(&wide_info, wide_bytes));
+
+   /* 1. Normal path: K grid helpers end with a trailing weak barrier.
+    *    hk_flush_pending_indirect() upgrades that single weak barrier in place
+    *    to G15 wide visibility (0x600215fe, 0 extra bytes), then emits 3
+    *    overlap-eligible launches (24 + 24 + 28 = 76 bytes). */
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G15S, 15, 0);
+   memcpy(f.stream, weak_bytes, sizeof(weak_bytes));
+   f.cs.current = (uint32_t *)(f.stream + sizeof(weak_bytes));
+   f.cs.weak_barrier_end = f.cs.current;
+   f.cs.pending_indirect = UTIL_DYNARRAY_INIT;
+   for (unsigned i = 0; i < 3; ++i) {
+      struct hk_g17p_pending_indirect e = {
+         .launch = prog,
+         .geometry_va = UINT64_C(0x100001014c0) + (uint64_t)i * 64,
+         .can_overlap = true,
+      };
+      util_dynarray_append(&f.cs.pending_indirect, e);
+   }
+   hk_flush_pending_indirect(&f.cmd, &f.cs);
+   assert(f.cs.pending_indirect.size == 0);
+   assert(memcmp(f.stream, wide_bytes, sizeof(wide_bytes)) == 0);
+   assert(f.cs.stats.flushes == 1);
+   assert((uint8_t *)f.cs.current - f.stream ==
+          AGX3_CDM_BARRIER_SIZE +
+             2 * AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE +
+             AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE);
+   assert(f.cs.weak_barrier_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == f.cs.current);
+   util_dynarray_fini(&f.cs.pending_indirect);
+   fixture_fini(&f);
+
+   /* 2. Chunk-switch path (weak_barrier_end == NULL): appends one 4-byte G15
+    *    wide visibility flush before the 3 indirect launches. */
+   fixture_init(&f, AGX_CHIP_G15S, 15, 0);
+   f.cs.current = (uint32_t *)f.stream;
+   f.cs.weak_barrier_end = NULL;
+   f.cs.pending_indirect = UTIL_DYNARRAY_INIT;
+   for (unsigned i = 0; i < 3; ++i) {
+      struct hk_g17p_pending_indirect e = {
+         .launch = prog,
+         .geometry_va = UINT64_C(0x100001014c0) + (uint64_t)i * 64,
+         .can_overlap = true,
+      };
+      util_dynarray_append(&f.cs.pending_indirect, e);
+   }
+   hk_flush_pending_indirect(&f.cmd, &f.cs);
+   assert(f.cs.pending_indirect.size == 0);
+   assert(memcmp(f.stream, wide_bytes, sizeof(wide_bytes)) == 0);
+   assert((uint8_t *)f.cs.current - f.stream ==
+          AGX3_CDM_BARRIER_SIZE +
+             2 * AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE +
+             AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE);
+   assert(f.cs.weak_barrier_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == f.cs.current);
+   util_dynarray_fini(&f.cs.pending_indirect);
+   fixture_fini(&f);
+
+   /* 3. Non-overlap middle launch suppresses barrier elision on both adjacent
+    *    boundaries (28 + 28 + 28 = 84 bytes after the upgraded wide flush). */
+   fixture_init(&f, AGX_CHIP_G15S, 15, 0);
+   memcpy(f.stream, weak_bytes, sizeof(weak_bytes));
+   f.cs.current = (uint32_t *)(f.stream + sizeof(weak_bytes));
+   f.cs.weak_barrier_end = f.cs.current;
+   f.cs.pending_indirect = UTIL_DYNARRAY_INIT;
+   const bool flags[3] = {true, false, true};
+   for (unsigned i = 0; i < 3; ++i) {
+      struct hk_g17p_pending_indirect e = {
+         .launch = prog,
+         .geometry_va = UINT64_C(0x100001014c0) + (uint64_t)i * 64,
+         .can_overlap = flags[i],
+      };
+      util_dynarray_append(&f.cs.pending_indirect, e);
+   }
+   hk_flush_pending_indirect(&f.cmd, &f.cs);
+   assert(f.cs.pending_indirect.size == 0);
+   assert(memcmp(f.stream, wide_bytes, sizeof(wide_bytes)) == 0);
+   assert((uint8_t *)f.cs.current - f.stream ==
+          AGX3_CDM_BARRIER_SIZE + 3 * AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE);
+   assert(f.cs.weak_barrier_end == f.cs.current);
+   assert(f.cs.app_dispatch_end == f.cs.current);
+   util_dynarray_fini(&f.cs.pending_indirect);
+   fixture_fini(&f);
+
+   /* 4. Pipeline barrier flushes pending indirect launches first, upgrading
+    *    both the helper tail and final indirect tail to G15 wide visibility. */
+   fixture_init(&f, AGX_CHIP_G15S, 15, 0);
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   list_inithead(&f.cmd.control_streams);
+   f.dev.dev.params.num_clusters_total = 2;
+   memcpy(f.stream, weak_bytes, sizeof(weak_bytes));
+   f.cs.current = (uint32_t *)(f.stream + sizeof(weak_bytes));
+   f.cs.weak_barrier_end = f.cs.current;
+   f.cs.stats.cmds = 2;
+   f.cs.pending_indirect = UTIL_DYNARRAY_INIT;
+   for (unsigned i = 0; i < 2; ++i) {
+      struct hk_g17p_pending_indirect e = {
+         .launch = prog,
+         .geometry_va = UINT64_C(0x100001014c0) + (uint64_t)i * 64,
+         .can_overlap = true,
+      };
+      util_dynarray_append(&f.cs.pending_indirect, e);
+   }
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &dep);
+   assert(f.cs.pending_indirect.size == 0);
+   assert(memcmp(f.stream, wide_bytes, sizeof(wide_bytes)) == 0);
+   const size_t expected_len = AGX3_CDM_BARRIER_SIZE +
+                               AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE +
+                               AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE;
+   assert((uint8_t *)f.cs.current - f.stream == expected_len);
+   assert(memcmp(f.stream + expected_len - sizeof(wide_bytes), wide_bytes,
+                 sizeof(wide_bytes)) == 0);
+   util_dynarray_fini(&f.cs.pending_indirect);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
    test_flush_capability_matches_stream();
    test_m5_indirect_refit_visibility();
    test_g17p_flush_pending_indirect();
+   test_g15s_flush_pending_indirect();
    test_pure_ssbo_narrows_between_launches(AGX_CHIP_G14X, 14);
    test_pure_ssbo_narrows_before_chunk_switch();
    test_conservative_cases_keep_default_word();

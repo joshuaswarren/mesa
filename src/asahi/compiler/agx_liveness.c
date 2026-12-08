@@ -84,15 +84,15 @@ agx_compute_liveness(agx_context *ctx)
       }
    }
 
-   /* Fast path when the dense block x SSA bitset slab stays bounded (~4 MiB
-    * at the 262144-word cap): precompute per-block gen/kill once, solve the
+   /* Fast path when the dense block x SSA bitset slab stays bounded (~16 MiB
+    * at the 1048576-word cap): precompute per-block gen/kill once, solve the
     * fixed-point with word-wide bitset ops (no per-iteration sparse bitset
     * dup/merge/free or repeated instruction walks), then run a single final
     * backwards pass per block to mark src.kill and populate sparse live sets.
     */
    const unsigned words = BITSET_WORDS(ctx->alloc);
    if (ctx->num_blocks > 0 && ctx->alloc > 0 &&
-       (uint64_t)ctx->num_blocks * words <= 262144) {
+       (uint64_t)ctx->num_blocks * words <= 1048576) {
       bool valid_indices = true;
       bool stack_seen[64];
       bool *seen = ctx->num_blocks <= ARRAY_SIZE(stack_seen)
@@ -117,19 +117,23 @@ agx_compute_liveness(agx_context *ctx)
       if (valid_indices) {
          const size_t total = (size_t)ctx->num_blocks * words;
          const size_t slab_words = 4 * total + words;
+         enum {
+            BLOCK_HAS_PHI = 1 << 0,
+            BLOCK_VISITED = 1 << 1,
+         };
          BITSET_WORD stack_slab[4096];
-         bool stack_has_phi[64];
+         uint8_t stack_flags[64];
          BITSET_WORD *slab = slab_words <= ARRAY_SIZE(stack_slab)
                                 ? stack_slab
                                 : calloc(slab_words, sizeof(BITSET_WORD));
-         bool *has_phi = ctx->num_blocks <= ARRAY_SIZE(stack_has_phi)
-                            ? stack_has_phi
-                            : calloc(ctx->num_blocks, sizeof(bool));
+         uint8_t *block_flags = ctx->num_blocks <= ARRAY_SIZE(stack_flags)
+                                   ? stack_flags
+                                   : calloc(ctx->num_blocks, sizeof(uint8_t));
          if (slab == stack_slab)
             memset(stack_slab, 0, slab_words * sizeof(BITSET_WORD));
-         if (has_phi == stack_has_phi)
-            memset(stack_has_phi, 0, ctx->num_blocks * sizeof(bool));
-         if (slab && has_phi) {
+         if (block_flags == stack_flags)
+            memset(stack_flags, 0, ctx->num_blocks * sizeof(uint8_t));
+         if (slab && block_flags) {
             BITSET_WORD *gen = slab;
             BITSET_WORD *kill = gen + total;
             BITSET_WORD *live_in = kill + total;
@@ -152,8 +156,8 @@ agx_compute_liveness(agx_context *ctx)
                   free(wl_present);
                if (slab != stack_slab)
                   free(slab);
-               if (has_phi != stack_has_phi)
-                  free(has_phi);
+               if (block_flags != stack_flags)
+                  free(block_flags);
                goto slow_path;
             }
             if (wl_present == stack_wl_present)
@@ -167,7 +171,7 @@ agx_compute_liveness(agx_context *ctx)
 
                agx_foreach_instr_in_block_rev(block, I) {
                   if (I->op == AGX_OPCODE_PHI) {
-                     has_phi[b] = true;
+                     block_flags[b] |= BLOCK_HAS_PHI;
                      continue;
                   }
                   agx_foreach_ssa_dest(I, d) {
@@ -201,24 +205,49 @@ agx_compute_liveness(agx_context *ctx)
                BITSET_WORD *in_b = live_in + (size_t)b * words;
                const BITSET_WORD *out_b = live_out + (size_t)b * words;
 
-               for (unsigned w = 0; w < words; ++w)
-                  in_b[w] = (out_b[w] & ~kb[w]) | gb[w];
+               bool in_changed = !(block_flags[b] & BLOCK_VISITED);
+               block_flags[b] |= BLOCK_VISITED;
+               unsigned min_w = words;
+               unsigned max_w = 0;
 
-               if (has_phi[b]) {
-                  memcpy(tmp, in_b, words * sizeof(BITSET_WORD));
-                  agx_foreach_phi_in_block(blk, phi) {
-                     assert(phi->dest[0].type == AGX_INDEX_NORMAL);
-                     BITSET_CLEAR(tmp, phi->dest[0].value);
+               for (unsigned w = 0; w < words; ++w) {
+                  BITSET_WORD nw = (out_b[w] & ~kb[w]) | gb[w];
+                  if (nw != in_b[w]) {
+                     in_b[w] = nw;
+                     in_changed = true;
+                  }
+                  if (nw) {
+                     if (w < min_w)
+                        min_w = w;
+                     max_w = w + 1;
                   }
                }
 
-               const BITSET_WORD *prop = has_phi[b] ? tmp : in_b;
+               if (!in_changed)
+                  continue;
+
+               const bool has_phi = block_flags[b] & BLOCK_HAS_PHI;
+               if (has_phi) {
+                  if (min_w < max_w) {
+                     memcpy(tmp + min_w, in_b + min_w,
+                            (max_w - min_w) * sizeof(BITSET_WORD));
+                     agx_foreach_phi_in_block(blk, phi) {
+                        assert(phi->dest[0].type == AGX_INDEX_NORMAL);
+                        const unsigned v = phi->dest[0].value;
+                        const unsigned vw = v / BITSET_WORDBITS;
+                        if (vw >= min_w && vw < max_w)
+                           BITSET_CLEAR(tmp, v);
+                     }
+                  }
+               }
+
+               const BITSET_WORD *prop = has_phi ? tmp : in_b;
                agx_foreach_predecessor(blk, pred) {
                   const unsigned p = (*pred)->index;
                   BITSET_WORD *out_p = live_out + (size_t)p * words;
                   bool changed = false;
 
-                  for (unsigned w = 0; w < words; ++w) {
+                  for (unsigned w = min_w; w < max_w; ++w) {
                      BITSET_WORD old = out_p[w];
                      BITSET_WORD nw = old | prop[w];
                      if (nw != old) {
@@ -227,7 +256,7 @@ agx_compute_liveness(agx_context *ctx)
                      }
                   }
 
-                  if (has_phi[b]) {
+                  if (has_phi) {
                      unsigned pred_idx = agx_predecessor_index(blk, *pred);
                      agx_foreach_phi_in_block(blk, phi) {
                         agx_index operand = phi->src[pred_idx];
@@ -276,14 +305,14 @@ agx_compute_liveness(agx_context *ctx)
                free(wl_present);
             if (slab != stack_slab)
                free(slab);
-            if (has_phi != stack_has_phi)
-               free(has_phi);
+            if (block_flags != stack_flags)
+               free(block_flags);
             return;
          }
          if (slab != stack_slab)
             free(slab);
-         if (has_phi != stack_has_phi)
-            free(has_phi);
+         if (block_flags != stack_flags)
+            free(block_flags);
       }
    }
 

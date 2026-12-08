@@ -132,8 +132,8 @@ static bool has_extension(const char *name) {
  * false if the device does not expose the extension; otherwise the recording
  * time, the number of shaders compiled while recording, a hash of the image
  * and the centre and corner pixels. */
-static bool run(double *record_ms, unsigned *compiles, uint64_t *hash,
-                uint32_t *centre, uint32_t *corner) {
+static bool run(double *record_ms, unsigned *compiles, unsigned *nosamp_compiles,
+                uint64_t *hash, uint32_t *centre, uint32_t *corner) {
   VkInstance inst;
   CHECK(vkCreateInstance(&(VkInstanceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -213,6 +213,32 @@ static bool run(double *record_ms, unsigned *compiles, uint64_t *hash,
           .pAttachments = &(VkPipelineColorBlendAttachmentState){
               .colorWriteMask = 0xf}},
       .layout = pl}, NULL, &pipe));
+
+  /* A pipeline whose stages do not sample any texture: its binary does not
+   * depend on min_lod_emulation and must stay cached across the 0 -> 1 flip. */
+  struct compile_count nosamp_count;
+  compile_count_begin(&nosamp_count);
+  VkPipeline nosamp_pipe;
+  CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &(VkPipelineRenderingCreateInfo){
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO},
+      .stageCount = 1,
+      .pStages = &(VkPipelineShaderStageCreateInfo){
+          VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
+          VK_SHADER_STAGE_VERTEX_BIT, vs, "main", NULL},
+      .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO},
+      .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+          .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},
+      .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+          .rasterizerDiscardEnable = VK_TRUE,
+          .lineWidth = 1},
+      .layout = pl}, NULL, &nosamp_pipe));
+  *nosamp_compiles = compile_count_end(&nosamp_count);
+  vkDestroyPipeline(dev, nosamp_pipe, NULL);
 
   VkSampler sampler;
   CHECK(vkCreateSampler(dev, &(VkSamplerCreateInfo){
@@ -405,11 +431,13 @@ int main(void) {
 
   double first, second;
   unsigned first_compiles, second_compiles;
+  unsigned first_nosamp, second_nosamp;
   uint64_t h0, h1;
   uint32_t centre0, corner0, centre1, corner1;
-  const bool supported = run(&first, &first_compiles, &h0, &centre0, &corner0);
+  const bool supported =
+      run(&first, &first_compiles, &first_nosamp, &h0, &centre0, &corner0);
   if (supported)
-    run(&second, &second_compiles, &h1, &centre1, &corner1);
+    run(&second, &second_compiles, &second_nosamp, &h1, &centre1, &corner1);
 
   char cmd[96];
   snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
@@ -446,6 +474,17 @@ int main(void) {
   if (second_compiles != 0) {
     fprintf(stderr, "FAIL: the second recording compiled %u shaders: it "
             "built an emulating twin again\n", second_compiles);
+    return 1;
+  }
+  if (first_nosamp == 0) {
+    fprintf(stderr, "FAIL: the first run compiled nothing for the non-sampling "
+            "pipeline\n");
+    return 1;
+  }
+  if (second_nosamp != 0) {
+    fprintf(stderr, "FAIL: the second run recompiled %u shaders for the "
+            "non-sampling pipeline across the min_lod_emulation flip\n",
+            second_nosamp);
     return 1;
   }
   printf("PASS\n");

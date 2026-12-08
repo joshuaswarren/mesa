@@ -12,6 +12,7 @@ struct hk_cmd_buffer;
 struct hk_cs;
 struct hk_shader;
 struct hk_tess_info;
+struct libagx_gs_setup_indirect_args;
 
 /*
  * Batch the five pre-graphics software tessellation compute stages
@@ -90,3 +91,50 @@ void hk_tess_batch_flush(struct hk_cmd_buffer *cmd);
 
 /* Drop the side streams of a command buffer being reset or freed. */
 void hk_tess_batch_reset(struct hk_cmd_buffer *cmd);
+
+/*
+ * Batch the three pre-graphics software geometry stages (optional
+ * libagx_gs_setup_indirect, SW VS, SW GS) across independent draws in a render
+ * pass so consecutive GS draws emit all setups -> 1 flush -> all SW VS ->
+ * 1 flush -> all SW GS -> 1 flush instead of flushing after every stage of
+ * every draw.
+ *
+ * Consecutive direct launches within a stage drop the trailing weak barrier
+ * so they overlap; indirect launches keep their trailing weak ordering barrier
+ * (required by G17P's CDM stream validator) while eliminating the intervening
+ * strong cache flushes.
+ */
+enum hk_gs_stage {
+   HK_GS_STAGE_SETUP,
+   HK_GS_STAGE_VS,
+   HK_GS_STAGE_GS,
+   HK_GS_STAGES,
+};
+
+struct hk_gs_batch {
+   struct hk_cs *stages[HK_GS_STAGES];
+   unsigned draws;
+   void *dropped[HK_GS_STAGES];
+   bool last_direct[HK_GS_STAGES];
+   bool recording;
+};
+
+/*
+ * Geometry-shader draws without transform feedback, pipeline/primitives
+ * counters, or ray traversal may join the batch. Admitted: native AGX3
+ * (G15/G16/G17P) and M5 HAL300 (AGX3C), matching hk_tess_batchable().
+ * Closed: AGX3D (separate dispatch path, untested).
+ */
+static inline bool
+hk_gs_batchable(enum agx_chip chip, bool xfb, bool counters,
+                bool ray_traversal)
+{
+   return (agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip)) &&
+          !xfb && !counters && !ray_traversal;
+}
+
+void hk_launch_gs_batched(struct hk_cmd_buffer *cmd,
+                          const struct libagx_gs_setup_indirect_args *gsi,
+                          struct hk_shader *vs, struct hk_shader *main,
+                          struct agx_grid grid_vs, struct agx_grid grid_gs,
+                          struct agx_workgroup wg);
