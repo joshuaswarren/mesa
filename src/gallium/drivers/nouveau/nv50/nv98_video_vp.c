@@ -112,7 +112,8 @@ nv98_decoder_vp(struct nouveau_vp3_decoder *dec, union pipe_desc desc,
    if (!is_ref && (dec->refs[target->valid_ref].decoded_top && dec->refs[target->valid_ref].decoded_bottom))
       nv98_decoder_kick_ref(dec, target);
 
-   PUSH_SPACE_EX(push, 32 + codec_extra, num_refs, 0);
+   if (!PUSH_SPACE_EX(push, 32 + codec_extra, num_refs, 0))
+      return;
 
    PUSH_REFN(push, bo_refs, num_refs);
 

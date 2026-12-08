@@ -30,6 +30,7 @@
 #include "nouveau_fence.h"
 #include "nouveau_screen.h"
 #include "nouveau_winsys.h"
+#include "nvc0/nvc0_context.h"
 
 /*
  * Interpose libdrm entrypoints used by src/gallium/winsys/nouveau/drm/nouveau.c
@@ -560,6 +561,197 @@ test_live_device_failed_submit_does_not_rewind_busy_bo(void)
    fixture_fini(&f);
 }
 
+struct nvc0_test_fixture {
+   struct nouveau_drm *drm;
+   struct nouveau_device *dev;
+   struct nouveau_fifo fifo;
+   struct nouveau_object chan;
+   struct nouveau_object compute_obj;
+   struct nvc0_screen screen;
+   struct nvc0_context ctx;
+   struct nvc0_program cp;
+   struct nouveau_bo *uniform_bo;
+   struct nouveau_bo *text_bo;
+   struct nouveau_bo *scratch_bo;
+};
+
+static void
+nvc0_fixture_init(struct nvc0_test_fixture *f, uint32_t compute_oclass)
+{
+   memset(f, 0, sizeof(*f));
+   g_mock_err = 0;
+   g_mock_pushbuf_err = 0;
+   g_mock_cpu_prep_err = 0;
+   g_next_handle = 1;
+   g_next_map_offset = 0;
+   g_emitted_seq = 0;
+   g_acked_seq = 0;
+
+   g_drm_fd = os_create_anonymous_file(8 * 1024 * 1024, "nouveau-nvc0-test");
+   CHECK(g_drm_fd >= 0);
+
+   CHECK(nouveau_drm_new(g_drm_fd, &f->drm) == 0);
+   CHECK(nouveau_device_new(&f->drm->client, &f->dev) == 0);
+
+   f->fifo.pushbuf = NOUVEAU_GEM_DOMAIN_GART;
+   f->chan.parent = &f->dev->object;
+   f->chan.oclass = NOUVEAU_FIFO_CHANNEL_CLASS;
+   f->chan.handle = 1;
+   f->chan.data = &f->fifo;
+
+   f->compute_obj.oclass = compute_oclass;
+
+   f->screen.base.drm = f->drm;
+   f->screen.base.device = f->dev;
+   f->screen.base.channel = &f->chan;
+   nouveau_fence_list_init(&f->screen.base.fence);
+   f->screen.base.fence.emit = mock_fence_emit;
+   f->screen.base.fence.update = mock_fence_update;
+   simple_mtx_init(&f->screen.state_lock, mtx_plain);
+   f->screen.compute = &f->compute_obj;
+   f->screen.cur_ctx = &f->ctx;
+
+   CHECK(nouveau_context_init(&f->ctx.base, &f->screen.base) == 0);
+   f->screen.base.client = f->ctx.base.client;
+   f->ctx.base.kick_notify = mock_kick_notify;
+   CHECK(nouveau_fence_new(&f->ctx.base, &f->ctx.base.fence));
+   CHECK(PUSH_SPACE_EX(f->ctx.base.pushbuf, 64, 0, 0));
+
+   f->ctx.screen = &f->screen;
+   f->ctx.compprog = &f->cp;
+   list_inithead(&f->ctx.tex_head);
+   list_inithead(&f->ctx.img_head);
+   CHECK(nouveau_bufctx_new(f->ctx.base.client, NVC0_BIND_CP_COUNT, &f->ctx.bufctx_cp) == 0);
+
+   CHECK(nouveau_bo_new(f->dev, NOUVEAU_BO_GART | NOUVEAU_BO_MAP, 0, 1 << 20, NULL, &f->uniform_bo) == 0);
+   CHECK(nouveau_bo_new(f->dev, NOUVEAU_BO_VRAM, 0, 4096, NULL, &f->text_bo) == 0);
+   CHECK(nouveau_bo_new(f->dev, NOUVEAU_BO_GART | NOUVEAU_BO_MAP, 0, 4096, NULL, &f->scratch_bo) == 0);
+   CHECK(BO_MAP(&f->screen.base, f->scratch_bo, NOUVEAU_BO_WR, f->ctx.base.client) == 0);
+
+   f->screen.uniform_bo = f->uniform_bo;
+   f->screen.text = f->text_bo;
+   f->ctx.base.scratch.current = f->scratch_bo;
+   f->ctx.base.scratch.map = f->scratch_bo->map;
+   f->ctx.base.scratch.offset = 0;
+   f->ctx.base.scratch.end = 4096;
+}
+
+static void
+nvc0_fixture_fini(struct nvc0_test_fixture *f)
+{
+   g_mock_err = 0;
+   g_mock_pushbuf_err = 0;
+   g_mock_cpu_prep_err = 0;
+   g_acked_seq = g_emitted_seq;
+
+   nouveau_fence_cleanup(&f->ctx.base);
+   nouveau_pushbuf_destroy(&f->ctx.base.pushbuf);
+   nouveau_bufctx_del(&f->ctx.bufctx_cp);
+   nouveau_bo_ref(NULL, &f->scratch_bo);
+   nouveau_bo_ref(NULL, &f->text_bo);
+   nouveau_bo_ref(NULL, &f->uniform_bo);
+   nouveau_client_del(&f->ctx.base.client);
+   simple_mtx_destroy(&f->screen.state_lock);
+   nouveau_fence_list_destroy(&f->screen.base.fence);
+   nouveau_device_del(&f->dev);
+   nouveau_drm_del(&f->drm);
+   close(g_drm_fd);
+   g_drm_fd = -1;
+}
+
+/*
+ * Test 8: nvc0_launch_grid stops recording commands immediately when a
+ * pushbuffer reservation fails (both at entry and at PUSH_SPACE_EX before the
+ * kernel launch), without overflowing push->end or updating invocation counts.
+ */
+static void
+test_nvc0_launch_grid_stops_on_push_space_failure(void)
+{
+   struct nvc0_test_fixture f;
+   struct pipe_grid_info info = {
+      .work_dim = 1,
+      .block = { 4, 1, 1 },
+      .grid = { 2, 1, 1 },
+   };
+
+   /* Subcase A: enough room for the 30 setup dwords before PUSH_SPACE_EX, but
+    * PUSH_SPACE_EX(push, 32, 2, 1) fails on a busy BO.
+    */
+   nvc0_fixture_init(&f, NVC0_COMPUTE_CLASS);
+   f.ctx.base.pushbuf->cur = f.ctx.base.pushbuf->end - 40;
+   PUSH_KICK(f.ctx.base.pushbuf);
+   uint32_t *start_cur = f.ctx.base.pushbuf->cur;
+   g_mock_pushbuf_err = -ENOMEM;
+   g_mock_cpu_prep_err = -EINTR;
+
+   nvc0_launch_grid(&f.ctx.base.pipe, &info);
+   CHECK(f.ctx.base.pushbuf->cur <= f.ctx.base.pushbuf->end);
+   CHECK(f.ctx.base.pushbuf->cur == start_cur + 30);
+   CHECK(f.ctx.compute_invocations == 0);
+   nvc0_fixture_fini(&f);
+
+   /* Subcase B: reservation fails before any setup commands are recorded. */
+   nvc0_fixture_init(&f, NVC0_COMPUTE_CLASS);
+   f.ctx.base.pushbuf->cur = f.ctx.base.pushbuf->end - 16;
+   PUSH_KICK(f.ctx.base.pushbuf);
+   start_cur = f.ctx.base.pushbuf->cur;
+   g_mock_pushbuf_err = -ENOMEM;
+   g_mock_cpu_prep_err = -EINTR;
+
+   nvc0_launch_grid(&f.ctx.base.pipe, &info);
+   CHECK(f.ctx.base.pushbuf->cur == start_cur);
+   CHECK(f.ctx.compute_invocations == 0);
+   nvc0_fixture_fini(&f);
+}
+
+/*
+ * Test 9: nve4_launch_grid stops recording commands when pushbuffer
+ * reservation fails during input upload (indirect) or launch emission (direct).
+ */
+static void
+test_nve4_launch_grid_stops_on_push_space_failure(void)
+{
+   struct nvc0_test_fixture f;
+   struct pipe_grid_info info = {
+      .work_dim = 1,
+      .block = { 4, 1, 1 },
+      .grid = { 2, 1, 1 },
+   };
+
+   /* Subcase A: direct launch fails at PUSH_SPACE_EX(push, 32, 1, 0). */
+   nvc0_fixture_init(&f, GP100_COMPUTE_CLASS);
+   f.ctx.base.pushbuf->cur = f.ctx.base.pushbuf->end - 26;
+   PUSH_KICK(f.ctx.base.pushbuf);
+   uint32_t *start_cur = f.ctx.base.pushbuf->cur;
+   g_mock_pushbuf_err = -ENOMEM;
+   g_mock_cpu_prep_err = -EINTR;
+
+   nve4_launch_grid(&f.ctx.base.pipe, &info);
+   CHECK(f.ctx.base.pushbuf->cur <= f.ctx.base.pushbuf->end);
+   CHECK(f.ctx.base.pushbuf->cur == start_cur + 18);
+   CHECK(f.ctx.compute_invocations == 0);
+   nvc0_fixture_fini(&f);
+
+   /* Subcase B: indirect launch fails at PUSH_SPACE_EX in nve4_compute_upload_input. */
+   nvc0_fixture_init(&f, GP100_COMPUTE_CLASS);
+   struct nv04_resource indirect_res = {
+      .bo = f.scratch_bo,
+      .domain = NOUVEAU_BO_GART,
+   };
+   info.indirect = &indirect_res.base;
+
+   f.ctx.base.pushbuf->cur = f.ctx.base.pushbuf->end - 16;
+   PUSH_KICK(f.ctx.base.pushbuf);
+   start_cur = f.ctx.base.pushbuf->cur;
+   g_mock_pushbuf_err = -ENOMEM;
+   g_mock_cpu_prep_err = -EINTR;
+
+   nve4_launch_grid(&f.ctx.base.pipe, &info);
+   CHECK(f.ctx.base.pushbuf->cur == start_cur);
+   CHECK(f.ctx.compute_invocations == 0);
+   nvc0_fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -570,6 +762,8 @@ main(void)
    test_signaled_fence_after_device_loss();
    test_live_device_map_failure_does_not_rewind_busy_bo();
    test_live_device_failed_submit_does_not_rewind_busy_bo();
-   printf("PASS: test_nouveau_unplug (7/7)\n");
+   test_nvc0_launch_grid_stops_on_push_space_failure();
+   test_nve4_launch_grid_stops_on_push_space_failure();
+   printf("PASS: test_nouveau_unplug (9/9)\n");
    return 0;
 }

@@ -791,7 +791,8 @@ nvc0_draw_stream_output(struct nvc0_context *nvc0,
    }
 
    while (num_instances--) {
-      PUSH_SPACE_EX(push, 16, 0, 1);
+      if (!PUSH_SPACE_EX(push, 16, 0, 1))
+         return;
       BEGIN_NVC0(push, NVC0_3D(VERTEX_BEGIN_GL), 1);
       PUSH_DATA (push, mode);
       BEGIN_NVC0(push, NVC0_3D(DRAW_TFB_BASE), 1);
@@ -872,7 +873,8 @@ nvc0_draw_indirect(struct nvc0_context *nvc0, const struct pipe_draw_info *info,
          pushes = draws;
       }
 
-      PUSH_SPACE_EX(push, 16, 0, pushes + !!buf_count);
+      if (!PUSH_SPACE_EX(push, 16, 0, pushes + !!buf_count))
+         return;
       PUSH_REF1(push, buf->bo, NOUVEAU_BO_RD | buf->domain);
       if (buf_count)
          PUSH_REF1(push, buf_count->bo, NOUVEAU_BO_RD | buf_count->domain);
