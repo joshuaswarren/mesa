@@ -951,7 +951,8 @@ hk_get_device_features(
 
       /* VK_EXT_primitive_topology_list_restart */
       .primitiveTopologyListRestart = true,
-      .primitiveTopologyPatchListRestart = false,
+      .primitiveTopologyPatchListRestart =
+         agx_chip_has_patch_list_restart(dev->chip),
 
       /* VK_EXT_primitives_generated_query: counted in the pre-graphics
        * helpers (assembled, tessellated or geometry-shader primitives per

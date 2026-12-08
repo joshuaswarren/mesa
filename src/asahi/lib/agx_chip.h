@@ -1183,6 +1183,16 @@ agx_chip_has_packed_ycbcr(enum agx_chip chip)
    return agx_chip_native_or_m5(chip);
 }
 
+/* Whether Borealis exposes VK_EXT_primitive_topology_list_restart's
+ * primitiveTopologyPatchListRestart via libagx_unroll_restart_patches before
+ * software tessellation. Qualified on native AGX3 (G15/G16/G17P); AGX2 and
+ * HAL300 chips (M5, G18G) stay off until qualified on their hardware. */
+static inline bool
+agx_chip_has_patch_list_restart(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
 /* Whether hardware ASTC HDR decode is qualified on this chip: AGX2, native
  * AGX3, and M5 (AGX3C/HAL300: G17G/G17S/G17C). Other HAL300 encodings such as
  * AGX3D (G18G) stay off until qualified on their hardware. */

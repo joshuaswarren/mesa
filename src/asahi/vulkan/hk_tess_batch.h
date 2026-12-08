@@ -52,9 +52,10 @@ struct hk_tess_batch {
 };
 
 /*
- * Direct tessellation draws without geometry shaders (which consume
- * tessellation immediately) or non-atomic pipeline/clipper/primitives-generated
- * counters may join the batch; indirect draws use a GPU setup kernel.
+ * Direct tessellation draws without primitive restart, geometry shaders (which
+ * consume tessellation immediately), or non-atomic
+ * pipeline/clipper/primitives-generated counters may join the batch; indirect
+ * and primitive-restart draws use GPU setup/unroll kernels.
  * Admitted: native AGX3 (G15/G16/G17P), which share the direct CDM launch and
  * weak-barrier upgrade path, and M5 HAL300 (AGX3C). G17P measured on M4 Pro /
  * T6040 (27 ms -> 1 ms on 1024 draws, barrier elision verified by
@@ -65,7 +66,7 @@ hk_tess_batchable(enum agx_chip chip, struct agx_draw draw, bool geometry,
                   bool counters)
 {
    return (agx_chip_native_agx3(chip) || agx_chip_g17_m5(chip)) &&
-          !agx_is_indirect(draw.b) && !geometry && !counters;
+          !agx_is_indirect(draw.b) && !draw.restart && !geometry && !counters;
 }
 
 /* Create the side streams that are missing. False, with the command buffer
