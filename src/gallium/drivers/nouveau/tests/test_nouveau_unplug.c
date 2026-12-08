@@ -37,6 +37,7 @@
  * (-ENODEV) or transient allocation failure (-ENOMEM).
  */
 static int g_mock_err = 0;
+static int g_mock_pushbuf_err = 0;
 static int g_mock_cpu_prep_err = 0;
 static uint32_t g_next_handle = 1;
 static uint64_t g_next_map_offset = 0;
@@ -130,6 +131,8 @@ drmCommandWriteRead(int fd, unsigned long drmCommandIndex,
    }
    case DRM_NOUVEAU_GEM_PUSHBUF: {
       struct drm_nouveau_gem_pushbuf *req = data;
+      if (g_mock_pushbuf_err)
+         return g_mock_pushbuf_err;
       req->vram_available = 8ULL << 30;
       req->gart_available = 4ULL << 30;
       return 0;
@@ -230,6 +233,7 @@ fixture_init(struct test_fixture *f)
 {
    memset(f, 0, sizeof(*f));
    g_mock_err = 0;
+   g_mock_pushbuf_err = 0;
    g_mock_cpu_prep_err = 0;
    g_next_handle = 1;
    g_next_map_offset = 0;
@@ -510,6 +514,52 @@ test_live_device_map_failure_does_not_rewind_busy_bo(void)
    fixture_fini(&f);
 }
 
+/*
+ * Test 7: On a live device where an earlier batch in nvpb->bo was already
+ * accepted asynchronously and a later batch in the same BO fails submit
+ * (-ENOMEM) alongside a CPU_PREP failure (-EINTR), do not rewind nvpb->bo
+ * without confirmed idle.
+ */
+static void
+test_live_device_failed_submit_does_not_rewind_busy_bo(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+
+   /* First batch in nvpb->bo succeeds asynchronously, leaving an earlier byte
+    * range of nvpb->bo in flight on the GPU.
+    */
+   PUSH_DATA(f.ctx.pushbuf, 0x11112222);
+   PUSH_KICK(f.ctx.pushbuf);
+
+   /* Second batch later in the same BO: request more space than remains so
+    * nouveau_pushbuf_space() flushes and attempts to switch to the next BO.
+    */
+   CHECK(PUSH_SPACE_EX(f.ctx.pushbuf, 4, 0, 0));
+   PUSH_DATA(f.ctx.pushbuf, 0x33334444);
+   uint32_t *busy_cur = f.ctx.pushbuf->cur;
+   uint32_t need = PUSH_AVAIL(f.ctx.pushbuf) + 1;
+
+   /* Latest submit fails with transient -ENOMEM (device still live) and
+    * CPU_PREP fails with -EINTR on both the next BO and nvpb->bo.
+    */
+   g_mock_pushbuf_err = -ENOMEM;
+   g_mock_cpu_prep_err = -EINTR;
+   CHECK(!PUSH_SPACE_EX(f.ctx.pushbuf, need, 0, 0));
+   CHECK(!f.dev->device_lost);
+   /* Must NOT rewind nvpb->bo to byte 0 while the first batch may be in flight. */
+   CHECK(f.ctx.pushbuf->cur == busy_cur);
+
+   /* Once transient errors clear, space reservation recovers cleanly. */
+   g_mock_pushbuf_err = 0;
+   g_mock_cpu_prep_err = 0;
+   CHECK(PUSH_SPACE_EX(f.ctx.pushbuf, 32, 0, 0));
+   CHECK(PUSH_AVAIL(f.ctx.pushbuf) >= 32);
+
+   g_acked_seq = g_emitted_seq;
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -519,6 +569,7 @@ main(void)
    test_fence_next_if_current();
    test_signaled_fence_after_device_loss();
    test_live_device_map_failure_does_not_rewind_busy_bo();
-   printf("PASS: test_nouveau_unplug (6/6)\n");
+   test_live_device_failed_submit_does_not_rewind_busy_bo();
+   printf("PASS: test_nouveau_unplug (7/7)\n");
    return 0;
 }

@@ -1767,13 +1767,14 @@ nouveau_pushbuf_space(struct nouveau_pushbuf *push, uint32_t dwords, uint32_t re
       int mret = nouveau_bo_map(bo, NOUVEAU_BO_WR, push->client);
       if (mret) {
          nouveau_bo_ref(NULL, &bo);
-         /* On device loss (or failed submit), nothing is executing from
-          * nvpb->bo; rewind into the still-mapped buffer so callers that
-          * ignore PUSH_SPACE failure cannot write past push->end. On a live
-          * device after a successful submit, only rewind once nvpb->bo is idle.
+         /* On device loss, nothing is executing from nvpb->bo; rewind into the
+          * still-mapped buffer so callers that ignore PUSH_SPACE failure cannot
+          * write past push->end. On a live device, earlier accepted batches in
+          * nvpb->bo may still be in flight regardless of the latest submit
+          * result, so only rewind once nouveau_bo_wait confirms nvpb->bo is idle.
           */
          if (nvpb->bo && nvpb->ptr &&
-             (p_atomic_read(&client->device->device_lost) || ret != 0 ||
+             (p_atomic_read(&client->device->device_lost) ||
               nouveau_bo_wait(nvpb->bo, NOUVEAU_BO_WR, push->client) == 0 ||
               p_atomic_read(&client->device->device_lost))) {
             nvpb->bgn = nvpb->ptr;
