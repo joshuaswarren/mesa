@@ -3454,6 +3454,7 @@ Converter::run()
 
    NIR_PASS(_, nir, nir_lower_bool_to_int32);
    NIR_PASS(_, nir, nir_lower_bit_size, Converter::lowerBitSizeCB, this);
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
 
    nir_divergence_analysis(nir);
    NIR_PASS(_, nir, nir_convert_from_ssa, true, true);
@@ -3558,6 +3559,10 @@ nvir_nir_shader_compiler_options(int chipset, uint8_t shader_type)
    op.lower_unpack_unorm_4x8 = true;
    op.lower_unpack_snorm_4x8 = true;
    op.lower_pack_split = false;
+   op.lower_pack_32_2x16_split = true;
+   op.lower_unpack_32_2x16_split = true;
+   op.lower_pack_64_4x16 = true;
+   op.lower_pack_32_2x16 = true;
    op.lower_extract_byte = (chipset < NVISA_GM107_CHIPSET);
    op.lower_extract_word = (chipset < NVISA_GM107_CHIPSET);
    op.lower_insert_byte = true;
