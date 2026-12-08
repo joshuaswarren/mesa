@@ -2172,7 +2172,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                          cmd->current_cs.pre_gfx ||
                          cmd->current_cs.post_gfx;
    const bool pure_ssbo_weak =
-      dev->dev.chip == AGX_CHIP_G17P &&
+      agx_chip_has_cap(dev->dev.chip, AGX_CAP_CDM_PURE_SSBO_WEAK) &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
       !cmd->state.as_build_recording && (!cs || !cs->as_build) &&
       !cmd->state.cs.cdm_stream_has_images &&
@@ -2204,8 +2204,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       /* Keep the preceding launch's weak ordering record in place (do not let
        * the next application dispatch elide it) and skip the flags-5 cache
        * flush when the barrier is execution-only/WAR, a pure compute-stream
-       * SSBO barrier (on single-die AGX3 with no prior image accesses and no
-       * VA aliasing), or when testing ordering-only compute barriers. Pure
+       * SSBO barrier (on chips with AGX_CAP_CDM_PURE_SSBO_WEAK, no prior image
+       * accesses, and no VA aliasing), or when testing ordering-only compute
+       * barriers. Pure
        * execution/WAR barriers have no write availability or read visibility
        * accesses even under VA aliasing, so they need neither memory scope now
        * nor a later alias patch site. */
