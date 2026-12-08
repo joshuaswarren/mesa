@@ -3863,19 +3863,19 @@ agx_ilp_schedule(agx_context *ctx)
                      granule_cap =
                         agx3b_frag_program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= 48
                            ? MIN2(granule_cap, 48 - AGX_ILP_M5_OCCUPANCY_MARGIN)
-                           : 0;
-                  } else if (agx3b_frag_program_peak <= 96) {
-                     granule_cap =
-                        agx3b_frag_program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= 96
-                           ? MIN2(granule_cap, 96 - AGX_ILP_M5_OCCUPANCY_MARGIN)
-                           : 0;
+                           : MIN2(granule_cap,
+                                  104 - AGX_ILP_M5_OCCUPANCY_MARGIN);
+                  } else if (agx3b_frag_program_peak <= 104) {
+                     granule_cap = MIN2(granule_cap,
+                                        104 - AGX_ILP_M5_OCCUPANCY_MARGIN);
                   }
                   if (program_ra_peak <= 48) {
                      ra_granule_cap =
-                        program_ra_peak + 4 <= 48 ? MIN2(ra_granule_cap, 44) : 0;
-                  } else if (program_ra_peak <= 96) {
-                     ra_granule_cap =
-                        program_ra_peak + 4 <= 96 ? MIN2(ra_granule_cap, 92) : 0;
+                        program_ra_peak + 4 <= 48
+                           ? MIN2(ra_granule_cap, 44)
+                           : MIN2(ra_granule_cap, 100);
+                  } else if (program_ra_peak <= 104) {
+                     ra_granule_cap = MIN2(ra_granule_cap, 100);
                   }
                   const signed peak = ilp_block_peak(ctx, block, size16, memctx);
                   const signed ra_peak =

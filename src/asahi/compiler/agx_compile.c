@@ -11742,6 +11742,8 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
    /* Count instructions and register-allocator spill/fill placement. */
    ctx->out->ra_spill_ops = 0;
    ctx->out->innermost_loop_ra_spill_ops = 0;
+   ctx->out->device_loads = 0;
+   ctx->out->shared_loads = 0;
    ctx->out->ra_spill_bytes =
       ctx->scratch_size_B > ctx->spill_base_B
          ? ctx->scratch_size_B - ctx->spill_base_B
@@ -11802,6 +11804,8 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
          stats->texture_operations += I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
                                       I->op == AGX_OPCODE_TEXTURE_LOAD ||
                                       I->op == AGX_OPCODE_IMAGE_LOAD;
+         ctx->out->device_loads += I->op == AGX_OPCODE_DEVICE_LOAD;
+         ctx->out->shared_loads += I->op == AGX_OPCODE_LOCAL_LOAD;
 
          if (I->op == AGX_OPCODE_STACK_STORE ||
              I->op == AGX_OPCODE_STACK_LOAD) {
@@ -22732,25 +22736,31 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          break;
 
       const unsigned threads = agx_occupancy_for_register_count(gprs).max_threads;
-      /* Plain compute shaders keep their first schedule: trading registers
-       * for an occupancy tier there turned buffer reuse into reloads and made
-       * a loop-heavy search kernel 23 % slower on M5 Pro (768 -> 896 threads).
-       * Ray traversal shaders (and non-spilling texture-sampling compute
-       * shaders on AGX3B) still try the next tier, and spilling M5 compute
-       * shaders still try split remat below.
-       */
+      /* Plain compute shaders on M5 keep their first schedule: trading
+       * registers for an occupancy tier there turned buffer reuse into reloads
+       * and made a loop-heavy search kernel 23 % slower on M5 Pro (768 -> 896
+       * threads). On AGX3B, non-spilling SSBO-heavy compute shaders within 16
+       * halves of the next occupancy tier also try remat_cap, accepted only
+       * when higher occupancy is reached with zero scratch and zero extra
+       * device/shared memory loads. Ray traversal and texture-sampling compute
+       * shaders on AGX3B keep the 24-half step window. */
+      const bool agx3b_ssbo_remat =
+         m5_compute && agx3b_main && !out->uses_ray_traversal &&
+         out->stats.texture_operations == 0 && !agx_effective_scratch_B(out);
       unsigned remat_cap = 0;
       if (threads < max_threads &&
           (m5_compute ? (agx3b_main
-                            ? (!agx_effective_scratch_B(out) &&
-                               out->stats.texture_operations > 0)
+                            ? (out->uses_ray_traversal ||
+                               !agx_effective_scratch_B(out))
                             : out->uses_ray_traversal)
                       : !agx_effective_scratch_B(out))) {
          const unsigned next = agx_max_registers_for_occupancy(threads + 1);
          /* Match agx_remat_high_pressure_chains()'s 24-half step window so
           * shaders in the 184-half (576-thread) tier can also retry for the
-          * 160-half (640-thread) tier, which is 24 halves below 184. */
-         if (gprs > next && gprs - next <= 24)
+          * 160-half (640-thread) tier, which is 24 halves below 184; keep
+          * non-texture AGX3B compute shaders on a tighter 16-half window. */
+         const unsigned max_delta = agx3b_ssbo_remat ? 16u : 24u;
+         if (gprs > next && gprs - next <= max_delta)
             remat_cap = next;
       }
 
@@ -22828,7 +22838,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                              out->stats.carriers + carrier_slack &&
                           (!split_remat ||
                            info.stats.cf_drains <= out->stats.cf_drains);
-         if (ok && fits &&
+         const bool ssbo_loads_ok =
+            !agx3b_ssbo_remat ||
+            (info.device_loads <= out->device_loads &&
+             info.shared_loads <= out->shared_loads &&
+             agx_occupancy_for_register_count(info.nr_gprs).max_threads >
+                threads);
+         if (ok && fits && ssbo_loads_ok &&
              info.stats.instrs <= out->stats.instrs + air_slack &&
              info.stats.native <= out->stats.native + native_slack &&
              remat_better) {
