@@ -22646,13 +22646,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_COMPUTE;
    const bool m5_fragment =
       (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_FRAGMENT;
+   const bool m5_vertex =
+      agx3b_main && nir->info.stage == MESA_SHADER_VERTEX;
    const bool m5_hoist =
       (m5_main || agx3b_main) &&
       (nir->info.stage == MESA_SHADER_VERTEX ||
        nir->info.stage == MESA_SHADER_FRAGMENT) &&
       !(agx_compiler_debug & AGX_DBG_NOSCHED);
    const bool retry_remat =
-      (m5_compute || m5_fragment) && impl->function->is_entrypoint &&
+      (m5_compute || m5_fragment || m5_vertex) && impl->function->is_entrypoint &&
       !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL));
 
    if (!retry_remat && !m5_hoist) {
@@ -22784,7 +22786,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          {remat_cap, true, remat_cap != 0 && m5_compute, false},
          {remat_cap, true, try_compute_pf, true},
          {0, true, compute_spill_remat, false},
-         {remat_cap, false, m5_fragment && remat_cap != 0, true},
+         {remat_cap, false, (m5_fragment || m5_vertex) && remat_cap != 0, true},
       };
 
       bool lifted_tier = false;
@@ -22844,7 +22846,20 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              info.shared_loads <= out->shared_loads &&
              agx_occupancy_for_register_count(info.nr_gprs).max_threads >
                 threads);
-         if (ok && fits && ssbo_loads_ok &&
+         const bool vertex_remat_ok =
+            !m5_vertex ||
+            (!agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info) &&
+             agx_occupancy_for_register_count(info.nr_gprs).max_threads >
+                threads &&
+             info.device_loads <= out->device_loads &&
+             info.shared_loads <= out->shared_loads &&
+             info.stats.carriers <= out->stats.carriers &&
+             info.stats.cf_drains <= out->stats.cf_drains &&
+             info.stats.instrs <=
+                out->stats.instrs + MAX2(8u, out->stats.instrs * 3u / 100u) &&
+             info.stats.native <=
+                out->stats.native + MAX2(8u, out->stats.native * 3u / 100u));
+         if (ok && fits && ssbo_loads_ok && vertex_remat_ok &&
              info.stats.instrs <= out->stats.instrs + air_slack &&
              info.stats.native <= out->stats.native + native_slack &&
              remat_better) {
@@ -23433,21 +23448,24 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
       if (is_agx3) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_reassociate_loop_invariant_eq);
-         /* Gate loop sinking to AGX3B compute and fragment shaders: on AGX3C
-          * already-spilling matmul loops it can increase spill/fill traffic
-          * without improving occupancy. */
+         /* Gate loop sinking to AGX3B compute, fragment and vertex shaders: on
+          * AGX3C already-spilling matmul loops it can increase spill/fill
+          * traffic without improving occupancy. */
          if (is_agx3b &&
              (mesa_shader_stage_is_compute(nir->info.stage) ||
-              nir->info.stage == MESA_SHADER_FRAGMENT)) {
+              nir->info.stage == MESA_SHADER_FRAGMENT ||
+              nir->info.stage == MESA_SHADER_VERTEX)) {
             bool sunk = false;
-            NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops);
+            NIR_PASS(sunk, nir, agx_nir_opt_sink_past_loops_for_encoding,
+                     key->dev.encoding);
             if (sunk) {
                post_opt_progress = true;
                NIR_PASS(_, nir, nir_opt_dce);
             }
          }
       }
-      NIR_PASS(post_opt_progress, nir, agx_nir_opt_licm, regs, cap_rt_compute);
+      NIR_PASS(post_opt_progress, nir, agx_nir_opt_licm_for_encoding,
+               key->dev.encoding, regs, cap_rt_compute);
    } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
               nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
               !key->is_helper) {
