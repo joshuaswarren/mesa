@@ -10149,6 +10149,81 @@ test_agx3_packed_byte_word_tile_store(void)
    return true;
 }
 
+/* Native AGX3 interpolate_at_offset() lowers directly to load_pixel_coord()
+ * without routing through load_frag_coord() (which nir_lower_frag_coord_to_pixel_coord
+ * lowered back to load_pixel_coord() anyway while marking FRAG_COORD_Z/W read). */
+static bool
+test_agx3_native_interpolate_at_offset_pixel_coord(void)
+{
+   const enum agx_isa_encoding encs[] = {
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+   };
+
+   for (unsigned e = 0; e < ARRAY_SIZE(encs); ++e) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3-interp-offset");
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      nir_def *bary = nir_load_barycentric_at_offset(
+         &b, 32, nir_imm_vec2(&b, 0.25f, -0.25f),
+         .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *val = nir_load_interpolated_input(
+         &b, 2, 32, bary, nir_imm_int(&b, 0),
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      fs_store_colour(&b, nir_vec4(&b, nir_channel(&b, val, 0),
+                                   nir_channel(&b, val, 1),
+                                   nir_imm_float(&b, 0.0f),
+                                   nir_imm_float(&b, 1.0f)));
+
+      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true);
+
+      bool saw_pixel_coord = false;
+      bool saw_frag_coord = false;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+               saw_pixel_coord |= op == nir_intrinsic_load_pixel_coord;
+               saw_frag_coord |= op == nir_intrinsic_load_frag_coord;
+            }
+         }
+      }
+      if (!saw_pixel_coord || saw_frag_coord) {
+         fprintf(stderr, "native interpolate_at_offset enc=%u: pixel=%d frag=%d\n",
+                 e, saw_pixel_coord, saw_frag_coord);
+         ralloc_free(b.shader);
+         return false;
+      }
+
+      struct agx_shader_key key = {0};
+      key.dev.encoding = encs[e];
+      key.no_preamble = true;
+      key.reserved_preamble = 8;
+      key.fs.nr_samples = 4;
+
+      struct agx_shader_part part = {0};
+      const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      const bool clean_sysvals =
+         !BITSET_TEST(b.shader->info.system_values_read, SYSTEM_VALUE_FRAG_COORD) &&
+         !BITSET_TEST(b.shader->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_Z) &&
+         !BITSET_TEST(b.shader->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_W);
+      const unsigned bin_sz = part.info.binary_size;
+      free(part.binary);
+      ralloc_free(b.shader);
+      if (!ok || !bin_sz || !clean_sysvals) {
+         fprintf(stderr, "native interpolate_at_offset compile failed enc=%u ok=%d sz=%u clean=%d\n",
+                 e, ok, bin_sz, clean_sysvals);
+         return false;
+      }
+   }
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -10637,6 +10712,7 @@ main(int argc, char **argv)
    RUN(test_agx3_tiny_push_vertex_preamble_inlined);
    RUN(test_agx3_vertex_set_pointer_uniform_halfs);
    RUN(test_agx3_packed_byte_word_tile_store);
+   RUN(test_agx3_native_interpolate_at_offset_pixel_coord);
    RUN(test_agx3d_texture_early_lowering);
    RUN(test_g17p_buffer_image_bounds);
 #undef RUN

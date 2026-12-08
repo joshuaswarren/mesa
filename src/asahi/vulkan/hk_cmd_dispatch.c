@@ -1996,8 +1996,19 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
           count * sizeof(struct hk_g17p_pending_indirect));
    util_dynarray_clear(&cs->pending_indirect);
 
+   /* On G15, CDM fetch of an indirect geometry block needs a wide visibility
+    * flush after the grid helpers that wrote them. Upgrade the single trailing
+    * weak barrier after all K grid helpers once before the K mode-2 launches. */
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (agx_chip_indirect_geometry_flush(dev->dev.chip)) {
+      hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+      hk_cdm_cache_flush(dev, cs);
+   }
+
    /* All K grid-helper dispatches have already been emitted and end in a
-    * single weak ordering barrier (cs->weak_barrier_end), so every geometry
+    * single ordering/visibility barrier, so every geometry
     * block is visible to CDM before the first mode-2 indirect launch below.
     * Reserve contiguous stream space for the entire batch so a stream link
     * never separates two bare overlapping launches. Adjacent overlap-eligible
@@ -2128,17 +2139,26 @@ hk_agx3_shader_uses_images_for_cdm(const struct hk_cmd_buffer *cmd,
                                    const struct hk_linked_shader *linked)
 {
    return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
-          s->info.reads_images || s->b.info.texture_state_count != 0 ||
+          s->info.reads_images || s->info.writes_images ||
+          s->b.info.texture_state_count != 0 ||
           s->b.info.sampler_state_count != 0 || s->b.info.uses_sampler_heap ||
           s->b.info.uses_txf || s->b.info.uses_ray_traversal ||
           (linked && linked->b.uses_txf);
 }
 
-void
-hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                             bool uses_images)
+__attribute__((hot)) static bool
+hk_agx3_shader_writes_images_for_cdm(const struct hk_cmd_buffer *cmd,
+                                     const struct hk_shader *s)
 {
-   if (uses_images) {
+   return cmd->in_meta || !s || s->info.stage != MESA_SHADER_COMPUTE ||
+          s->info.writes_images || s->b.info.uses_ray_traversal;
+}
+
+void
+hk_agx3_prepare_cdm_dispatch_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                bool needs_flush, bool writes_images)
+{
+   if (needs_flush) {
       if (cs->current == cs->pending_ssbo_barrier_end ||
           cs->pending_ssbo_image_flush) {
          struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -2151,10 +2171,17 @@ hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             hk_cdm_note_alias_site(cmd, cs);
          cs->pending_ssbo_image_flush = false;
       }
-      if (cs == cmd->current_cs.cs)
-         cmd->state.cs.cdm_stream_has_images = true;
    }
+   if (writes_images && cs == cmd->current_cs.cs)
+      cmd->state.cs.cdm_stream_has_images = true;
    cs->pending_ssbo_barrier_end = NULL;
+}
+
+void
+hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             bool uses_images)
+{
+   hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, uses_images, uses_images);
 }
 
 void
@@ -2832,10 +2859,12 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_cmd_buffer_retain_bo(cmd, s->bo);
 
    if (!cmd->m5_rt_capture) {
-      const bool uses_images =
+      const bool needs_flush =
          agx_is_indirect(grid) || internal ||
          hk_agx3_shader_uses_images_for_cdm(cmd, s, linked);
-      hk_agx3_prepare_cdm_dispatch(cmd, cs, uses_images);
+      const bool writes_images =
+         internal || hk_agx3_shader_writes_images_for_cdm(cmd, s);
+      hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, needs_flush, writes_images);
    }
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
@@ -3374,10 +3403,9 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    const bool batch_indirect =
-      indirect && dev->dev.chip == AGX_CHIP_G17P &&
+      indirect && hk_agx3_can_batch_indirect_compute(dev->dev.chip) &&
       !cmd->in_meta && !internal_graphics &&
       !cmd->state.as_build_recording && !cmd->m5_rt_capture &&
-      !agx_chip_indirect_geometry_flush(dev->dev.chip) &&
       !HK_PERF(dev, FULLCDMBARRIER);
    if (unlikely(cs->pending_indirect.size) &&
        (!batch_indirect ||
@@ -3386,10 +3414,11 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            HK_G17P_MAX_PENDING_INDIRECT))
       hk_flush_pending_indirect(cmd, cs);
 
-   hk_agx3_prepare_cdm_dispatch(
+   hk_agx3_prepare_cdm_dispatch_ex(
       cmd, cs,
       indirect || internal_graphics ||
-         hk_agx3_shader_uses_images_for_cdm(cmd, s, linked));
+         hk_agx3_shader_uses_images_for_cdm(cmd, s, linked),
+      internal_graphics || hk_agx3_shader_writes_images_for_cdm(cmd, s));
 
    if (batch_indirect) {
       struct hk_g17p_compute_program_ref helper_program;

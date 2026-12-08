@@ -104,9 +104,11 @@ static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from,
 
 /* One instance: pipeline first, then the custom-border sampler, then the draw.
  * Returns the recording time, the number of shaders compiled while recording,
- * a hash of the image and the centre and corner pixels. */
-static void run(double *record_ms, unsigned *compiles, uint64_t *hash,
-                uint32_t *centre, uint32_t *corner) {
+ * the number of shaders compiled for a non-sampling pipeline (which must hit
+ * the cache across the border_emulation 0 -> 1 flip), a hash of the image and
+ * the centre and corner pixels. */
+static void run(double *record_ms, unsigned *compiles, unsigned *nosamp_compiles,
+                uint64_t *hash, uint32_t *centre, uint32_t *corner) {
   VkInstance inst;
   CHECK(vkCreateInstance(&(VkInstanceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -183,6 +185,32 @@ static void run(double *record_ms, unsigned *compiles, uint64_t *hash,
           .pAttachments = &(VkPipelineColorBlendAttachmentState){
               .colorWriteMask = 0xf}},
       .layout = pl}, NULL, &pipe));
+
+  /* A pipeline whose stages do not sample any texture: its binary does not
+   * depend on border_emulation and must stay cached across the 0 -> 1 flip. */
+  struct compile_count nosamp_count;
+  compile_count_begin(&nosamp_count);
+  VkPipeline nosamp_pipe;
+  CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &(VkPipelineRenderingCreateInfo){
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO},
+      .stageCount = 1,
+      .pStages = &(VkPipelineShaderStageCreateInfo){
+          VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
+          VK_SHADER_STAGE_VERTEX_BIT, vs, "main", NULL},
+      .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO},
+      .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+          .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST},
+      .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+          .rasterizerDiscardEnable = VK_TRUE,
+          .lineWidth = 1},
+      .layout = pl}, NULL, &nosamp_pipe));
+  *nosamp_compiles = compile_count_end(&nosamp_count);
+  vkDestroyPipeline(dev, nosamp_pipe, NULL);
 
   /* Only now the program's first custom-border sampler. */
   VkSampler sampler;
@@ -369,13 +397,14 @@ int main(void) {
 
   double first, second;
   unsigned first_compiles, second_compiles;
+  unsigned first_nosamp, second_nosamp;
   uint64_t h0, h1;
   uint32_t centre, corner;
-  run(&first, &first_compiles, &h0, &centre, &corner);
-  run(&second, &second_compiles, &h1, &centre, &corner);
-  printf("recording with the emulating twin built: %u compiles, %.2f ms; "
-         "emulating from the start: %u compiles, %.2f ms\n",
-         first_compiles, first, second_compiles, second);
+  run(&first, &first_compiles, &first_nosamp, &h0, &centre, &corner);
+  run(&second, &second_compiles, &second_nosamp, &h1, &centre, &corner);
+  printf("recording with the emulating twin built: %u compiles, %.2f ms (nosamp %u); "
+         "emulating from the start: %u compiles, %.2f ms (nosamp %u)\n",
+         first_compiles, first, first_nosamp, second_compiles, second, second_nosamp);
 
   char cmd[96];
   snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
@@ -399,6 +428,17 @@ int main(void) {
   if (second_compiles != 0) {
     fprintf(stderr, "FAIL: the second recording compiled %u shaders: it "
             "built an emulating twin again\n", second_compiles);
+    return 1;
+  }
+  if (first_nosamp == 0) {
+    fprintf(stderr, "FAIL: the first run compiled nothing for the non-sampling "
+            "pipeline\n");
+    return 1;
+  }
+  if (second_nosamp != 0) {
+    fprintf(stderr, "FAIL: the second run recompiled %u shaders for the "
+            "non-sampling pipeline across the border_emulation flip\n",
+            second_nosamp);
     return 1;
   }
   printf("PASS\n");

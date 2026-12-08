@@ -41,7 +41,7 @@ class SpillRepeatPair : public testing::Test {
    /* A value that cannot be computed again */
    agx_index leaf(unsigned i)
    {
-      return agx_rcp(b, u(i));
+      return agx_dfdx(b, u(i));
    }
 
    /* Spill to 16 halves: k = 24 less the 8 kept for memory swaps */
@@ -324,7 +324,7 @@ TEST_F(SpillRepeatPair, NineLevelsAreFilled)
 TEST_F(SpillRepeatPair, UnrepeatableOperandIsFilled)
 {
    agx_index s = leaf(0), c = leaf(1);
-   agx_index t = agx_rcp(b, s);
+   agx_index t = agx_dfdx(b, s);
    agx_index v = agx_ffma(b, c, u(3), t);
    agx_index q[4];
    for (unsigned i = 0; i < 4; ++i)
@@ -705,8 +705,8 @@ TEST_F(SpillRepeatPair, Agx2IsFilled)
 TEST_F(SpillRepeatPair, RepeatsHalfFloatAndExtract)
 {
    /* AGX3 repeats FP16 ALU chains (HMUL/HFMA) instead of spilling to scratch. */
-   agx_index s = agx_rcp(b, agx_uniform(0, AGX_SIZE_16));
-   agx_index c = agx_rcp(b, agx_uniform(2, AGX_SIZE_16));
+   agx_index s = agx_dfdx(b, agx_uniform(0, AGX_SIZE_16));
+   agx_index c = agx_dfdx(b, agx_uniform(2, AGX_SIZE_16));
    agx_index t = agx_hmul(b, s, agx_uniform(4, AGX_SIZE_16));
    agx_index v = agx_hfma(b, c, agx_uniform(6, AGX_SIZE_16), t);
    agx_index q[5];
@@ -1969,6 +1969,53 @@ TEST_F(SpillRepeatPair, RepeatsSplitOfRepeatableAlu)
 /* Pure unary transcendentals (rsqrt, exp2, etc.) can be repeated inside a
  * spill reload DAG just like log2, avoiding scratch spills for normalized
  * vectors and lighting terms derived from rsqrt(dot). */
+/* Pure reciprocal and RGB10A2 pack/unpack ALU ops can be repeated inside a
+ * spill reload DAG, avoiding scratch spills for divisions and packed colors. */
+TEST_F(SpillRepeatPair, RepeatsRcpAndRgb10a2Conversions)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index inv = agx_rcp(b, s);
+   agx_index packed = agx_pack_rgb10a2_agx3(b, inv, c, u(2), u(3));
+   agx_index v = agx_ffma(b, packed, u(4), inv);
+   agx_index q[3] = {leaf(4), leaf(5), leaf(6)};
+
+   use_after_peak(v, s, c, q, 3, 3);
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
+TEST_F(SpillRepeatPair, RepeatsUnpackRgb10a2)
+{
+   agx_index s = leaf(0), c = leaf(1);
+   agx_index unpacked = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_unpack_rgb10a2_agx3_to(b, unpacked, s);
+
+   agx_index peak[4];
+   for (unsigned i = 0; i < 4; ++i)
+      peak[i] = leaf(30 + i);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, peak[i]);
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+
+   agx_instr *sp = agx_split(b, 4, unpacked);
+   for (unsigned i = 0; i < 4; ++i)
+      sp->dest[i] = (i == 1) ? agx_temp(b->shader, AGX_SIZE_32) : agx_null();
+   agx_unit_test(b, sp->dest[1]);
+
+   agx_unit_test(b, s);
+   agx_unit_test(b, c);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+}
+
 TEST_F(SpillRepeatPair, RepeatsRsqrtAndExp2Operands)
 {
    agx_index s = leaf(0), c = leaf(1);

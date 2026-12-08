@@ -187,6 +187,10 @@ struct hk_shader_info {
     */
    bool reads_images;
 
+   /* The shader may write or atomically modify image texel data (PBE stores or
+    * image atomics). Read-only texture/image loads leave this false. */
+   bool writes_images;
+
    /* The bounded G17P graphics/compute path lowers one Gen9 combined
     * image/sampler to native texture/sampler state 0. Command recording joins
     * the bound descriptor set and native sampler heap into those CProg slots.
@@ -282,6 +286,7 @@ struct hk_local_read_shader_meta {
    bool writes_memory;
    bool writes_external_memory;
    bool reads_images;
+   bool writes_images;
    bool agx3_uses_root;
    bool agx3_combined_sampler_valid;
    bool agx3_txf_texture_valid;
@@ -631,6 +636,12 @@ struct hk_api_shader {
     * non-zero minLod view would have left out (serialized; refused there). */
    bool min_lod_emulating;
 
+   /* In-memory only: set on a freshly compiled emulation twin produced during
+    * pipeline-cache deserialization so hk_CreateGraphicsPipelines() prelinks
+    * its G17P/M5 inline-blend / vertex-prolog program on the pipeline-creation
+    * thread. */
+   uint32_t prelink_pending;
+
    /* Non-NULL for an M5 shader compiled without sparse-buffer guards because
     * no sparse-residency buffer had been created yet: what its guarded twin
     * compiles from, and the twin once built (hk_sparse_bda_twin). */
@@ -684,6 +695,11 @@ struct hk_api_shader {
 
    struct hk_shader variants[];
 };
+
+/* Serialize NIR that a shader keeps in a blob of its own, compressing when
+ * smaller. Caller owns *out_data (free()). */
+bool hk_serialize_nested_nir(const nir_shader *nir, void **out_data,
+                             size_t *out_size);
 
 /* Deserialize NIR that a shader keeps in a blob of its own (from the shader
  * binary or the cache) to build from later. NULL unless the blob holds exactly
@@ -1471,3 +1487,11 @@ void hk_shader_serialize(struct vk_device *vk_dev,
 VkResult hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
                                struct hk_shader *shader, bool absent,
                                bool cache_candidate);
+
+struct hk_descriptor_set_layout;
+struct vk_descriptor_set_layout;
+bool hk_sampler_deref_known_no_custom_border(
+   const nir_deref_instr *deref,
+   const struct hk_descriptor_set_layout *const *hk_layouts,
+   struct vk_descriptor_set_layout *const *vk_layouts,
+   uint32_t set_layout_count);

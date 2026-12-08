@@ -930,7 +930,9 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    dev->vk.enabled_features.minLod = true;
    dev->dev = pdev->dev;
 
-   /* 1. Cache key differs across border_emulation and min_lod_emulation. */
+   /* 1. Cache key stays stable across border_emulation and min_lod_emulation
+    * (mismatched emulating / deferred-twin blobs are rejected at deserialize
+    * instead, so shaders without eligible ops stay cached). */
    blake3_hash h00, h10, h01, h11;
    p_atomic_set(&pdev->border_emulation, 0);
    p_atomic_set(&pdev->min_lod_emulation, 0);
@@ -946,10 +948,9 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    p_atomic_set(&pdev->border_emulation, 1);
    hk_device_shader_ops.hash_state(&pdev->vk, NULL, &dev->vk.enabled_features,
                                    VK_SHADER_STAGE_COMPUTE_BIT, h11);
-   CHECK(memcmp(h00, h10, sizeof(blake3_hash)) != 0);
-   CHECK(memcmp(h00, h01, sizeof(blake3_hash)) != 0);
-   CHECK(memcmp(h10, h11, sizeof(blake3_hash)) != 0);
-   CHECK(memcmp(h01, h11, sizeof(blake3_hash)) != 0);
+   CHECK(memcmp(h00, h10, sizeof(blake3_hash)) == 0);
+   CHECK(memcmp(h00, h01, sizeof(blake3_hash)) == 0);
+   CHECK(memcmp(h00, h11, sizeof(blake3_hash)) == 0);
 
    struct hk_descriptor_set_layout *samp_layout =
       create_single_binding_layout(pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -963,15 +964,17 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    CHECK(both_fresh->border_emulating && both_fresh->min_lod_emulating);
    CHECK(!both_fresh->border_source && !both_fresh->min_lod_source);
 
-   /* Serialization of emulating binary must be rejected when flags are 0. */
+   /* Serialization of emulating binary must be rejected when either flag is 0
+    * (demotion is not possible without un-emulating source NIR). */
    struct blob both_blob;
    blob_init(&both_blob);
    CHECK(both_fresh->vk.ops->serialize(&dev->vk, &both_fresh->vk, &both_blob));
    CHECK(!both_blob.out_of_memory);
 
-   p_atomic_set(&pdev->border_emulation, 0);
-   p_atomic_set(&pdev->min_lod_emulation, 0);
-   {
+   const uint32_t demote_cases[3][2] = {{0, 0}, {1, 0}, {0, 1}};
+   for (unsigned i = 0; i < ARRAY_SIZE(demote_cases); ++i) {
+      p_atomic_set(&pdev->border_emulation, demote_cases[i][0]);
+      p_atomic_set(&pdev->min_lod_emulation, demote_cases[i][1]);
       struct blob_reader reader;
       blob_reader_init(&reader, both_blob.data, both_blob.size);
       struct vk_shader *deser = NULL;
@@ -980,6 +983,8 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
          &dev->vk.alloc, &deser);
       CHECK(res == VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT && deser == NULL);
    }
+   p_atomic_set(&pdev->border_emulation, 0);
+   p_atomic_set(&pdev->min_lod_emulation, 0);
 
    /* 3. Flip border first, then minLod. */
    struct hk_api_shader *lazy_a = compile_compute_with_layouts(
@@ -987,6 +992,90 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    CHECK(lazy_a->border_source && lazy_a->min_lod_source);
    CHECK(!lazy_a->border_emulating && !lazy_a->min_lod_emulating);
    CHECK(instrs(both_fresh) > instrs(lazy_a));
+
+   /* Serialization of deferred-twin binary must succeed when flags are 0, and
+    * eagerly promote to match the current emulation flags once border_emulation
+    * and/or min_lod_emulation flips to 1 (including after the (0, 0) binary
+    * was already cached in dev->shader_binary_cache). */
+   {
+      struct blob lazy_blob;
+      blob_init(&lazy_blob);
+      CHECK(lazy_a->vk.ops->serialize(&dev->vk, &lazy_a->vk, &lazy_blob));
+      CHECK(!lazy_blob.out_of_memory);
+
+      struct blob_reader reader;
+      struct vk_shader *deser = NULL;
+      blob_reader_init(&reader, lazy_blob.data, lazy_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(
+               &dev->vk, &reader, hk_shader_binary_version(chip),
+               &dev->vk.alloc, &deser) == VK_SUCCESS &&
+            deser != NULL);
+      struct hk_api_shader *d00 = container_of(deser, struct hk_api_shader, vk);
+      CHECK(!d00->border_emulating && d00->border_source);
+      CHECK(!d00->min_lod_emulating && d00->min_lod_source);
+      hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
+
+      p_atomic_set(&pdev->border_emulation, 1);
+      deser = NULL;
+      blob_reader_init(&reader, lazy_blob.data, lazy_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(
+               &dev->vk, &reader, hk_shader_binary_version(chip),
+               &dev->vk.alloc, &deser) == VK_SUCCESS &&
+            deser != NULL);
+      struct hk_api_shader *d10 = container_of(deser, struct hk_api_shader, vk);
+      CHECK(d10->border_emulating && !d10->border_source);
+      CHECK(!d10->min_lod_emulating && d10->min_lod_source);
+      CHECK(instrs(d10) > instrs(lazy_a));
+      hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
+
+      p_atomic_set(&pdev->border_emulation, 0);
+      p_atomic_set(&pdev->min_lod_emulation, 1);
+      struct hk_api_shader *min_lod_fresh = compile_compute_with_layouts(
+         dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+      CHECK(!min_lod_fresh->border_emulating && min_lod_fresh->border_source);
+      CHECK(min_lod_fresh->min_lod_emulating && !min_lod_fresh->min_lod_source);
+
+      deser = NULL;
+      blob_reader_init(&reader, lazy_blob.data, lazy_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(
+               &dev->vk, &reader, hk_shader_binary_version(chip),
+               &dev->vk.alloc, &deser) == VK_SUCCESS &&
+            deser != NULL);
+      struct hk_api_shader *d01 = container_of(deser, struct hk_api_shader, vk);
+      CHECK(!d01->border_emulating && d01->border_source);
+      CHECK(d01->min_lod_emulating && !d01->min_lod_source);
+      CHECK(instrs(d01) == instrs(min_lod_fresh));
+      CHECK(hk_only_variant(d01)->code_size !=
+               hk_only_variant(lazy_a)->code_size ||
+            memcmp(hk_only_variant(d01)->code_ptr,
+                   hk_only_variant(lazy_a)->code_ptr,
+                   hk_only_variant(d01)->code_size) != 0);
+      hk_api_shader_destroy(&dev->vk, &min_lod_fresh->vk, &dev->vk.alloc);
+      p_atomic_set(&pdev->border_emulation, 1);
+      struct hk_api_shader *d01_border = hk_border_twin(dev, d01);
+      CHECK(d01_border && d01_border->border_emulating &&
+            d01_border->min_lod_emulating);
+      CHECK(!d01_border->border_source && !d01_border->min_lod_source);
+      CHECK(instrs(d01_border) == instrs(both_fresh));
+      hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
+
+      /* (1, 1): eagerly promotes both border and minLod in one step. */
+      deser = NULL;
+      blob_reader_init(&reader, lazy_blob.data, lazy_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(
+               &dev->vk, &reader, hk_shader_binary_version(chip),
+               &dev->vk.alloc, &deser) == VK_SUCCESS &&
+            deser != NULL);
+      struct hk_api_shader *d11 = container_of(deser, struct hk_api_shader, vk);
+      CHECK(d11->border_emulating && !d11->border_source);
+      CHECK(d11->min_lod_emulating && !d11->min_lod_source);
+      CHECK(instrs(d11) == instrs(both_fresh));
+      hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
+
+      p_atomic_set(&pdev->border_emulation, 0);
+      p_atomic_set(&pdev->min_lod_emulation, 0);
+      blob_finish(&lazy_blob);
+   }
 
    p_atomic_set(&pdev->border_emulation, 1);
    struct hk_api_shader *a_border = hk_border_twin(dev, lazy_a);
@@ -1022,10 +1111,11 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
 
    /* 5. Late-updated sampled descriptors (UPDATE_AFTER_BIND,
     * UPDATE_UNUSED_WHILE_PENDING, and non-push descriptor buffers) must keep
-    * both custom-border and minLod emulation compiled in even when device
-    * flags are 0, so already-recorded command buffers stay valid after a
+    * both custom-border and minLod emulation compiled in on AGX2 even when
+    * device flags are 0, so already-recorded command buffers stay valid after a
     * late descriptor update; unrelated UPDATE_AFTER_BIND storage buffers do
     * not disable lazy deferral. */
+   if (agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2) {
    p_atomic_set(&pdev->border_emulation, 0);
    p_atomic_set(&pdev->min_lod_emulation, 0);
    const struct {
@@ -1095,6 +1185,7 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
       CHECK(instrs(s) == instrs(lazy_a));
       hk_api_shader_destroy(&dev->vk, &s->vk, &dev->vk.alloc);
       free(uab_ssbo);
+   }
    }
 
    blob_finish(&both_blob);
@@ -1321,6 +1412,7 @@ main(void)
    check_g17p_lazy_sparse(false);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G13G);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G14G);
+   check_agx2_lazy_border_min_lod(AGX_CHIP_G17P);
    glsl_type_singleton_decref();
    printf("PASS hk_m5_lazy_sparse_bda_test\n");
    return 0;

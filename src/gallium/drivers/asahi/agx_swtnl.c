@@ -1221,12 +1221,15 @@ swtnl_tgsi_get_samples(struct tgsi_sampler *sampler,
          lod = 0.0f;
 
       if (samp->min_mip_filter == PIPE_TEX_MIPFILTER_NONE || gather || unnorm ||
-          !isfinite(lod)) {
+          isnan(lod)) {
          lod = 0.0f;
       } else {
-         const float min_lod = isfinite(samp->min_lod) ? samp->min_lod : 0.0f;
+         /* Only NaN has no defined place: an infinite LOD or LOD bound
+          * clamps like any other value, and the level choice below clamps
+          * to the view's levels (an infinite max_lod means no upper bound). */
+         const float min_lod = isnan(samp->min_lod) ? 0.0f : samp->min_lod;
          const float max_lod =
-            isfinite(samp->max_lod) ? MAX2(samp->max_lod, min_lod) : min_lod;
+            isnan(samp->max_lod) ? min_lod : MAX2(samp->max_lod, min_lod);
          lod = CLAMP(lod, min_lod, max_lod);
       }
 

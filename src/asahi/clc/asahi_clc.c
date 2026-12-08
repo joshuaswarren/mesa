@@ -441,7 +441,8 @@ target_supports_program(const char *target, const nir_function *func)
           /* GEN1 native AGX3 software task draws: one invocation of constant
            * loads, a heap allocation and global stores into the task record. */
           (target_is_native_agx3(target) &&
-           !strcmp(func->name, "libagx_task_setup")) ||
+           (!strcmp(func->name, "libagx_task_setup") ||
+            !strcmp(func->name, "libagx_g17p_patch_mesh_skip"))) ||
           (!strcmp(target, "g18g") &&
            (!strcmp(func->name, "libagx_g18_noop") ||
             !strcmp(func->name, "libagx_g18_indirect_launch"))) ||

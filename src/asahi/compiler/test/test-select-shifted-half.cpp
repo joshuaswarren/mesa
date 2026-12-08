@@ -530,9 +530,9 @@ TEST(SelectShiftedHalf, PostRaPeepholeCases)
          ctx->stage = MESA_SHADER_COMPUTE;
          ctx->max_reg = 32;
 
-         auto load32 = [&](unsigned dst_reg, unsigned idx_reg) {
+         auto load32 = [&](unsigned dst_reg, unsigned idx_reg, unsigned base_u) {
             agx_device_load_to(b, agx_register(dst_reg, AGX_SIZE_32),
-                               agx_uniform(0, AGX_SIZE_64),
+                               agx_uniform(base_u, AGX_SIZE_64),
                                agx_register(idx_reg, AGX_SIZE_32),
                                AGX_FORMAT_I32, BITFIELD_MASK(1), 0, 0);
          };
@@ -544,12 +544,12 @@ TEST(SelectShiftedHalf, PostRaPeepholeCases)
          };
 
          /* Six outstanding device loads filling all 6 AGX3B slots. */
-         load32(4, 0);   /* load 1 -> r2 */
-         load32(6, 0);   /* load 2 -> r3 (consumed by tagged shift) */
-         load32(8, 0);   /* load 3 -> r4 (consumed by later ICMPSEL) */
-         load32(10, 0);  /* load 4 -> r5 (consumed by later ICMPSEL) */
-         load32(12, 0);  /* load 5 -> r6 */
-         load32(14, 0);  /* load 6 -> r7 */
+         load32(4, 0, 4);    /* load 1 -> r2 */
+         load32(6, 0, 8);    /* load 2 -> r3 (consumed by tagged shift) */
+         load32(8, 0, 12);   /* load 3 -> r4 (consumed by later ICMPSEL) */
+         load32(10, 0, 16);  /* load 4 -> r5 (consumed by later ICMPSEL) */
+         load32(12, 0, 20);  /* load 5 -> r6 */
+         load32(14, 0, 24);  /* load 6 -> r7 */
 
          if (mode != MODE_FORCED_FOLD) {
             agx_instr *sh =
@@ -566,8 +566,8 @@ TEST(SelectShiftedHalf, PostRaPeepholeCases)
                           BITFIELD_MASK(1), 0, 0);
 
          /* Two more loads arrive while all 6 slots are under pressure. */
-         load32(20, 0);  /* load 7 -> r10 */
-         load32(22, 0);  /* load 8 -> r11 */
+         load32(20, 0, 28);  /* load 7 -> r10 */
+         load32(22, 0, 32);  /* load 8 -> r11 */
 
          /* Copy low half of shift result (r8l = 16) into r9l (18), or
           * manually folded ICMPSEL at the copy position. */

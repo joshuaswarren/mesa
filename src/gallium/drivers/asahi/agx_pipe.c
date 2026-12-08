@@ -2261,14 +2261,21 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
       c->fragment_helper.binary = agx_helper_program(&batch->ctx->bg_eot);
    }
 
-   /* ASAHI_MESA_DEBUG=stats times every render (agx_batch_print_stats()). */
-   if (batch->timestamps.size > 0 ||
-       ((agx_device(batch->ctx->base.screen)->debug & AGX_DBG_STATS) &&
-        batch->ctx->timestamps)) {
+   /* ASAHI_MESA_DEBUG=stats times every render (agx_batch_print_stats()). Once
+    * a context uses PIPE_QUERY_TIMESTAMP, record frag_end on every render so a
+    * glQueryCounter(GL_TIMESTAMP) issued after glFlush() can still fold the
+    * flushed batch's GPU completion time. */
+   const bool stats = (dev->debug & AGX_DBG_STATS) && batch->ctx->timestamps;
+   if ((batch->timestamps.size > 0 && batch->ctx->timestamps) || stats) {
       c->ts_vtx.start.handle = batch->ctx->timestamp_handle;
       c->ts_frag.end.handle = batch->ctx->timestamp_handle;
       c->ts_vtx.start.offset = agx_timestamp_offset(batch, vtx_start);
       c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
+      batch->has_vdm_end_ts = true;
+   } else if (batch->ctx->uses_timestamp_queries && batch->ctx->timestamps) {
+      c->ts_frag.end.handle = batch->ctx->timestamp_handle;
+      c->ts_frag.end.offset = agx_timestamp_offset(batch, frag_end);
+      batch->has_vdm_end_ts = true;
    }
 }
 
@@ -2425,9 +2432,8 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
       cmdbuf->helper.binary = agx_helper_program(&batch->ctx->bg_eot);
    }
 
-   const bool stats = (agx_device(ctx->base.screen)->debug & AGX_DBG_STATS) &&
-                      ctx->timestamps;
-   if (batch->timestamps.size > 0 || stats) {
+   const bool stats = (dev->debug & AGX_DBG_STATS) && ctx->timestamps;
+   if ((batch->timestamps.size > 0 && ctx->timestamps) || stats) {
       cmdbuf->ts.start.handle = ctx->timestamp_handle;
       cmdbuf->ts.end.handle = ctx->timestamp_handle;
       cmdbuf->ts.start.offset = agx_timestamp_offset(batch, comp_start);
@@ -2435,6 +2441,11 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
        * batches observe the real completion timestamp even without
        * AGX_DBG_STATS (agx_batch_submit/retire reads ts->comp_end). */
       cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
+      batch->has_cdm_end_ts = true;
+   } else if (ctx->uses_timestamp_queries && ctx->timestamps) {
+      cmdbuf->ts.end.handle = ctx->timestamp_handle;
+      cmdbuf->ts.end.offset = agx_timestamp_offset(batch, comp_end);
+      batch->has_cdm_end_ts = true;
    }
 }
 

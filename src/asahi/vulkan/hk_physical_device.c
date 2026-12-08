@@ -13,6 +13,7 @@
 #include "asahi/lib/agx_chip_caps.h"
 #include "asahi/lib/agx_device.h"
 #include "asahi/lib/agx_nir_lower_vbo.h"
+#include "asahi/lib/agx_va_runtime_hole.h"
 #include "util/disk_cache.h"
 #include "util/hex.h"
 #include "util/mesa-blake3.h"
@@ -401,8 +402,13 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_mesh_shader = false,
       .EXT_vertex_attribute_divisor = true,
       .EXT_vertex_input_dynamic_state = true,
-      .EXT_ycbcr_2plane_444_formats = false,
-      .EXT_ycbcr_image_arrays = false,
+      /* Multi-plane 2-plane 4:4:4 formats (8/10/12/16-bit) and 2D array YCbCr
+       * views reuse the existing multi-plane descriptor, is_array lowering,
+       * and 10/12-bit plane UNORM range restoration paths gated by
+       * agx_chip_has_packed_ycbcr() (native AGX3 and M5); AGX2 and G18G stay
+       * off until qualified on their hardware. */
+      .EXT_ycbcr_2plane_444_formats = agx_chip_has_packed_ycbcr(dev->chip),
+      .EXT_ycbcr_image_arrays = agx_chip_has_packed_ycbcr(dev->chip),
       .EXT_zero_initialize_device_memory = true,
       .GOOGLE_decorate_string = true,
 #ifdef HK_USE_WSI_PLATFORM
@@ -1027,10 +1033,11 @@ hk_get_device_features(
       .vertexInputDynamicState = true,
 
       /* VK_EXT_ycbcr_2plane_444_formats */
-      .ycbcr2plane444Formats = false,
+      .ycbcr2plane444Formats =
+         supported_extensions->EXT_ycbcr_2plane_444_formats,
 
       /* VK_EXT_ycbcr_image_arrays */
-      .ycbcrImageArrays = false,
+      .ycbcrImageArrays = supported_extensions->EXT_ycbcr_image_arrays,
 
       /* VK_EXT_zero_initialize_device_memory */
       .zeroInitializeDeviceMemory = true,
@@ -1185,11 +1192,18 @@ static uint64_t
 hk_sparse_address_space_size(const struct agx_device *dev)
 {
    /* Sparse buffers come out of main_heap, never extra_heap: report what is
-    * free there after the fixed reservations and the capture/replay heap.
+    * free there after the fixed reservations and the capture/replay heap
+    * (which the physical device no longer reserves on its own open, so
+    * subtract its worst-case reservation here for devices that enable it).
     * M5's SPTM scratch-fill budget caps each device lower still
     * (hk_reserve_sparse_scratch()).
     */
-   uint64_t size = dev->main_heap.free_size;
+   const uint64_t replay =
+      (!dev->is_virtio && !dev->replay_heap_initialized)
+         ? agx_capture_replay_heap_size(dev->main_heap_size)
+         : 0;
+   uint64_t size =
+      dev->main_heap.free_size > replay ? dev->main_heap.free_size - replay : 0;
    if (agx_chip_g17_m5(dev->chip))
       size = MIN2(size, HK_M5_SPARSE_ADDR_SPACE_SIZE);
    return size;
@@ -1767,7 +1781,8 @@ hk_get_device_properties(const struct agx_device *dev,
 
       /* VK_KHR_maintenance7 */
       .robustFragmentShadingRateAttachmentAccess = false,
-      .separateDepthStencilAttachmentAccess = false, /* TODO */
+      .separateDepthStencilAttachmentAccess =
+         agx_chip_has_separate_ds_attachment_access(dev->chip),
       .maxDescriptorSetTotalUniformBuffersDynamic = HK_MAX_DYNAMIC_BUFFERS / 2,
       .maxDescriptorSetTotalStorageBuffersDynamic = HK_MAX_DYNAMIC_BUFFERS / 2,
       .maxDescriptorSetTotalBuffersDynamic = HK_MAX_DYNAMIC_BUFFERS,

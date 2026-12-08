@@ -348,9 +348,15 @@ hk_CreateSampler(VkDevice device,
          sampler->ycbcr.chroma_reconstruction = false;
    }
 
+   /* Hardware probe on M4 Pro (G16S/G17P) confirms native
+    * AGX_BORDER_COLOUR_OPAQUE_BLACK still returns (1,0,0,0) on R4G4B4A4_UNORM
+    * and (0,0,1,0) on B4G4R4A4_UNORM, so workaround_rgba4 stays required.
+    * Native INT_OPAQUE_BLACK/WHITE returns exact integer borders on all
+    * UINT/SINT formats, so int_border_custom is only needed when scaled image
+    * formats are sampleable. */
    bool workaround_rgba4 = dev->vk.enabled_features.customBorderColors ||
                            agx_chip_native_agx3(dev->dev.chip);
-   bool int_border_custom = agx_chip_native_agx3(dev->dev.chip);
+   bool int_border_custom = pdev->scaled_sampling;
    bool custom_border =
       uses_border(info) &&
       is_border_color_custom(info->borderColor, workaround_rgba4,

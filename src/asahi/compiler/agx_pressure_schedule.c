@@ -4715,11 +4715,9 @@ void
 agx_hoist_loads(agx_context *ctx)
 {
    const bool agx3 = ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
-   const bool agx3c = ctx->key &&
-                      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                      !ctx->key->dev.emit_agx3d;
-   const bool hoist_tex = agx3c && !ctx->is_preamble;
-   const unsigned chain_limit = agx3c ? 8u : 4u;
+   const bool agx3_non_3d = agx3 && !ctx->key->dev.emit_agx3d;
+   const bool hoist_tex = agx3_non_3d && !ctx->is_preamble;
+   const unsigned chain_limit = agx3_non_3d ? 8u : 4u;
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block_safe(block, I) {

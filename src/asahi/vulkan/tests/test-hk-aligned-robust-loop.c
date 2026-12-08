@@ -865,6 +865,325 @@ run_nested_loop_hoisted_vec4_and_cross_block(void)
    return ok;
 }
 
+/* Verify struct fast-loop bounds checking for wrapping block indices:
+ * - Unbounded non-POT strides (e.g. stride=48, ib=0x05555556) are rejected at
+ *   extraction time by g16_extract_struct_load().
+ * - For POT strides (e.g. stride=32, bound=64), 32-bit unsigned wrapping
+ *   (ib << 5) < bound preserves exact GLSL/SPIR-V semantics: ib=0x08000000
+ *   wraps to byte offset 0 < 64 and reads base[0..19], while ib=2 gives byte
+ *   offset 64 >= 64 and folds onto AGX_ZERO_PAGE_ADDRESS. */
+static bool
+run_wrap_ib_case(const char *name, uint32_t stride, uint32_t bound_val,
+                 uint32_t wrap_ib, bool expect_versioned, bool expect_in_bounds)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
+                                                  "%s", name);
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.workgroup_size_variable = false;
+
+   nir_def *ds = nir_load_descriptor_set_agx(&b, .desc_set = 0);
+   nir_def *base = nir_load_global_constant_offset(
+      &b, 1, 64, ds, nir_imm_int(&b, 0), .access = ACCESS_CAN_SPECULATE,
+      .align_mul = 8);
+   nir_def *bound = nir_imm_int(&b, bound_val);
+   nir_def *out_ptr = nir_imm_int64(&b, 0x200000000ULL);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   /* Load ib from memory so g16_try_version_bounded_loop cannot prove an upper
+    * bound and the struct fast-loop path handles this loop. */
+   nir_def *idx_buf = nir_imm_int64(&b, 0x300000000ULL);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *preheader = nir_loop_predecessor_block(loop);
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_phi_instr *iv_phi = create_scalar_phi(b.shader);
+   nir_phi_instr_add_src(iv_phi, preheader, zero);
+   nir_def *iv = &iv_phi->def;
+
+   nir_push_if(&b, nir_uge(&b, iv, nir_imm_int(&b, 4)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   /* Load ib directly from memory so g16_try_version_bounded_loop skips this
+    * loop and the struct fast-loop path versions it. After versioning we plug
+    * in wrap_ib for raw_ib to evaluate the emitted fast-loop bounds check. */
+   nir_def *ib = nir_load_global(&b, 1, 32, idx_buf, .align_mul = 4);
+   nir_def *rec_off = util_is_power_of_two_nonzero(stride)
+                         ? nir_ishl_imm(&b, ib, ffs(stride) - 1)
+                         : nir_imul_imm(&b, ib, stride);
+   nir_def *sum = zero;
+   for (unsigned f = 0; f < 5; f++) {
+      nir_def *off = f ? nir_iadd_imm(&b, rec_off, f * 4) : rec_off;
+      nir_def *v = nir_load_global_bounded(&b, 1, 32, base, off, bound,
+                                           .align_mul = 4);
+      sum = nir_iadd(&b, sum, v);
+   }
+   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+
+   nir_def *iv_next = nir_iadd_imm(&b, iv, 1);
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(iv_phi, latch, iv_next);
+   b.cursor = nir_before_block(header);
+   nir_builder_instr_insert(&b, &iv_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before wrap_ib");
+   bool changed = hk_nir_g16_version_aligned_robust_loops(
+      b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
+   nir_validate_shader(b.shader, "after wrap_ib");
+
+   if (!expect_versioned) {
+      bool ok = !changed;
+      if (!ok)
+         fprintf(stderr, "FAIL %s: expected unbounded non-POT stride rejected\n", name);
+      ralloc_free(b.shader);
+      return ok;
+   }
+
+   /* Plug in wrap_ib for the runtime index load inside the versioned fast loop,
+    * then fold constants/algebraic to evaluate the fast-loop check. */
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_if *top_if = NULL;
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_if) {
+         top_if = nir_cf_node_as_if(node);
+         break;
+      }
+   }
+   if (!top_if) {
+      fprintf(stderr, "FAIL %s: missing versioned if\n", name);
+      ralloc_free(b.shader);
+      return false;
+   }
+   foreach_list_typed(nir_cf_node, cn, node, &top_if->then_list) {
+      nir_foreach_block_in_cf_node(blk, cn) {
+         nir_foreach_instr_safe(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global &&
+                intr->src[0].ssa == idx_buf) {
+               nir_builder rb = nir_builder_at(nir_before_instr(instr));
+               nir_def_replace(&intr->def, nir_imm_int(&rb, wrap_ib));
+            }
+         }
+      }
+   }
+
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+      NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+      NIR_PASS(progress, b.shader, nir_opt_algebraic);
+      NIR_PASS(progress, b.shader, nir_opt_dce);
+   } while (progress);
+   nir_validate_shader(b.shader, "after wrap_ib fold");
+
+   bool ok = changed;
+   nir_scalar cond = nir_scalar_resolved(top_if->condition.ssa, 0);
+   if (!nir_scalar_is_const(cond) || !nir_scalar_as_bool(cond)) {
+      fprintf(stderr, "FAIL %s: expected aligned guard to fold TRUE\n", name);
+      ok = false;
+   }
+
+   /* Inside the fast (then) loop, check whether each lowered load_global reads
+    * base + f*4 (in-bounds) or folds onto AGX_ZERO_PAGE_ADDRESS (OOB). */
+   unsigned fast_raw = 0;
+   uint32_t seen_offsets_mask = 0;
+   foreach_list_typed(nir_cf_node, cn, node, &top_if->then_list) {
+      nir_foreach_block_in_cf_node(blk, cn) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_global)
+               continue;
+            fast_raw++;
+            nir_scalar addr = nir_scalar_resolved(intr->src[0].ssa, 0);
+            if (expect_in_bounds) {
+               if (nir_scalar_is_const(addr) &&
+                   nir_scalar_as_uint(addr) >= AGX_ZERO_PAGE_ADDRESS &&
+                   nir_scalar_as_uint(addr) <
+                      AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE) {
+                  fprintf(stderr,
+                          "FAIL %s: in-bounds wrapped POT load folded to zero page\n",
+                          name);
+                  ok = false;
+               } else if (addr.def == base) {
+                  seen_offsets_mask |= (1u << 0);
+               } else if (nir_scalar_is_alu(addr) &&
+                          nir_scalar_alu_op(addr) == nir_op_iadd) {
+                  nir_scalar a0 = nir_scalar_chase_alu_src(addr, 0);
+                  nir_scalar a1 = nir_scalar_chase_alu_src(addr, 1);
+                  nir_scalar c = a0.def == base ? a1 : (a1.def == base ? a0 : (nir_scalar){0});
+                  if (c.def && nir_scalar_is_const(c) &&
+                      nir_scalar_as_uint(c) <= 16 &&
+                      (nir_scalar_as_uint(c) % 4) == 0) {
+                     seen_offsets_mask |= (1u << (nir_scalar_as_uint(c) / 4));
+                  } else {
+                     fprintf(stderr,
+                             "FAIL %s: in-bounds wrapped POT load has unexpected address\n",
+                             name);
+                     ok = false;
+                  }
+               } else {
+                  fprintf(stderr,
+                          "FAIL %s: in-bounds wrapped POT load not based on descriptor base\n",
+                          name);
+                  ok = false;
+               }
+            } else if (!nir_scalar_is_const(addr) ||
+                       nir_scalar_as_uint(addr) < AGX_ZERO_PAGE_ADDRESS ||
+                       nir_scalar_as_uint(addr) >=
+                          AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE) {
+               fprintf(stderr,
+                       "FAIL %s: OOB load did not fold to zero page "
+                       "(is_const=%d val=0x%llx)\n",
+                       name, nir_scalar_is_const(addr),
+                       nir_scalar_is_const(addr)
+                          ? (unsigned long long)nir_scalar_as_uint(addr)
+                          : 0ULL);
+               ok = false;
+            }
+         }
+      }
+   }
+   if (fast_raw != 5 || (expect_in_bounds && seen_offsets_mask != 0x1fu)) {
+      fprintf(stderr,
+              "FAIL %s: expected 5 fast raw loads (offsets=0x1f), got %u (0x%x)\n",
+              name, fast_raw, seen_offsets_mask);
+      ok = false;
+   }
+
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Verify that clearing the ranges hash table after nir_index_ssa_defs()
+ * prevents a stale small upper bound from an earlier loop from leaking onto an
+ * unrelated SSA def with the same index in a second loop. */
+static bool
+run_two_loops_ranges_reset_case(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
+                                                  "two_loops_ranges_reset");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.workgroup_size_variable = false;
+
+   nir_def *ds = nir_load_descriptor_set_agx(&b, .desc_set = 0);
+   nir_def *base = nir_load_global_constant_offset(
+      &b, 1, 64, ds, nir_imm_int(&b, 0), .access = ACCESS_CAN_SPECULATE,
+      .align_mul = 8);
+   nir_def *bound = nir_load_global_constant_offset(
+      &b, 1, 32, ds, nir_imm_int(&b, 8), .access = ACCESS_CAN_SPECULATE,
+      .align_mul = 4);
+   nir_def *idx_buf = nir_imm_int64(&b, 0x300000000ULL);
+   nir_def *out_ptr = nir_imm_int64(&b, 0x200000000ULL);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   /* Loop 1: struct-versioned loop with a bounded local term (ib*32 + (x&3)*4). */
+   {
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *preheader = nir_loop_predecessor_block(loop);
+      nir_block *header = nir_loop_first_block(loop);
+      nir_phi_instr *iv_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(iv_phi, preheader, zero);
+      nir_def *iv = &iv_phi->def;
+
+      nir_push_if(&b, nir_uge(&b, iv, nir_imm_int(&b, 4)));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *ib = nir_load_global(&b, 1, 32, idx_buf, .align_mul = 4);
+      nir_def *small_local = nir_ishl_imm(&b, nir_iand_imm(&b, ib, 3), 2);
+      nir_def *rec_off = nir_amul(&b, ib, nir_imm_int(&b, 32));
+      nir_def *sum = zero;
+      for (unsigned f = 0; f < 5; f++) {
+         nir_def *off =
+            nir_iadd(&b, rec_off,
+                     f == 0 ? small_local : nir_imm_int(&b, f * 4));
+         nir_def *v = nir_load_global_bounded(&b, 1, 32, base, off, bound,
+                                              .align_mul = 4);
+         sum = nir_iadd(&b, sum, v);
+      }
+      nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+
+      nir_def *iv_next = nir_iadd_imm(&b, iv, 1);
+      nir_phi_instr_add_src(iv_phi, nir_cursor_current_block(b.cursor), iv_next);
+      b.cursor = nir_before_block(header);
+      nir_builder_instr_insert(&b, &iv_phi->instr);
+      nir_pop_loop(&b, loop);
+   }
+
+   /* Loop 2: loads with an UNBOUNDED local term (raw load_global) added to
+    * amul(ib, 32). None of these loads may be classified as fitting inside
+    * stride=32 even after loop 1 cloning renumbers SSA defs. */
+   {
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *preheader = nir_loop_predecessor_block(loop);
+      nir_block *header = nir_loop_first_block(loop);
+      nir_phi_instr *iv_phi = create_scalar_phi(b.shader);
+      nir_phi_instr_add_src(iv_phi, preheader, zero);
+      nir_def *iv = &iv_phi->def;
+
+      nir_push_if(&b, nir_uge(&b, iv, nir_imm_int(&b, 4)));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *ib = nir_load_global(&b, 1, 32, idx_buf, .align_mul = 4);
+      nir_def *unbounded_local = nir_load_global(&b, 1, 32, idx_buf, .align_mul = 4);
+      nir_def *rec_off = nir_amul(&b, ib, nir_imm_int(&b, 32));
+      nir_def *sum = zero;
+      for (unsigned f = 0; f < 5; f++) {
+         nir_def *off = nir_iadd(&b, rec_off, unbounded_local);
+         nir_def *v = nir_load_global_bounded(&b, 1, 32, base, off, bound,
+                                              .align_mul = 4);
+         sum = nir_iadd(&b, sum, v);
+      }
+      nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+
+      nir_def *iv_next = nir_iadd_imm(&b, iv, 1);
+      nir_phi_instr_add_src(iv_phi, nir_cursor_current_block(b.cursor), iv_next);
+      b.cursor = nir_before_block(header);
+      nir_builder_instr_insert(&b, &iv_phi->instr);
+      nir_pop_loop(&b, loop);
+   }
+
+   nir_validate_shader(b.shader, "before two_loops");
+   bool changed = hk_nir_g16_version_aligned_robust_loops(
+      b.shader, VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT);
+   nir_validate_shader(b.shader, "after two_loops");
+
+   unsigned top_ifs = 0, top_loops = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_if)
+         top_ifs++;
+      else if (node->type == nir_cf_node_loop)
+         top_loops++;
+   }
+
+   bool ok = changed && top_ifs == 1 && top_loops == 1;
+   if (!ok) {
+      fprintf(stderr,
+              "FAIL two_loops_ranges_reset: changed=%d top_ifs=%u top_loops=%u "
+              "(want 1, 1, 1)\n",
+              changed, top_ifs, top_loops);
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -884,8 +1203,15 @@ main(void)
    ok &= run_u2u32_narrowing_ushr64_unbounded();
    ok &= run_chained_load_supplies_index();
    ok &= run_nested_loop_hoisted_vec4_and_cross_block();
+   ok &= run_wrap_ib_case("nonpow2_stride48_wrap_ib_rejected", 48, 48,
+                          0x05555556u, false, false);
+   ok &= run_wrap_ib_case("pow2_stride32_wrap_ib_in_bounds", 32, 64,
+                          0x08000000u, true, true);
+   ok &= run_wrap_ib_case("pow2_stride32_oob_ib_zero_page", 32, 64,
+                          2u, true, false);
+   ok &= run_two_loops_ranges_reset_case();
    if (!ok)
       return 1;
-   printf("hk_aligned_robust_loop_test: PASS (13/13 cases)\n");
+   printf("hk_aligned_robust_loop_test: PASS (17/17 cases)\n");
    return 0;
 }

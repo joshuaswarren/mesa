@@ -35,6 +35,7 @@ extern "C" {
 #include "agx3_iadd_core.h"
 #include "agx3_local_tps_core.h"
 #include "agx3_mem_core.h"
+#include "agx3_mesh_core.h"
 #include "agx3_native_stats.h"
 #include "agx3_pack.h"
 #include "agx3_scs_core.h"
@@ -488,6 +489,83 @@ TEST_F(AGX3PackBinary, MeshUnconsumedSelectorStillRefusesExport)
    agx_store_uvb_m5(b, desc, 0);
    agx_stop(b);
    EXPECT_TRUE(pack(b, false).empty());
+}
+
+/* On G17P (agx_chip_gen1_mesh), allocate_uvb signals scoreboard slot 5 (0x10)
+ * in addition to slot 1 (0x01). Verify that packing retires any live slot-5
+ * producer before allocate_uvb and waits on both slots 1 and 5 immediately
+ * after it, while M5 (AGX3C) keeps its slot-1 wait unchanged. */
+TEST_F(AGX3PackBinary, MeshAllocateUvbWaitsSlot5OnGen1Mesh)
+{
+   /* 1. G17P: five live coherent loads fill slots 1..5 before allocate_uvb;
+    * pre_wait must retire both slots 1 and 5 before allocate_uvb, and the
+    * immediate post-wait must wait on slots 1 and 5. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->stage = MESA_SHADER_MESH;
+      agx_mov_imm_to(b, agx_register(8, AGX_SIZE_16), 32);
+      agx_mov_imm_to(b, agx_register(10, AGX_SIZE_16), 64);
+      for (unsigned i = 0; i < 5; ++i) {
+         agx_instr *ld = agx_device_load_to(
+            b, agx_register(20 + 2 * i, AGX_SIZE_32),
+            agx_uniform(0, AGX_SIZE_64), agx_immediate(4 * i),
+            AGX_FORMAT_I32, 1, 0, false);
+         ld->coherent = true;
+      }
+      agx_allocate_uvb_m5(b, agx_register(8, AGX_SIZE_16),
+                          agx_register(10, AGX_SIZE_16));
+      agx_index desc = agx_register(12, AGX_SIZE_32);
+      desc.channels_m1 = 1;
+      agx_mov_imm_to(b, agx_register(12, AGX_SIZE_32), 0);
+      agx_mov_imm_to(b, agx_register(14, AGX_SIZE_32), 256);
+      agx_fence_uvb_gen1(b, AGX_MESH_EXPORT_FENCE_INDICES);
+      agx_store_uvb_m5(b, desc, 0);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+      uint8_t alloc[8], post_wait[AGX3_ALU_MAX_LENGTH];
+      uint8_t alloc_len = 0, post_len = 0;
+      ASSERT_TRUE(agx3_mesh_allocate_uvb(AGX_ISA_ENCODING_AGX3B, 8, 10, false,
+                                         alloc, &alloc_len));
+      ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3B, 0,
+                                              1u | 0x10u, post_wait, &post_len));
+      std::vector<uint8_t> seq;
+      seq.insert(seq.end(), post_wait, post_wait + post_len);
+      seq.insert(seq.end(), alloc, alloc + alloc_len);
+      seq.insert(seq.end(), post_wait, post_wait + post_len);
+      EXPECT_NE(std::search(code.begin(), code.end(), seq.begin(), seq.end()),
+                code.end());
+   }
+
+   /* 2. M5 (AGX3C): allocate_uvb keeps its slot-1 post-wait only. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G17S;
+      b->shader->stage = MESA_SHADER_MESH;
+      agx_mov_imm_to(b, agx_register(8, AGX_SIZE_16), 32);
+      agx_mov_imm_to(b, agx_register(10, AGX_SIZE_16), 64);
+      agx_allocate_uvb_m5(b, agx_register(8, AGX_SIZE_16),
+                          agx_register(10, AGX_SIZE_16));
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+      uint8_t alloc[8], post_wait[AGX3_ALU_MAX_LENGTH];
+      uint8_t alloc_len = 0, post_len = 0;
+      ASSERT_TRUE(agx3_mesh_allocate_uvb(AGX_ISA_ENCODING_AGX3C, 8, 10, false,
+                                         alloc, &alloc_len));
+      ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3C, 0,
+                                              1u, post_wait, &post_len));
+      std::vector<uint8_t> seq;
+      seq.insert(seq.end(), alloc, alloc + alloc_len);
+      seq.insert(seq.end(), post_wait, post_wait + post_len);
+      EXPECT_NE(std::search(code.begin(), code.end(), seq.begin(), seq.end()),
+                code.end());
+   }
 }
 
 TEST_F(AGX3PackBinary, MultisampleTileBankCountsPartitionsNotStores)
@@ -22360,6 +22438,43 @@ TEST_F(AGX3PackBinary, M5SameBaseLoadOrderingWaitsInScoreboard)
       ASSERT_EQ(lds.size(), 2u);
       EXPECT_EQ(lds[1].second, 0u);
    }
+
+   /* AGX3B compute tracks same-base non-coherent load ordering too. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_device_load_to(b, agx_register(0, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64),
+                         agx_immediate(4), AGX_FORMAT_I32, 1, 0, false);
+      agx_device_load_to(b, agx_register(2, AGX_SIZE_32),
+                         agx_uniform(0, AGX_SIZE_64),
+                         agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty());
+      std::vector<uint8_t> waits;
+      unsigned off = 0;
+      while (off < code.size()) {
+         const char *display = NULL;
+         int len = agx3b_instr_length(code.data() + off, code.size() - off,
+                                      &display);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3b_table, code.data() + off, (unsigned)len,
+                         AGX3_MN_lddev, f) >= 0) {
+            uint8_t wait = 0;
+            for (unsigned s = 0; s < 8; ++s) {
+               if (f[60 + s])
+                  wait |= (uint8_t)(1u << s);
+            }
+            waits.push_back(wait);
+         }
+         off += (unsigned)len;
+      }
+      ASSERT_EQ(waits.size(), 2u);
+      EXPECT_NE(waits[1], 0u);
+   }
 }
 
 TEST_F(AGX3PackBinary, WaitCarrierProtectsInflightR0AcrossEncodings)
@@ -22522,10 +22637,11 @@ TEST_F(AGX3PackBinary, AGX3CCompactMaskedTextureDestinations)
       EXPECT_TRUE(pack(b, false).empty());
    }
 
-   /* AGX3B must still refuse compact destinations. */
+   /* G18G must still refuse compact destinations. */
    {
-      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
-      key.dev.chip = AGX_CHIP_G17P;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
       b->shader->stage = MESA_SHADER_COMPUTE;
       b->shader->max_reg = 63;
       agx_index dest = agx_register(16, AGX_SIZE_32);
@@ -22537,6 +22653,76 @@ TEST_F(AGX3PackBinary, AGX3CCompactMaskedTextureDestinations)
          agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
          false, false, false, AGX_GATHER_NONE, false);
       I->mask = 0x1;
+      agx_stop(b);
+      EXPECT_TRUE(pack(b, false).empty());
+   }
+}
+
+TEST_F(AGX3PackBinary, AGX3BCompactMaskedTextureDestinations)
+{
+   /* AGX3B allows 1..3-channel 32-bit destinations on masked texture_sample,
+    * texture_load, and image_load when channels == popcount(mask). */
+   const unsigned masks[] = {0x1, 0x2, 0x8, 0x5, 0xa, 0x7, 0xe};
+   for (mesa_shader_stage stage : {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
+      for (unsigned mask : masks) {
+         const unsigned chans = util_bitcount(mask);
+         for (enum agx_opcode op : {AGX_OPCODE_TEXTURE_SAMPLE,
+                                    AGX_OPCODE_TEXTURE_LOAD,
+                                    AGX_OPCODE_IMAGE_LOAD}) {
+            agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+            key.dev.chip = AGX_CHIP_G17P;
+            b->shader->stage = stage;
+            b->shader->max_reg = 63;
+
+            agx_index dest = agx_register(16, AGX_SIZE_32);
+            dest.channels_m1 = chans - 1;
+            agx_index coord = agx_register(0, AGX_SIZE_32);
+            coord.channels_m1 = 1;
+            if (op == AGX_OPCODE_TEXTURE_SAMPLE) {
+               auto *I = agx_texture_sample_to(
+                  b, dest, coord, agx_immediate(0), agx_immediate(0),
+                  agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+                  AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE,
+                  false);
+               I->mask = mask;
+            } else if (op == AGX_OPCODE_TEXTURE_LOAD) {
+               auto *I = agx_texture_load_to(
+                  b, dest, coord, agx_immediate(0), agx_immediate(0),
+                  agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+                  AGX_LOD_MODE_LOD_MIN, 0, false, false);
+               I->mask = mask;
+            } else {
+               auto *I = agx_image_load_to(
+                  b, dest, coord, agx_immediate(0), agx_immediate(0),
+                  agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+                  AGX_LOD_MODE_LOD_MIN, 0, false, false, false);
+               I->mask = mask;
+            }
+            agx_stop(b);
+
+            const auto code = pack(b);
+            EXPECT_FALSE(code.empty()) << "stage=" << stage << " op=" << op
+                                       << " mask=" << mask
+                                       << " err=" << agx3_last_pack_refusal();
+         }
+      }
+   }
+
+   /* Mismatched channel count vs popcount(mask) must be refused on AGX3B. */
+   {
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->max_reg = 63;
+      agx_index dest = agx_register(16, AGX_SIZE_32);
+      dest.channels_m1 = 0; /* 1 channel */
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      auto *I = agx_texture_sample_to(
+         b, dest, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0,
+         false, false, false, AGX_GATHER_NONE, false);
+      I->mask = 0x3; /* 2 bits */
       agx_stop(b);
       EXPECT_TRUE(pack(b, false).empty());
    }

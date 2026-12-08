@@ -159,6 +159,25 @@ libagx_patch_vdm_indirect_count(
                                         max_draw_count, link_w0, link_w1);
 }
 
+/*
+ * G17P indirect mesh draws: launches 1..9 are recorded inline after launch 0
+ * for grids exceeding one hardware launch (> 524,287 workgroups or Y > 65,535).
+ * When the runtime indirect grid fits in launch 0 or the draw is disabled or
+ * empty, patch launch 1's first 8 bytes with a non-returning VDM_STREAM_LINK
+ * jumping past launch 9; otherwise restore launch 1's original 8 bytes so
+ * reusable command buffers stay exact across changing indirect grids.
+ */
+KERNEL(64)
+libagx_g17p_patch_mesh_skip(constant struct libagx_g17p_mesh_skip_job *jobs,
+                            uint32_t count)
+{
+   const uint32_t idx = cl_global_id.x;
+   if (idx >= count)
+      return;
+
+   libagx_g17p_patch_mesh_skip_one(jobs + idx);
+}
+
 /* VK_EXT_transform_feedback exposes the byte count written by streamout as a
  * draw source.  Generate the complete VkDrawIndirectCommand on the GPU so a
  * producer earlier in this command buffer never needs CPU readback. */

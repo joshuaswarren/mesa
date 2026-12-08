@@ -295,6 +295,9 @@ agx_create_query(struct pipe_context *ctx, unsigned query_type, unsigned index)
    if (!is_occlusion(query))
       ptr[1] = query_type == PIPE_QUERY_TIME_ELAPSED ? UINT64_MAX : 0;
 
+   if (query_type == PIPE_QUERY_TIMESTAMP)
+      agx->uses_timestamp_queries = true;
+
    return (struct pipe_query *)query;
 }
 
@@ -583,11 +586,17 @@ agx_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
       return true;
    case PIPE_QUERY_TIMESTAMP: {
       ctx->dirty |= AGX_DIRTY_QUERY;
+      ctx->uses_timestamp_queries = true;
       /* Sync any prior unretired writers/readers of this query before
        * overwriting the CPU timestamp and attaching current batches (matching
        * agx_begin_query()). */
       sync_query_writers(ctx, query, "Timestamp query overwritten");
       sync_query_readers(ctx, query, "Timestamp query overwritten");
+
+      /* Retire any already-completed batches before sampling the current GPU
+       * clock so we only attach to still-in-flight submitted batches. */
+      while (agx_cleanup_batches(ctx) >= 0)
+         ;
 
       /* Timestamp logically written now, set up batches to MAX their finish
        * time in. If there are no batches, it's just the current time stamp.
@@ -753,18 +762,37 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
           * Fold its timestamps locally while holding query_lock so the slot
           * cannot be retired and reused underneath us.
           */
-         if (is_timer(query) && ctx->timestamps) {
-            struct agx_timestamps *ts_map = agx_bo_map(ctx->timestamps);
-            if (ts_map) {
-               struct agx_timestamps *ts = ts_map + i;
-               if (ctx->batches.query_state[i].has_cdm) {
+         if (is_timer(query)) {
+            struct agx_timestamps *ts_map =
+               ctx->timestamps ? agx_bo_map(ctx->timestamps) : NULL;
+            struct agx_timestamps *ts = ts_map ? ts_map + i : NULL;
+            bool missing_end_ts = false;
+
+            if (ctx->batches.query_state[i].has_cdm) {
+               if (ts && ctx->batches.query_state[i].has_cdm_end_ts) {
                   extra_begin_ts = MIN2(extra_begin_ts, ts->comp_start);
                   extra_end_ts = MAX2(extra_end_ts, ts->comp_end);
+               } else {
+                  missing_end_ts = true;
                }
-               if (ctx->batches.query_state[i].has_vdm) {
+            }
+            if (ctx->batches.query_state[i].has_vdm) {
+               if (ts && ctx->batches.query_state[i].has_vdm_end_ts) {
                   extra_begin_ts = MIN2(extra_begin_ts, ts->vtx_start);
                   extra_end_ts = MAX2(extra_end_ts, ts->frag_end);
+               } else {
+                  missing_end_ts = true;
                }
+            }
+            if (missing_end_ts) {
+               if (!ctx->batches.query_state[i].has_fallback_end_ts) {
+                  ctx->batches.query_state[i].fallback_end_ts =
+                     agx_get_gpu_timestamp(dev);
+                  ctx->batches.query_state[i].has_fallback_end_ts = true;
+               }
+               extra_end_ts =
+                  MAX2(extra_end_ts,
+                       ctx->batches.query_state[i].fallback_end_ts);
             }
          }
       }
@@ -1009,10 +1037,44 @@ agx_add_query_reader_to_batch(struct agx_batch *batch, struct agx_query *query)
 void
 agx_batch_add_timestamp_query(struct agx_batch *batch, struct agx_query *q)
 {
-   if (q) {
+   if (q && q->bo) {
       agx_add_query_to_batch(batch, q);
-      util_dynarray_append(&batch->timestamps, q->ptr);
+      struct agx_batch_timestamp entry = {
+         .cpu = q->ptr.cpu,
+         .bo = q->bo,
+      };
+      agx_bo_reference(q->bo);
+      util_dynarray_append(&batch->timestamps, entry);
    }
+}
+
+void
+agx_batch_add_submitted_timestamp_query(struct agx_batch *batch,
+                                        struct agx_query *q)
+{
+   if (!q || !q->bo)
+      return;
+
+   struct agx_context *ctx = batch->ctx;
+   unsigned idx = agx_batch_idx(batch);
+
+   /* Attach to an already-submitted batch without mutating its submitted BO
+    * list. Holding a reference on q->bo inside batch->timestamps keeps
+    * q->ptr.cpu valid until retirement even if the app destroys the query. */
+   simple_mtx_lock(&ctx->query_lock);
+   if (ctx->batches.query_state[idx].submitted &&
+       !ctx->batches.query_state[idx].quarantined &&
+       ctx->batches.query_state[idx].generation ==
+          ctx->batches.generation[idx]) {
+      struct agx_batch_timestamp entry = {
+         .cpu = q->ptr.cpu,
+         .bo = q->bo,
+      };
+      agx_bo_reference(q->bo);
+      util_dynarray_append(&batch->timestamps, entry);
+      q->writer_generation[idx] = ctx->batches.generation[idx];
+   }
+   simple_mtx_unlock(&ctx->query_lock);
 }
 
 uint16_t
@@ -1035,17 +1097,27 @@ agx_get_query_address(struct agx_batch *batch, struct agx_query *query)
 
 void
 agx_finish_batch_queries(struct agx_batch *batch, uint64_t begin_ts,
-                         uint64_t end_ts)
+                         uint64_t end_ts, bool missing_end_ts)
 {
    struct agx_context *ctx = batch->ctx;
+   struct agx_device *dev = agx_device(ctx->base.screen);
    unsigned idx = agx_batch_idx(batch);
 
    simple_mtx_lock(&ctx->query_lock);
 
+   if (missing_end_ts) {
+      if (!ctx->batches.query_state[idx].has_fallback_end_ts) {
+         ctx->batches.query_state[idx].fallback_end_ts =
+            agx_get_gpu_timestamp(dev);
+         ctx->batches.query_state[idx].has_fallback_end_ts = true;
+      }
+      end_ts = MAX2(end_ts, ctx->batches.query_state[idx].fallback_end_ts);
+   }
+
    /* Write out timestamps before advancing the batch generation so app-thread
     * readers observing the incremented generation see the final values.
     */
-   util_dynarray_foreach(&batch->timestamps, struct agx_ptr, it) {
+   util_dynarray_foreach(&batch->timestamps, struct agx_batch_timestamp, it) {
       uint64_t *ptr = it->cpu;
 
       ptr[0] = MAX2(ptr[0], end_ts);
@@ -1057,10 +1129,14 @@ agx_finish_batch_queries(struct agx_batch *batch, uint64_t begin_ts,
     */
    ctx->batches.generation[idx]++;
    ctx->batches.query_state[idx].generation = ctx->batches.generation[idx];
+   ctx->batches.query_state[idx].fallback_end_ts = 0;
    ctx->batches.query_state[idx].submitted = false;
    ctx->batches.query_state[idx].quarantined = false;
    ctx->batches.query_state[idx].has_cdm = false;
    ctx->batches.query_state[idx].has_vdm = false;
+   ctx->batches.query_state[idx].has_cdm_end_ts = false;
+   ctx->batches.query_state[idx].has_vdm_end_ts = false;
+   ctx->batches.query_state[idx].has_fallback_end_ts = false;
 
    simple_mtx_unlock(&ctx->query_lock);
 }

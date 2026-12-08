@@ -1,6 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  */
+#include "agx3_compute_program.h"
 #include "agx_builder.h"
 
 static bool
@@ -209,6 +210,9 @@ cprog_canonical_inputs(const struct agx_shader_info *info,
           canonical->count && canonical->count == info->agx3_preamble_inputs.count &&
           canonical->storage_bytes == info->agx3_preamble_inputs.storage_bytes;
 }
+
+static_assert(AGX3_CPROG_FS_STATIC_SPILL_MAX_B <= AGX3_G17P_MAX_SPILL_B,
+              "FS cprog static spill ceiling must fit G17P graphics scratch");
 
 static unsigned
 cprog_static_spill_limit(mesa_shader_stage stage)
