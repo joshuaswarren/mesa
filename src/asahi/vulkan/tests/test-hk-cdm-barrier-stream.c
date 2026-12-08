@@ -1290,12 +1290,13 @@ test_g18g_merge_control_streams_preserves_barrier_splits(void)
 
 
 static void
-test_g17p_flush_pending_indirect(void)
+test_hal200_flush_pending_indirect_for_chip(enum agx_chip chip, unsigned arch)
 {
+   assert(hk_agx3_can_batch_indirect_compute(chip));
    struct agx3_cdm_direct_template_sources sources;
    assert(agx3_cdm_direct_template_sources_compute(true, false, false, &sources));
    const struct agx3_g17p_native_compute_program_desc desc = {
-      .chip = AGX_CHIP_G17P,
+      .chip = chip,
       .program_va = UINT64_C(0x100000b0000),
       .shader_va = UINT64_C(0x10000000100),
       .launch_sources = sources,
@@ -1307,7 +1308,7 @@ test_g17p_flush_pending_indirect(void)
     *    (24 + 24 + 28 = 76 bytes) and leave weak_barrier_end / app_dispatch_end
     *    pointing to the final launch's weak barrier. */
    struct fixture f;
-   fixture_init(&f, AGX_CHIP_G17P, 17, 0);
+   fixture_init(&f, chip, arch, 0);
    f.cs.current = f.stream;
    f.cs.pending_indirect = UTIL_DYNARRAY_INIT;
    for (unsigned i = 0; i < 3; ++i) {
@@ -1330,7 +1331,7 @@ test_g17p_flush_pending_indirect(void)
 
    /* 2. A non-overlap launch in the middle suppresses barrier elision on both
     *    adjacent boundaries (28 + 28 + 28 = 84 bytes). */
-   fixture_init(&f, AGX_CHIP_G17P, 17, 0);
+   fixture_init(&f, chip, arch, 0);
    f.cs.current = f.stream;
    f.cs.pending_indirect = UTIL_DYNARRAY_INIT;
    const bool flags[3] = {true, false, true};
@@ -1353,7 +1354,7 @@ test_g17p_flush_pending_indirect(void)
 
    /* 3. A pipeline barrier flushes pending indirect launches before recording
     *    its barrier flush on the final launch's weak barrier. */
-   fixture_init(&f, AGX_CHIP_G17P, 17, 0);
+   fixture_init(&f, chip, arch, 0);
    f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
    list_inithead(&f.cmd.control_streams);
    f.dev.dev.params.num_clusters_total = 4;
@@ -1390,10 +1391,18 @@ test_g17p_flush_pending_indirect(void)
 }
 
 static void
+test_g17p_flush_pending_indirect(void)
+{
+   test_hal200_flush_pending_indirect_for_chip(AGX_CHIP_G17P, 17);
+   test_hal200_flush_pending_indirect_for_chip(AGX_CHIP_G16G, 16);
+}
+
+static void
 test_g15s_flush_pending_indirect(void)
 {
    assert(hk_agx3_can_batch_indirect_compute(AGX_CHIP_G17P));
    assert(hk_agx3_can_batch_indirect_compute(AGX_CHIP_G15S));
+   assert(hk_agx3_can_batch_indirect_compute(AGX_CHIP_G16G));
    assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G13G));
    assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G14X));
    assert(!hk_agx3_can_batch_indirect_compute(AGX_CHIP_G15G));
