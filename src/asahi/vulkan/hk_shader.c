@@ -9691,7 +9691,7 @@ hk_lazy_min_lod_enabled(struct hk_device *dev, const nir_shader *nir,
    struct hk_instance *instance =
       hk_physical_device_instance(hk_device_physical(dev));
    if (!hk_lazy_border_min_lod_supported(dev->dev.chip) ||
-       !instance->drirc.misc.image_view_min_lod ||
+       !hk_image_view_min_lod_supported(instance, dev->dev.chip) ||
        !(features & HK_FEAT_IMAGE_VIEW_MIN_LOD) ||
        nir->info.internal)
       return false;
@@ -10577,7 +10577,8 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    struct hk_instance *instance = hk_physical_device_instance(
       (struct hk_physical_device *)dev->vk.physical);
 
-   if (!defer_min_lod && instance->drirc.misc.image_view_min_lod &&
+   if (!defer_min_lod &&
+       hk_image_view_min_lod_supported(instance, dev->dev.chip) &&
        (features & HK_FEAT_IMAGE_VIEW_MIN_LOD)) {
       NIR_PASS(lowered_complex, nir, hk_nir_lower_image_view_min_lod);
    }

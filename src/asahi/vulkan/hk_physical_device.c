@@ -334,7 +334,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_image_drm_format_modifier = true,
       .EXT_image_robustness = true,
       .EXT_image_sliced_view_of_3d = true,
-      .EXT_image_view_min_lod = instance->drirc.misc.image_view_min_lod,
+      .EXT_image_view_min_lod =
+         hk_image_view_min_lod_supported(instance, dev->chip),
       .EXT_index_type_uint8 = true,
       .EXT_inline_uniform_block = true,
       .EXT_legacy_vertex_attributes = true,
@@ -895,7 +896,7 @@ hk_get_device_features(
 #endif
 
       /* VK_EXT_image_view_min_lod */
-      .minLod = instance->drirc.misc.image_view_min_lod,
+      .minLod = hk_image_view_min_lod_supported(instance, dev->chip),
 
       /* VK_EXT_legacy_vertex_attributes */
       .legacyVertexAttributes = true,
@@ -1161,6 +1162,20 @@ hk_supported_shader_stages(const struct vk_features *features)
       stages |= HK_RAY_TRACING_STAGES;
 
    return stages;
+}
+
+/* VK_EXT_image_view_min_lod is emulated, at the cost of every texture
+ * operation of a shader that has the emulation. Native AGX3 and M5 keep it
+ * out of every shader until the process creates a view that needs it
+ * (hk_lazy_min_lod_enabled()), so they always offer the extension. AGX2
+ * compiles it in up front where sampled descriptors can change after
+ * recording, so there it stays behind the hk_image_view_min_lod option. */
+bool
+hk_image_view_min_lod_supported(const struct hk_instance *instance,
+                                enum agx_chip chip)
+{
+   return instance->drirc.misc.image_view_min_lod ||
+          agx_chip_native_or_m5(chip);
 }
 
 static uint64_t

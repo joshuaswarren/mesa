@@ -147,6 +147,9 @@ void hk_cache_identity(const uint8_t build_sha[32],
 void hk_border_emulation_recall(struct hk_physical_device *pdev);
 void hk_border_emulation_remember(struct hk_physical_device *pdev);
 void hk_min_lod_emulation_recall(struct hk_physical_device *pdev);
+struct hk_instance;
+bool hk_image_view_min_lod_supported(const struct hk_instance *instance,
+                                     enum agx_chip chip);
 void hk_min_lod_emulation_remember(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_recall(struct hk_physical_device *pdev);
 void hk_sparse_bda_residency_remember(struct hk_physical_device *pdev);
