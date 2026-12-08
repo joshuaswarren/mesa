@@ -162,7 +162,11 @@ nouveau_zink_predicate(int fd, const char *driver)
    bool prefer_zink = false;
    bool require_zink = false;
 
-   /* Enable Zink by default on Turing and later GPUs
+   /* Enable Zink by default on discrete Pascal and on Turing and later GPUs.
+    *
+    * On Pascal, Zink on NVK passes more of the GLES CTS than the nvc0 driver
+    * and is faster in every glmark2 scene measured on a GP104, so prefer it
+    * there too.  GP10B (Tegra) and older GPUs keep nvc0.
     *
     * We only use Zink if if the kernel supports VMA_TILEMODE, which is needed
     * for DRM format modifiers.  This also doubles as a check for a new enough
@@ -174,7 +178,8 @@ nouveau_zink_predicate(int fd, const char *driver)
       r.param = NOUVEAU_GETPARAM_CHIPSET_ID;
       r.value = 0;
       ret = drmCommandWriteRead(fd, DRM_NOUVEAU_GETPARAM, &r, sizeof(r));
-      if (ret == 0 && r.value >= 0x160) {
+      if (ret == 0 && (r.value >= 0x160 ||
+                       (r.value >= 0x130 && r.value <= 0x138))) {
          prefer_zink = true;
       }
       /* Nouveau GL isn't enabled on anything after Ada */
