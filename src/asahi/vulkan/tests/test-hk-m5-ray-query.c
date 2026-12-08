@@ -667,7 +667,7 @@ check_candidate_elision(const struct hk_m5_rt_hw_config *hw, unsigned which)
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
              nir_src_num_components(intr->src[0]) == 4) {
-            nir_scalar f = nir_get_scalar(intr->src[0].ssa, 2);
+            nir_scalar f = nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_FLAGS_B / 4);
             f = nir_scalar_chase_movs(f);
             if (nir_scalar_is_const(f) && nir_scalar_as_uint(f) == 0x280)
                ++culled;
@@ -763,7 +763,8 @@ check_direction_and_aabb_specialization(const struct hk_m5_rt_hw_config *hw,
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
                 nir_src_num_components(intr->src[0]) == 4) {
-               nir_scalar f = nir_scalar_chase_movs(nir_get_scalar(intr->src[0].ssa, 2));
+               nir_scalar f = nir_scalar_chase_movs(
+                  nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_FLAGS_B / 4));
                if (nir_scalar_is_const(f) && nir_scalar_as_uint(f) == 0x200u)
                   saw_skip_aabb_only = true;
             }
@@ -815,7 +816,8 @@ check_aabb_side_effect(const struct hk_m5_rt_hw_config *hw)
          if (intr->intrinsic != nir_intrinsic_store_scs_indexed_agx ||
              nir_src_num_components(intr->src[0]) != 4)
             continue;
-         nir_scalar f = nir_scalar_chase_movs(nir_get_scalar(intr->src[0].ssa, 2));
+         nir_scalar f = nir_scalar_chase_movs(
+            nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_FLAGS_B / 4));
          CHECK(!nir_scalar_is_const(f) || !(nir_scalar_as_uint(f) & 0x200u));
          ++headers;
       }
@@ -980,7 +982,8 @@ check_coalesced_per_site(const struct hk_m5_rt_hw_config *hw)
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
              nir_src_num_components(intr->src[0]) == 4) {
-            nir_scalar f = nir_scalar_chase_movs(nir_get_scalar(intr->src[0].ssa, 2));
+            nir_scalar f = nir_scalar_chase_movs(
+               nir_get_scalar(intr->src[0].ssa, HK_M5_RT_S10_FLAGS_B / 4));
             if (nir_scalar_is_const(f)) {
                if (nir_scalar_as_uint(f) == 0x200u)
                   ++saw_tri_only_hdr;
@@ -1055,9 +1058,10 @@ check_workgroup_clique_fallback(const struct hk_m5_rt_hw_config *hw)
    return check_workgroup_clique_fallback_case(hw, max_threads, 1, 1, false, true) &&
           check_workgroup_clique_fallback_case(hw, hw->cliques, 32, 1, false, true) &&
           check_workgroup_clique_fallback_case(hw, max_threads + 1, 1, 1, false, false) &&
-          check_workgroup_clique_fallback_case(hw, 28, 32, 1, false, false) &&
-          check_workgroup_clique_fallback_case(hw, 1024, 1, 1, false, false) &&
-          check_workgroup_clique_fallback_case(hw, 32, 32, 1, false, false) &&
+          check_workgroup_clique_fallback_case(hw, hw->cliques + 1, 32, 1, false, false) &&
+          check_workgroup_clique_fallback_case(hw, 28, 32, 1, false, 28u <= hw->cliques) &&
+          check_workgroup_clique_fallback_case(hw, 1024, 1, 1, false, 1024u <= max_threads) &&
+          check_workgroup_clique_fallback_case(hw, 32, 32, 1, false, 32u <= hw->cliques) &&
           check_workgroup_clique_fallback_case(hw, 32, 1, 1, true, false) &&
           check_workgroup_clique_fallback_case(hw, 0, 0, 0, false, false);
 }
