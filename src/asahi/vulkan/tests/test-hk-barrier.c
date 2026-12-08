@@ -1019,6 +1019,82 @@ check_pure_ssbo_null_arrays(void)
          hk_dependency_is_pure_compute_ssbo(&dep), 0);
 }
 
+static void
+test_compute_stream_ssbo(void)
+{
+   const VkPipelineStageFlags2 cs = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 cs_gfx =
+      cs | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = cs,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   check("compute_stream_ssbo: compute-only SSBO barrier admitted",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.srcStageMask = cs_gfx;
+   mb.dstStageMask = cs_gfx;
+   mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   mb.dstAccessMask =
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   check("compute_stream_ssbo: compute + graphics shader stages admitted",
+         hk_dependency_is_compute_stream_ssbo(&dep), 1);
+
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+   check("compute_stream_ssbo: broad SHADER_READ rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   mb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   check("compute_stream_ssbo: broad SHADER_WRITE rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+   mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+   mb.dstAccessMask = VK_ACCESS_2_UNIFORM_READ_BIT;
+   check("compute_stream_ssbo: UNIFORM_READ rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+   check("compute_stream_ssbo: SHADER_SAMPLED_READ rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   mb.dstStageMask = cs | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   check("compute_stream_ssbo: TRANSFER stage rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   check("compute_stream_ssbo: ALL_COMMANDS stage rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   check("compute_stream_ssbo: missing COMPUTE_SHADER rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = cs,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = cs,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   mb.dstStageMask = cs;
+   dep.imageMemoryBarrierCount = 1;
+   dep.pImageMemoryBarriers = &ib;
+   check("compute_stream_ssbo: image barrier present rejected",
+         hk_dependency_is_compute_stream_ssbo(&dep), 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1052,6 +1128,7 @@ main(int argc, char **argv)
    test_resources_and_fallbacks();
    test_local_read();
    test_pure_compute_ssbo();
+   test_compute_stream_ssbo();
    check_reason_name_oob();
    check_external_access();
    check_external_queue_family();

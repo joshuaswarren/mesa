@@ -2163,7 +2163,18 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool no_cache_flush =
       agx_chip_is_agx3_single_die(dev->dev.chip) &&
       !hk_dependency_needs_cache_flush(cmd, pDependencyInfo);
-   const bool weak_only = HK_PERF(dev, WEAKBARRIER) || no_cache_flush;
+   const bool gfx_open = cmd->current_cs.gfx ||
+                         cmd->current_cs.pre_gfx ||
+                         cmd->current_cs.post_gfx;
+   const bool pure_ssbo_weak =
+      dev->dev.chip == AGX_CHIP_G17P &&
+      !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
+      !cmd->state.as_build_recording && (!cs || !cs->as_build) &&
+      !cmd->state.cs.cdm_stream_has_images &&
+      !hk_sync_xfer_pending(&cmd->sync) &&
+      hk_dependency_is_compute_stream_ssbo(pDependencyInfo);
+   const bool weak_only =
+      HK_PERF(dev, WEAKBARRIER) || no_cache_flush || pure_ssbo_weak;
    const bool xfer_forgets_to_gfx =
       (src_kinds & HK_SYNC_XFER) &&
       (dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG)) &&
@@ -2172,6 +2183,8 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       no_cache_flush
          ? ((src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) && dst_kinds &&
             !xfer_forgets_to_gfx)
+      : pure_ssbo_weak
+         ? ((src_kinds & HK_SYNC_COMPUTE) && (dst_kinds & HK_SYNC_COMPUTE))
          : (src_kinds && !(src_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
             dst_kinds && !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
             !hk_sync_xfer_pending(&cmd->sync));
@@ -2183,12 +2196,19 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                                         no_cache_flush ? false : alias_scope))) {
       /* Keep the preceding launch's weak ordering record in place (do not let
        * the next application dispatch elide it) and skip the flags-5 cache
-       * flush when the barrier is execution-only/WAR or when testing
-       * ordering-only compute barriers. Pure execution/WAR barriers have no
-       * write availability or read visibility accesses even under VA aliasing,
-       * so they need neither memory scope now nor a later alias patch site. */
+       * flush when the barrier is execution-only/WAR, a pure compute-stream
+       * SSBO barrier (on single-die AGX3 with no prior image accesses and no
+       * VA aliasing), or when testing ordering-only compute barriers. Pure
+       * execution/WAR barriers have no write availability or read visibility
+       * accesses even under VA aliasing, so they need neither memory scope now
+       * nor a later alias patch site. */
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
+      if (pure_ssbo_weak && !no_cache_flush && !HK_PERF(dev, WEAKBARRIER) &&
+          cs->current == cs->weak_barrier_end) {
+         cs->pending_ssbo_barrier_end = cs->current;
+         cs->pending_ssbo_image_flush = true;
+      }
       if (!no_cache_flush)
          hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && agx_cdm_ordering_memory_scope(&dev->dev) &&

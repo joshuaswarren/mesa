@@ -412,3 +412,63 @@ hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep)
 
    return true;
 }
+
+bool
+hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
+{
+   if (!dep || dep->pNext != NULL || dep->dependencyFlags != 0 ||
+       dep->imageMemoryBarrierCount != 0)
+      return false;
+
+   if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0)
+      return false;
+
+   if ((dep->memoryBarrierCount && !dep->pMemoryBarriers) ||
+       (dep->bufferMemoryBarrierCount && !dep->pBufferMemoryBarriers))
+      return false;
+
+   const VkPipelineStageFlags2 compute_stage =
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 allowed_stages =
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+   const VkAccessFlags2 allowed_access =
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          !(b->srcStageMask & compute_stage) ||
+          !(b->dstStageMask & compute_stage) ||
+          (b->srcStageMask & ~allowed_stages) != 0 ||
+          (b->dstStageMask & ~allowed_stages) != 0 ||
+          (b->srcAccessMask & ~allowed_access) != 0 ||
+          (b->dstAccessMask & ~allowed_access) != 0)
+         return false;
+   }
+
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+          !(b->srcStageMask & compute_stage) ||
+          !(b->dstStageMask & compute_stage) ||
+          (b->srcStageMask & ~allowed_stages) != 0 ||
+          (b->dstStageMask & ~allowed_stages) != 0 ||
+          (b->srcAccessMask & ~allowed_access) != 0 ||
+          (b->dstAccessMask & ~allowed_access) != 0)
+         return false;
+   }
+
+   return true;
+}

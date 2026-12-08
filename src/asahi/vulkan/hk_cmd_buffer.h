@@ -2106,6 +2106,17 @@ struct hk_cs {
     * emitting two adjacent barriers. */
    void *weak_barrier_end;
 
+   /* AGX3 CDM: weak_barrier_end kept in place for a pure compute SSBO barrier.
+    * Upgraded in place to a strong flush if the immediately following launch
+    * accesses images, textures, samplers, indirect args, or meta shaders. */
+   void *pending_ssbo_barrier_end;
+
+   /* AGX3 CDM: sticky deferred visibility obligation from a narrowed pure SSBO
+    * barrier. Retained across unrelated SSBO-only dispatches so a later
+    * storage-texel/image, indirect, or meta consumer in the same stream (or
+    * stream close) still emits a strong flush. */
+   bool pending_ssbo_image_flush;
+
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
     * flushes hk_cdm_visibility_flush() asks for, and on M5 also the driver's
@@ -2845,6 +2856,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
                                                      : NULL;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
+      a->pending_ssbo_barrier_end = NULL;
+      a->pending_ssbo_image_flush = false;
    } else {
       void *link_end =
          hk_cmd_buffer_emit_cs_jump(a->cmd, a->current, b->addr, false);
@@ -2859,6 +2872,8 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->alias_pin = b->alias_pin;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
+      a->pending_ssbo_barrier_end = NULL;
+      a->pending_ssbo_image_flush = false;
    }
 
    a->alias_sites += b->alias_sites;
@@ -3653,6 +3668,13 @@ bool hk_cmd_alias_scope(struct hk_cmd_buffer *cmd);
  * the stream's last record as a patch site, or, without such a record,
  * flushes with memory scope now. */
 void hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+
+/* Before emitting an AGX3 compute dispatch: if a prior pure-SSBO barrier
+ * deferred its visibility flush and this dispatch uses images/texels/indirect/
+ * meta, emit the strong flush now; otherwise retain the sticky obligation
+ * across unrelated SSBO-only dispatches until a strong flush or stream close. */
+void hk_agx3_prepare_cdm_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                  bool uses_images);
 
 /* Writes the command buffer's patch sites, once. Callers ensure no reset
  * runs concurrently; two writers write the same words. */
