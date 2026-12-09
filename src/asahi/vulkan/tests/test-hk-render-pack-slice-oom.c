@@ -5,8 +5,9 @@
  * Verify that hk_render_pack_runs() falls back to the original command buffers
  * without modifying stream links when building a prefix, middle, inter-run
  * suffix, or trailing suffix slice fails to grow slice->sync_pass_records,
- * and that a member's lone timestamp takes the packet's stamp slot, with no
- * overflow carrier.
+ * and where the members' timestamps land: a stamp that overflows the
+ * packet's stamp slots is carried only on chips that complete a barrier-only
+ * compute command, and a lone stamp always takes the packet's slot.
  */
 
 #undef NDEBUG
@@ -483,6 +484,25 @@ pack_stamped_pair(struct hk_device *dev, bool stamp0, bool stamp1,
    return l;
 }
 
+/* Both command buffers end their render with a fragment-end stamp. The
+ * packet has one fragment-end slot, so the second stamp overflows onto
+ * queue->ts_carrier_bo, a compute command that holds only a barrier: only a
+ * chip with AGX_RECORD_CDM_BARRIER_ONLY_COMMAND completes it, and G15S
+ * fail-stops on it (mesa#2233). Elsewhere the run stops at the second command
+ * buffer, which keeps its own render and stamp. */
+static void
+test_overflow_stamp_carrier(struct hk_device *dev)
+{
+   const struct stamp_landing l = pack_stamped_pair(dev, true, true, true);
+   if (agx_chip_has_record(dev->dev.chip,
+                           AGX_RECORD_CDM_BARRIER_ONLY_COMMAND)) {
+      assert(l.packed && l.packets == 1 && l.cb0_linked);
+      assert(l.on_render == 1u && l.carried == 2u && l.carriers == 1);
+   } else {
+      assert(!l.cb0_linked && l.carriers == 0 && l.carried == 0);
+   }
+}
+
 /* Only the first command buffer has a stamp: it takes the packet's slot on
  * every chip, with no carrier. The packet render starts as a copy of the
  * first member's stream (hk_render_pack_init()); had it kept that member's
@@ -523,6 +543,7 @@ main(void)
       test_middle_slice_oom(&dev);
       test_inter_run_suffix_slice_oom(&dev);
       test_trailing_suffix_slice_oom(&dev);
+      test_overflow_stamp_carrier(&dev);
       test_first_member_stamp_has_slot(&dev);
       test_last_member_stamp_has_slot(&dev);
    }

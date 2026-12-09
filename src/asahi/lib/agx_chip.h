@@ -186,11 +186,15 @@ enum agx_chip_record {
    AGX_RECORD_CDM_STANDALONE_FLUSH = 1 << 25,
    /* A compute command whose whole stream is the plain strong barrier
     * (flags 5, 0x60001560) and the terminator, with no launch: the bare
-    * timestamp carrier of stamp_carrier_launch_cs(). Hardware results on
-    * G17P (J616C, mesa#2119). On G15S that command never completes: the
-    * compute pipe makes no completion-stamp progress and the kernel
-    * fail-stops the GPU (mesa#2233). The other native chips have no result
-    * with it, so their carriers keep a launch. */
+    * timestamp carrier of stamp_carrier_launch_cs(), and queue->ts_carrier_bo,
+    * which carries unordered start stamps and the render packer's overflow
+    * stamps. Hardware results on G17P (J616C, mesa#2119) and on the M5
+    * parts, whose unordered start stamps have always used ts_carrier_bo. On
+    * G15S that command never completes: the compute pipe makes no
+    * completion-stamp progress and the kernel fail-stops the GPU
+    * (mesa#2233). The other native chips have no result with it, so their
+    * carriers keep a launch and the render packer gives them no overflow
+    * stamps. */
    AGX_RECORD_CDM_BARRIER_ONLY_COMMAND = 1 << 26,
 };
 
@@ -213,7 +217,8 @@ enum agx_chip_record {
 #define AGX_RECORDS_M5                                                         \
    (AGX_RECORDS_G15_G17 | AGX_RECORD_PPP_HAL300_DEPTH_STENCIL |                \
     AGX_RECORD_PPP_HAL300_DEPTH_BIAS_SCISSOR |                                 \
-    AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY | AGX_RECORD_CDM_SECONDARY_BARRIER)
+    AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY | AGX_RECORD_CDM_SECONDARY_BARRIER |   \
+    AGX_RECORD_CDM_BARRIER_ONLY_COMMAND)
 
 /* G18G has the records its J873 native captures contain plus the direct 8-byte
  * HAL300 VDM stream link verified on J873g hardware. The tessellate codec
