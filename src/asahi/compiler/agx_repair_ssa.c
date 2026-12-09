@@ -249,13 +249,28 @@ seal_loop_headers(struct repair_ctx *ctx, struct agx_block *exit)
    }
 }
 
+/* What a value stands for once the trivial phis removed so far are gone. */
+static agx_index
+resolve_trivial_phis(const agx_index *remap, agx_index x)
+{
+   while (!agx_is_null(remap[x.value]))
+      x = remap[x.value];
+   return x;
+}
+
 static void
 agx_opt_trivial_phi(agx_context *ctx)
 {
    agx_index *remap = calloc(ctx->alloc, sizeof(*remap));
+   bool removed = false;
+
+   /* Removing a trivial phi never makes another phi non-trivial, so resolve
+    * the removed ones as they go and sweep the phis until none is removed,
+    * then rewrite the program's sources once. Rewriting them after every
+    * sweep made a chain of trivial phis cost a pass over the whole program
+    * per phi in it. */
    for (;;) {
       bool progress = false;
-      memset(remap, 0, ctx->alloc * sizeof(*remap));
 
       agx_foreach_block(ctx, block) {
          agx_foreach_phi_in_block_safe(block, phi) {
@@ -280,14 +295,15 @@ agx_opt_trivial_phi(agx_context *ctx)
                 * TODO: Handle cycles faster.
                 */
                if (phi->src[s].type != AGX_INDEX_NORMAL ||
-                   !agx_is_null(remap[phi->src[s].value])) {
+                   phi->src[s].memory != phi->dest[0].memory) {
                   all_same = false;
                   break;
                }
 
+               agx_index src = resolve_trivial_phis(remap, phi->src[s]);
+
                /* Same value or self-reference */
-               if (agx_is_equiv(phi->src[s], same) ||
-                   agx_is_equiv(phi->src[s], phi->dest[0]))
+               if (agx_is_equiv(src, same) || agx_is_equiv(src, phi->dest[0]))
                   continue;
 
                if (!agx_is_null(same)) {
@@ -295,24 +311,28 @@ agx_opt_trivial_phi(agx_context *ctx)
                   break;
                }
 
-               same = phi->src[s];
+               same = src;
             }
 
             if (all_same) {
                remap[phi->dest[0].value] = same;
                agx_remove_instruction(phi);
                progress = true;
+               removed = true;
             }
          }
       }
 
       if (!progress)
          break;
+   }
 
+   if (removed) {
       agx_foreach_instr_global(ctx, I) {
          agx_foreach_ssa_src(I, s) {
             if (!agx_is_null(remap[I->src[s].value])) {
-               agx_replace_src(I, s, remap[I->src[s].value]);
+               agx_replace_src(I, s,
+                               resolve_trivial_phis(remap, I->src[s]));
             }
          }
       }

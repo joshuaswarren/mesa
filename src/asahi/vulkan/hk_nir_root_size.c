@@ -58,10 +58,15 @@ root_extent(nir_def *def, uint64_t offset, unsigned full_size, unsigned depth)
 unsigned
 hk_nir_root_size(const nir_shader *nir, unsigned full_size)
 {
+   if (!nir)
+      return full_size;
+
    unsigned end = 0;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_call)
+               return full_size;
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -127,9 +132,14 @@ bool
 hk_nir_root_reads_range(const nir_shader *nir, uint64_t start_B, uint64_t end_B,
                         unsigned full_size)
 {
+   if (!nir)
+      return true;
+
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_call)
+               return true;
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -213,8 +223,10 @@ hk_nir_intrinsic_refuses_wg_coalesce(const nir_intrinsic_instr *intr)
    case nir_intrinsic_store_shared:
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_shared_atomic_swap:
+   case nir_intrinsic_load_shared_base_ptr:
    case nir_intrinsic_load_local_pixel_agx:
    case nir_intrinsic_store_local_pixel_agx:
+   case nir_intrinsic_load_image_block_size_agx:
    case nir_intrinsic_image_store_block_agx:
    case nir_intrinsic_bindless_image_store_block_agx:
    case nir_intrinsic_image_deref_store_block_agx:
@@ -226,6 +238,9 @@ hk_nir_intrinsic_refuses_wg_coalesce(const nir_intrinsic_instr *intr)
    case nir_intrinsic_rq_confirm_intersection:
    case nir_intrinsic_rq_load:
    case nir_intrinsic_load_scs_thread_index_agx:
+   case nir_intrinsic_load_scs_batch_index_agx:
+   case nir_intrinsic_load_scs_ray_index_agx:
+   case nir_intrinsic_rt_scs_barrier_agx:
    case nir_intrinsic_intersect_ray_gen1_agx:
    case nir_intrinsic_continue_ray_gen1_agx:
    case nir_intrinsic_intersect_ray_agx:
@@ -247,14 +262,33 @@ hk_nir_intrinsic_refuses_wg_coalesce(const nir_intrinsic_instr *intr)
    case nir_intrinsic_cmat_length:
    case nir_intrinsic_cmat_transpose:
    case nir_intrinsic_cmat_get_coordinate:
-   /* Implicit/explicit quad derivatives. */
+   /* Implicit/explicit quad derivatives and helper/demote semantics. */
    case nir_intrinsic_ddx:
    case nir_intrinsic_ddy:
    case nir_intrinsic_ddx_fine:
    case nir_intrinsic_ddy_fine:
    case nir_intrinsic_ddx_coarse:
    case nir_intrinsic_ddy_coarse:
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_is_helper_invocation:
+   case nir_intrinsic_load_helper_invocation:
       return true;
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap: {
+      nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      return deref && nir_deref_mode_may_be(deref, nir_var_mem_shared);
+   }
+   case nir_intrinsic_copy_deref: {
+      nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+      nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+      return (dst && nir_deref_mode_may_be(dst, nir_var_mem_shared)) ||
+             (src && nir_deref_mode_may_be(src, nir_var_mem_shared));
+   }
    default:
       return false;
    }
@@ -288,7 +322,12 @@ hk_nir_can_coalesce_workgroup(const nir_shader *nir)
          return false;
    }
 
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared)
+      return false;
+
+   bool has_impl = false;
    nir_foreach_function_impl(impl, nir) {
+      has_impl = true;
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_call)
@@ -311,7 +350,7 @@ hk_nir_can_coalesce_workgroup(const nir_shader *nir)
       }
    }
 
-   return true;
+   return has_impl;
 }
 
 static bool
@@ -349,13 +388,22 @@ hk_coalesce_workgroup_size_ex(const uint16_t api_local[3],
                               uint64_t min_workgroups,
                               uint16_t out_local[3])
 {
+   if (!out_local)
+      return false;
+
+   if (!api_local) {
+      out_local[0] = out_local[1] = out_local[2] = 0;
+      return false;
+   }
+
    out_local[0] = api_local[0];
    out_local[1] = api_local[1];
    out_local[2] = api_local[2];
 
    if (!api_local[0] || !api_local[1] || !api_local[2] ||
-       !grid_threads[0] || !grid_threads[1] || !grid_threads[2] ||
-       !max_wg_size || !max_wg_size[0] || !max_wg_size[1] || !max_wg_size[2])
+       !grid_threads || !grid_threads[0] || !grid_threads[1] ||
+       !grid_threads[2] || !max_wg_size || !max_wg_size[0] ||
+       !max_wg_size[1] || !max_wg_size[2])
       return false;
 
    uint64_t cur_threads =
@@ -458,13 +506,21 @@ hk_split_workgroup_size_ex(const uint16_t api_local[3],
                            uint64_t min_workgroups,
                            uint16_t out_local[3])
 {
+   if (!out_local)
+      return false;
+
+   if (!api_local) {
+      out_local[0] = out_local[1] = out_local[2] = 0;
+      return false;
+   }
+
    out_local[0] = api_local[0];
    out_local[1] = api_local[1];
    out_local[2] = api_local[2];
 
    if (!api_local[0] || !api_local[1] || !api_local[2] ||
-       !grid_threads[0] || !grid_threads[1] || !grid_threads[2] ||
-       min_workgroups <= 1ull)
+       !grid_threads || !grid_threads[0] || !grid_threads[1] ||
+       !grid_threads[2] || min_workgroups <= 1ull)
       return false;
 
    uint64_t cur_threads =

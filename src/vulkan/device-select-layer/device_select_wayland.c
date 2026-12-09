@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include "device_select.h"
@@ -37,12 +38,16 @@ struct device_select_wayland_info {
 #ifdef HAVE_BIND_WL_DISPLAY
    struct wl_drm *wl_drm;
    drmDevicePtr drm_dev_info;
+   bool has_drm_dev_id;
+   dev_t drm_dev_id;
 #endif
 
    struct zwp_linux_dmabuf_v1 *wl_dmabuf;
    struct zwp_linux_dmabuf_feedback_v1 *wl_dmabuf_feedback;
    struct wl_fixes *wl_fixes;
    drmDevicePtr dmabuf_dev_info;
+   bool has_dmabuf_dev_id;
+   dev_t dmabuf_dev_id;
 };
 
 #ifdef HAVE_BIND_WL_DISPLAY
@@ -55,6 +60,14 @@ device_select_drm_handle_device(void *data, struct wl_drm *drm, const char *devi
    if (fd == -1)
       return;
 
+   struct stat st;
+   info->has_drm_dev_id = false;
+   info->drm_dev_id = 0;
+   if (fstat(fd, &st) == 0) {
+      info->has_drm_dev_id = true;
+      info->drm_dev_id = st.st_rdev;
+   }
+   drmFreeDevice(&info->drm_dev_info);
    drmGetDevice2(fd, 0, &info->drm_dev_info);
    close(fd);
 }
@@ -104,9 +117,13 @@ default_dmabuf_feedback_main_device(void *data,
    struct device_select_wayland_info *info = data;
 
    dev_t dev_id;
-   assert(device->size == sizeof(dev_id));
+   if (device->size != sizeof(dev_id))
+      return;
    memcpy(&dev_id, device->data, device->size);
 
+   info->has_dmabuf_dev_id = true;
+   info->dmabuf_dev_id = dev_id;
+   drmFreeDevice(&info->dmabuf_dev_info);
    drmGetDeviceFromDevId(dev_id, 0, &info->dmabuf_dev_info);
    return;
 }
@@ -206,7 +223,7 @@ device_select_find_wayland_pci_default(struct device_pci_info *devices, uint32_t
 {
    struct wl_display *display;
    struct wl_registry *registry = NULL;
-   unsigned default_idx = -1;
+   int default_idx = -1;
    struct device_select_wayland_info info = {};
 
    display = wl_display_connect(NULL);
@@ -227,35 +244,27 @@ device_select_find_wayland_pci_default(struct device_pci_info *devices, uint32_t
    wl_display_roundtrip(display);
 
    drmDevicePtr target = NULL;
-   if (info.dmabuf_dev_info != NULL) {
+   bool has_target_dev_id = false;
+   dev_t target_dev_id = 0;
+   if (info.dmabuf_dev_info != NULL || info.has_dmabuf_dev_id) {
       target = info.dmabuf_dev_info;
+      has_target_dev_id = info.has_dmabuf_dev_id;
+      target_dev_id = info.dmabuf_dev_id;
    }
 #ifdef HAVE_BIND_WL_DISPLAY
-   if (target == NULL && info.drm_dev_info != NULL) {
+   if (target == NULL && !has_target_dev_id &&
+       (info.drm_dev_info != NULL || info.has_drm_dev_id)) {
       target = info.drm_dev_info;
+      has_target_dev_id = info.has_drm_dev_id;
+      target_dev_id = info.drm_dev_id;
    }
 #endif
-   if (target == NULL) {
+   if (target == NULL && !has_target_dev_id) {
       goto done;
    }
 
-   for (unsigned i = 0; i < device_count; i++) {
-      if (devices[i].has_bus_info) {
-         if (target->businfo.pci->domain == devices[i].bus_info.domain &&
-             target->businfo.pci->bus == devices[i].bus_info.bus &&
-             target->businfo.pci->dev == devices[i].bus_info.dev &&
-             target->businfo.pci->func == devices[i].bus_info.func) {
-            default_idx = i;
-            break;
-         }
-      } else {
-         if (target->deviceinfo.pci->vendor_id == devices[i].dev_info.vendor_id &&
-             target->deviceinfo.pci->device_id == devices[i].dev_info.device_id) {
-            default_idx = i;
-            break;
-         }
-      }
-   }
+   default_idx = device_select_match_drm_device(devices, device_count, has_target_dev_id,
+                                                target_dev_id, target);
 
 done:
    if (info.dmabuf_dev_info != NULL)

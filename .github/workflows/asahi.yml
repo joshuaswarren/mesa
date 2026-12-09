@@ -5,7 +5,22 @@ name: asahi
 
 on:
   push:
+    branches: [aurora-wip]
+    paths-ignore:
+      - '.github/ci/Containerfile.mesa'
+      - '.github/workflows/ci-image.yml'
+      - '.github/workflows/pr-*.yml'
+      - '.github/workflows/aurora-agent-policy.yml'
+      - '.github/CODEOWNERS'
+      - '**.md'
   pull_request:
+    paths-ignore:
+      - '.github/ci/Containerfile.mesa'
+      - '.github/workflows/ci-image.yml'
+      - '.github/workflows/pr-*.yml'
+      - '.github/workflows/aurora-agent-policy.yml'
+      - '.github/CODEOWNERS'
+      - '**.md'
   workflow_dispatch:
 
 permissions:
@@ -17,20 +32,10 @@ concurrency:
 
 jobs:
   build-test:
-    runs-on: ubuntu-24.04-arm
-    container: fedora:44
+    runs-on: namespace-profile-linux-arm64-8x16
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora44
     timeout-minutes: 120
     steps:
-      - name: Install build dependencies
-        run: |
-          dnf -y install dnf-plugins-core git
-          dnf -y builddep mesa
-          # The GLVND EGL dispatcher (libEGL.so.1). builddep installs
-          # libglvnd-core-devel but not libglvnd-egl, and Mesa built against
-          # GLVND provides just the vendor library, so the asahi-egl-priority
-          # tests' dlopen of libEGL.so.1 would find nothing.
-          dnf -y install ccache clang libglvnd-egl
-
       - name: Check out
         uses: actions/checkout@v4
 
@@ -43,6 +48,41 @@ jobs:
 
       - name: Build and test
         run: bash .github/ci/mesa-arm64.sh
+
+      - name: Package the tested ARM64 Mesa runtime
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip')
+        shell: bash
+        run: |
+          stage="$RUNNER_TEMP/mesa-edge"
+          meson install -C build --no-rebuild --tags runtime --destdir "$stage"
+          python3 - "$stage" <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          stage = Path(sys.argv[1])
+          manifest, = stage.rglob("asahi_icd*.json")
+          data = json.loads(manifest.read_text())
+          library = stage / data["ICD"]["library_path"].lstrip("/")
+          if not library.is_file():
+              raise SystemExit(f"Missing staged Vulkan driver: {library}")
+          data["ICD"]["library_path"] = os.path.relpath(library, manifest.parent)
+          manifest.write_text(json.dumps(data, indent=2) + "\n")
+          PYTHON
+          printf '%s\n' "$GITHUB_SHA" > "$stage/SOURCE_COMMIT"
+          cp -a licenses "$stage/"
+          cp docs/license.rst "$stage/LICENSE.rst"
+          tar -C "$stage" -czf "$RUNNER_TEMP/mesa-edge-$GITHUB_SHA.tar.gz" .
+
+      - name: Upload the ARM64 Mesa runtime
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip')
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-edge-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/mesa-edge-${{ github.sha }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload test logs
         if: failure()

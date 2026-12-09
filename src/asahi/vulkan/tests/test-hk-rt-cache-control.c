@@ -1053,6 +1053,72 @@ test_g17p_per_raygen_specialization(void)
       destroy(p);
    }
 
+   /* G15G (M3) also compiles one kernel per raygen group. */
+   dev.dev.chip = AGX_CHIP_G15G;
+   {
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      ci.stageCount = ARRAY_SIZE(stages);
+      ci.pStages = stages;
+      ci.groupCount = ARRAY_SIZE(groups);
+      ci.pGroups = groups;
+      ci.maxPipelineRayRecursionDepth = 1;
+
+      VkPipeline p;
+      unsigned b = backends;
+      CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+      CHECK(backends == b + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      CHECK(rt(p)->kernels[0].raygen_handle_index ==
+            rt(p)->groups[0].handle.index);
+      CHECK(rt(p)->kernels[1].raygen_handle_index ==
+            rt(p)->groups[1].handle.index);
+      destroy(p);
+   }
+
+   /* G15S (M3 Pro) also compiles one kernel per raygen group. */
+   dev.dev.chip = AGX_CHIP_G15S;
+   {
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      ci.stageCount = ARRAY_SIZE(stages);
+      ci.pStages = stages;
+      ci.groupCount = ARRAY_SIZE(groups);
+      ci.pGroups = groups;
+      ci.maxPipelineRayRecursionDepth = 1;
+
+      VkPipeline p;
+      unsigned b = backends;
+      CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+      CHECK(backends == b + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      CHECK(rt(p)->kernels[0].raygen_handle_index ==
+            rt(p)->groups[0].handle.index);
+      CHECK(rt(p)->kernels[1].raygen_handle_index ==
+            rt(p)->groups[1].handle.index);
+      destroy(p);
+   }
+
+   /* G16G (M4) also compiles one kernel per raygen group. */
+   dev.dev.chip = AGX_CHIP_G16G;
+   {
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      ci.stageCount = ARRAY_SIZE(stages);
+      ci.pStages = stages;
+      ci.groupCount = ARRAY_SIZE(groups);
+      ci.pGroups = groups;
+      ci.maxPipelineRayRecursionDepth = 1;
+
+      VkPipeline p;
+      unsigned b = backends;
+      CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
+      CHECK(backends == b + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      CHECK(rt(p)->kernels[0].raygen_handle_index ==
+            rt(p)->groups[0].handle.index);
+      CHECK(rt(p)->kernels[1].raygen_handle_index ==
+            rt(p)->groups[1].handle.index);
+      destroy(p);
+   }
+
    /* Legacy G13G retains single megakernel even with multiple raygen groups. */
    dev.dev.chip = AGX_CHIP_G13G;
    {

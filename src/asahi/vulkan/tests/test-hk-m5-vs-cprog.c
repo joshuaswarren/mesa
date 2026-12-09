@@ -149,10 +149,102 @@ check_policy(void)
       CHECK(!hk_allow_vs_cprog(other_chips[i], agx_chip_native_preamble(other_chips[i]), ep | v2, true,
                                MESA_SHADER_VERTEX, false));
    }
+
+   /* Native AGX3B compute constant programs admit ray-traversal shaders when
+    * native compute preambles are available, while continuing to reject
+    * resource-info queries and unqualified preambles. */
+   const enum agx_chip agx3b_chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G16S,
+      AGX_CHIP_G17P,
+   };
+   struct hk_shader_info hk_info = {0};
+   struct agx_shader_info rt_info = {
+      .has_preamble = true,
+      .preamble_size = 64,
+      .nr_preamble_gprs = 32,
+      .preamble_scratch_size = 64,
+      .agx3_staging_known = true,
+      .agx3_preamble_staging_known = true,
+      .agx3_preamble_tps_inputs = true,
+      .agx3_preamble_inputs = {.count = 4, .storage_bytes = 64},
+      .uses_ray_traversal = true,
+      .ray_traversal_depth_nonzero = true,
+   };
+   const unsigned max_spill_B = 16384u;
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3b_chips); ++i) {
+      const enum agx_chip chip = agx3b_chips[i];
+      CHECK(hk_agx3_compute_cprog_supported(
+         chip, true, MESA_SHADER_COMPUTE, &hk_info, &rt_info, max_spill_B));
+      CHECK(!hk_agx3_compute_cprog_supported(
+         chip, false, MESA_SHADER_COMPUTE, &hk_info, &rt_info, max_spill_B));
+
+      struct agx_shader_info res_info = rt_info;
+      res_info.uses_resource_info_query = true;
+      CHECK(hk_agx3_compute_cprog_supported(
+         chip, true, MESA_SHADER_COMPUTE, &hk_info, &res_info, max_spill_B));
+      CHECK(!hk_agx3_compute_cprog_supported(
+         chip, false, MESA_SHADER_COMPUTE, &hk_info, &res_info, max_spill_B));
+
+      struct agx_shader_info unqualified = rt_info;
+      unqualified.agx3_preamble_tps_inputs = false;
+      CHECK(!hk_agx3_compute_cprog_supported(
+         chip, true, MESA_SHADER_COMPUTE, &hk_info, &unqualified, max_spill_B));
+   }
+}
+
+static void
+check_main_tps_policy(void)
+{
+   const uint64_t ep = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   const uint64_t v1 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES;
+   const uint64_t v2 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+   const uint64_t feature_sets[] = {0, ep, v1, v2, ep | v1, ep | v2,
+                                    ep | v1 | v2};
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
+      AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G15S, AGX_CHIP_G13G,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      const bool native = agx_chip_native_preamble(chip);
+      for (unsigned f = 0; f < ARRAY_SIZE(feature_sets); ++f) {
+         const uint64_t features = feature_sets[f];
+         const bool prefixes = agx_chip_g17_m5(chip) && (features & ep) &&
+                               (features & (v1 | v2));
+         CHECK(hk_m5_stage_prefixes(chip, features) == prefixes);
+
+         /* An M5 hardware vertex program takes its constant program either
+          * always (no stage prefixes) or only beside main-body TPS (stage
+          * prefixes), never both and never neither. */
+         const bool always = hk_allow_vs_cprog(chip, native, features, true,
+                                               MESA_SHADER_VERTEX, false);
+         const bool beside = hk_m5_vs_cprog_beside_main_tps(
+            chip, features, true, MESA_SHADER_VERTEX, false);
+         CHECK(beside == prefixes);
+         if (agx_chip_g17_m5(chip))
+            CHECK(always != beside);
+         else
+            CHECK(!beside);
+
+         /* Only hardware vertex programs, and never a gen1 ray-query
+          * fragment's vertex program. */
+         CHECK(!hk_m5_vs_cprog_beside_main_tps(chip, features, false,
+                                               MESA_SHADER_VERTEX, false));
+         CHECK(!hk_m5_vs_cprog_beside_main_tps(chip, features, true,
+                                               MESA_SHADER_VERTEX, true));
+         CHECK(!hk_m5_vs_cprog_beside_main_tps(chip, features, true,
+                                               MESA_SHADER_FRAGMENT, false));
+         CHECK(!hk_m5_vs_cprog_beside_main_tps(chip, features, true,
+                                               MESA_SHADER_COMPUTE, false));
+      }
+   }
 }
 
 static nir_shader *
-build_stage_nir(mesa_shader_stage stage)
+build_stage_nir(mesa_shader_stage stage, bool main_scratch)
 {
    nir_builder b =
       nir_builder_init_simple_shader(stage, &agx_nir_options, "m5_vs_cprog");
@@ -186,6 +278,28 @@ build_stage_nir(mesa_shader_stage stage)
 
    if (stage == MESA_SHADER_VERTEX) {
       nir_def *vid = nir_i2f32(&b, nir_load_vertex_id(&b));
+      if (main_scratch) {
+         /* An indexed local array above AGX_SCRATCH_ARRAY_THRESHOLD_B lives
+          * in per-invocation scratch, so the main body keeps TPS of its own
+          * whatever the constant program takes. */
+         nir_variable *arr = nir_local_variable_create(
+            b.impl, glsl_array_type(glsl_float_type(), 80, 4), "spill");
+         nir_def *id = nir_load_vertex_id(&b);
+         nir_deref_instr *arr_deref = nir_build_deref_var(&b, arr);
+         nir_store_deref(&b,
+                         nir_build_deref_array(&b, arr_deref,
+                                               nir_iand_imm(&b, id, 63)),
+                         vid, 0x1);
+         nir_store_deref(
+            &b,
+            nir_build_deref_array(&b, arr_deref,
+                                  nir_iand_imm(&b, nir_iadd_imm(&b, id, 1), 63)),
+            nir_fadd_imm(&b, vid, 1.0f), 0x1);
+         vid = nir_load_deref(
+            &b, nir_build_deref_array(&b, arr_deref,
+                                      nir_iand_imm(&b, nir_imul_imm(&b, id, 3),
+                                                   63)));
+      }
       nir_def *pos = nir_vec4(&b, nir_fadd(&b, nir_channel(&b, ubo, 0), vid),
                               nir_channel(&b, ubo, 1), nir_channel(&b, ubo, 2),
                               nir_channel(&b, ubo, 3));
@@ -273,8 +387,9 @@ build_scratch_stage_nir(mesa_shader_stage stage)
 }
 
 static void
-compile_production_case(enum agx_chip chip, uint64_t features,
-                        mesa_shader_stage sw_stage, bool expect_cprog)
+compile_production_case_ex(enum agx_chip chip, uint64_t features,
+                           mesa_shader_stage sw_stage, bool main_scratch,
+                           bool expect_cprog)
 {
    fake_code_next = 0;
 
@@ -307,7 +422,8 @@ compile_production_case(enum agx_chip chip, uint64_t features,
    dev->dev = pdev->dev;
 
    const bool agx2 = agx_chip_isa_encoding(chip) == AGX_ISA_ENCODING_AGX2;
-   nir_shader *nir = agx2 ? build_scratch_stage_nir(sw_stage) : build_stage_nir(sw_stage);
+   nir_shader *nir = agx2 ? build_scratch_stage_nir(sw_stage)
+                          : build_stage_nir(sw_stage, main_scratch);
    struct vk_shader_compile_info info = {
       .stage = sw_stage,
       .nir = nir,
@@ -342,6 +458,9 @@ compile_production_case(enum agx_chip chip, uint64_t features,
       goto destroy_shader;
    }
 
+   if (main_scratch)
+      CHECK(shader->b.info.scratch_size > 0);
+
    if (expect_cprog) {
       CHECK(shader->b.info.has_preamble);
       CHECK(shader->b.info.preamble_scratch_size > 0);
@@ -352,7 +471,7 @@ compile_production_case(enum agx_chip chip, uint64_t features,
    } else {
       CHECK(!shader->b.info.has_preamble);
       CHECK(shader->b.info.preamble_scratch_size == 0);
-      CHECK(shader->b.info.scratch_size == 0);
+      CHECK(main_scratch || shader->b.info.scratch_size == 0);
       CHECK(shader->agx3_vdm_state_update.source_layout ==
             AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT);
       CHECK(shader->agx3_vdm_state_update.template_info.raw_state_load_count_12 == 0);
@@ -484,11 +603,19 @@ destroy_shader:
    free(layout);
 }
 
+static void
+compile_production_case(enum agx_chip chip, uint64_t features,
+                        mesa_shader_stage sw_stage, bool expect_cprog)
+{
+   compile_production_case_ex(chip, features, sw_stage, false, expect_cprog);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
    check_policy();
+   check_main_tps_policy();
 
    const uint64_t scheduled = DRM_ASAHI_FEATURE_SCHEDULED_QUEUES;
    const uint64_t scratch = DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH;
@@ -512,6 +639,19 @@ main(void)
    compile_production_case(AGX_CHIP_G17C, ep, MESA_SHADER_VERTEX, true);
    compile_production_case(AGX_CHIP_G17C, v2, MESA_SHADER_VERTEX, true);
    compile_production_case(AGX_CHIP_G17C, v1, MESA_SHADER_VERTEX, true);
+
+   /* A vertex shader whose main body keeps TPS of its own already holds the
+    * render's vertex half to the full prefix, so stage-prefix M5 gives it
+    * its constant program after all: the encoded VDM state then carries the
+    * constant program's TI resources beside the main body's scratch. */
+   compile_production_case_ex(AGX_CHIP_G17S, ep | v2, MESA_SHADER_VERTEX,
+                              true, true);
+   compile_production_case_ex(AGX_CHIP_G17C, ep | v1, MESA_SHADER_VERTEX,
+                              true, true);
+   compile_production_case_ex(AGX_CHIP_G17S, 0, MESA_SHADER_VERTEX, true,
+                              true);
+   compile_production_case_ex(AGX_CHIP_G17P, ep | v2, MESA_SHADER_VERTEX,
+                              true, true);
 
    /* G17P preserves the VS CProg even with exact prior + stage prefixes v2. */
    compile_production_case(AGX_CHIP_G17P, ep | v2, MESA_SHADER_VERTEX, true);

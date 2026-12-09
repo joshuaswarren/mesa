@@ -343,3 +343,113 @@ TEST(AGX3ByteLutExtract, KeepScalarSelectWithVectorCondition)
    EXPECT_EQ(count_alu_in_loops(nir, nir_op_ineg), 1u);
    ralloc_free(nir);
 }
+
+TEST(AGX3ByteLutExtract, JumpTerminatedLoopPreheaderRefused)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "jump-preheader-lut");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *src = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *dst = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *cond = nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, 8), 0);
+   nir_def *ring[16];
+   for (unsigned k = 0; k < 16; ++k)
+      ring[k] = load_byte(&b, src, nir_imm_int(&b, 3 * k));
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+   nir_loop *outer = nir_push_loop(&b);
+   {
+      nir_push_if(&b, cond);
+      {
+         /* Jump-terminated preheader directly preceding an inner loop with a
+          * back edge: preheader does not dominate the loop body. */
+         nir_jump(&b, nir_jump_break);
+         nir_loop *inner = nir_push_loop(&b);
+         {
+            nir_def *i = nir_load_var(&b, iv);
+            nir_break_if(&b, nir_uge_imm(&b, i, 24));
+            nir_def *v = ring_tree(&b, nir_iand_imm(&b, i, 15), ring, 0, 15);
+            nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+            nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+         }
+         nir_pop_loop(&b, inner);
+      }
+      nir_pop_if(&b, NULL);
+      nir_jump(&b, nir_jump_break);
+   }
+   nir_pop_loop(&b, outer);
+
+   nir_intrinsic_instr *st = nir_store_global(&b, nir_load_var(&b, acc), dst);
+   nir_intrinsic_set_align(st, 4, 0);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   nir_validate_shader(b.shader, "before jump-terminated preheader");
+
+   EXPECT_FALSE(agx_nir_opt_pack_byte_lut_select(b.shader));
+   nir_validate_shader(b.shader, "after jump-terminated preheader");
+   ralloc_free(b.shader);
+}
+
+TEST(AGX3ByteLutExtract, UnreachableLoopPreheaderRefused)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "unreachable-preheader-lut");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *src = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *dst = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *cond = nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, 8), 0);
+   nir_def *ring[16];
+   for (unsigned k = 0; k < 16; ++k)
+      ring[k] = load_byte(&b, src, nir_imm_int(&b, 3 * k));
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+   nir_loop *outer = nir_push_loop(&b);
+   {
+      /* Both arms break, leaving the following preheader block unreachable
+       * without ending in a jump itself. */
+      nir_push_if(&b, cond);
+      {
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_loop *inner = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_uge_imm(&b, i, 24));
+         nir_def *v = ring_tree(&b, nir_iand_imm(&b, i, 15), ring, 0, 15);
+         nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, inner);
+   }
+   nir_pop_loop(&b, outer);
+
+   nir_intrinsic_instr *st = nir_store_global(&b, nir_load_var(&b, acc), dst);
+   nir_intrinsic_set_align(st, 4, 0);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   nir_validate_shader(b.shader, "before unreachable preheader");
+
+   EXPECT_FALSE(agx_nir_opt_pack_byte_lut_select(b.shader));
+   nir_validate_shader(b.shader, "after unreachable preheader");
+   ralloc_free(b.shader);
+}

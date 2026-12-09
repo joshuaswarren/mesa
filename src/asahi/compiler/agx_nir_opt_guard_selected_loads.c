@@ -46,12 +46,15 @@ is_readonly_reorderable_load(const nir_instr *instr)
       return false;
 
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   if (intr->intrinsic == nir_intrinsic_load_constant_agx)
-      return true;
+   if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+      enum gl_access_qualifier access = nir_intrinsic_access(intr);
+      return !(access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
+   }
 
    if (intr->intrinsic == nir_intrinsic_load_agx) {
       enum gl_access_qualifier access = nir_intrinsic_access(intr);
-      return (access & ACCESS_CAN_REORDER) && (access & ACCESS_NON_WRITEABLE);
+      return (access & ACCESS_CAN_REORDER) && (access & ACCESS_NON_WRITEABLE) &&
+             !(access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
    }
 
    return false;
@@ -71,6 +74,9 @@ static bool
 all_uses_in_slice(const nir_def *def, const BITSET_WORD *in_slice,
                   unsigned max_instr_idx)
 {
+   if (list_is_empty(&def->uses))
+      return false;
+
    nir_foreach_use_including_if(use, def) {
       if (nir_src_is_if(use))
          return false;
@@ -161,7 +167,7 @@ try_guard_select_in_block(nir_builder *b, nir_block *block,
          unsigned slice_loads = 0;
          unsigned slice_count = chain_len;
          nir_foreach_instr_reverse(cand, block) {
-            if (cand->index >= max_instr_idx)
+            if (cand->index >= max_instr_idx || cand->index >= root->instr.index)
                continue;
             if (BITSET_TEST(in_slice, cand->index))
                continue;
@@ -229,6 +235,7 @@ agx_nir_opt_guard_selected_loads(nir_shader *shader)
       bool changed;
       do {
          changed = false;
+         nir_metadata_require(impl, nir_metadata_dominance);
          nir_index_instrs(impl);
          unsigned max_idx = 0;
          nir_foreach_block(block, impl) {
@@ -242,6 +249,8 @@ agx_nir_opt_guard_selected_loads(nir_shader *shader)
                                                BITSET_WORDS(max_idx));
          nir_builder b = nir_builder_create(impl);
          nir_foreach_block_safe(block, impl) {
+            if (nir_block_is_unreachable(block))
+               continue;
             if (try_guard_select_in_block(&b, block, max_idx, in_slice,
                                           guarded_roots)) {
                changed = true;
@@ -516,12 +525,17 @@ same_base_ptr(nir_def *a, nir_def *b)
 static bool
 instr_may_alias_or_sync(const nir_instr *instr)
 {
-   if (instr->type == nir_instr_type_call)
+   if (instr->type == nir_instr_type_call ||
+       instr->type == nir_instr_type_cmat_call)
       return true;
    if (instr->type != nir_instr_type_intrinsic)
       return false;
 
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+      return true;
+
    switch (intr->intrinsic) {
    case nir_intrinsic_load_agx:
    case nir_intrinsic_load_constant_agx:
@@ -543,8 +557,21 @@ static bool
 is_raw_forwarding_format(enum pipe_format fmt, unsigned bit_size,
                          unsigned num_components)
 {
-   return util_format_is_pure_integer(fmt) &&
-          util_format_get_blocksizebits(fmt) == bit_size * num_components;
+   if (!util_format_is_pure_integer(fmt) ||
+       util_format_get_blocksizebits(fmt) != bit_size * num_components)
+      return false;
+
+   const struct util_format_description *desc = util_format_description(fmt);
+   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->nr_channels != num_components)
+      return false;
+
+   for (unsigned c = 0; c < num_components; ++c) {
+      if (desc->channel[c].size != bit_size ||
+          desc->channel[c].type == UTIL_FORMAT_TYPE_VOID)
+         return false;
+   }
+   return true;
 }
 
 static bool
@@ -553,9 +580,9 @@ store_matches_load(const nir_intrinsic_instr *store,
 {
    enum pipe_format fmt = nir_intrinsic_format(load);
    return (nir_intrinsic_access(store) &
-           (ACCESS_VOLATILE | ACCESS_COHERENT)) == 0 &&
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) == 0 &&
           (nir_intrinsic_access(load) &
-           (ACCESS_VOLATILE | ACCESS_COHERENT)) == 0 &&
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) == 0 &&
           is_raw_forwarding_format(fmt, load->def.bit_size,
                                    load->def.num_components) &&
           nir_intrinsic_base(store) == nir_intrinsic_base(load) &&
@@ -617,9 +644,12 @@ agx_nir_opt_forward_merge_loads(nir_shader *shader)
 
    nir_foreach_function_impl(impl, shader) {
       bool impl_progress = false;
+      nir_metadata_require(impl, nir_metadata_dominance);
       nir_index_ssa_defs(impl);
 
       nir_foreach_block(block, impl) {
+         if (nir_block_is_unreachable(block))
+            continue;
          nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
          if (prev && prev->type == nir_cf_node_if &&
              util_dynarray_num_elements(&block->predecessors, nir_block *) == 2) {
@@ -640,7 +670,7 @@ agx_nir_opt_forward_merge_loads(nir_shader *shader)
                      nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
                      if (load->intrinsic == nir_intrinsic_load_agx &&
                          !(nir_intrinsic_access(load) &
-                           (ACCESS_VOLATILE | ACCESS_COHERENT))) {
+                           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))) {
                         if (is_raw_forwarding_format(
                                nir_intrinsic_format(load), load->def.bit_size,
                                load->def.num_components)) {
@@ -685,7 +715,7 @@ agx_nir_opt_forward_merge_loads(nir_shader *shader)
                   cur_store = NULL;
                   enum pipe_format fmt = nir_intrinsic_format(intr);
                   if (!(nir_intrinsic_access(intr) &
-                        (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
+                        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)) &&
                       is_raw_forwarding_format(
                          fmt, intr->src[0].ssa->bit_size,
                          intr->src[0].ssa->num_components))

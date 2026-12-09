@@ -515,6 +515,232 @@ TEST(FmWave2ConstLoopUnroll, BottomTestedDAfterLoopKeepsExactBitpack)
    }
 }
 
+/* A bit-pack select whose condition reads channel .x or .y of a 2-component
+ * boolean vector must extract that scalar lane rather than passing the vector
+ * boolean directly into nir_bcsel (which would build a vector chunk and abort
+ * in nir_def_replace). */
+TEST(FmWave2ConstLoopUnroll, BitpackVectorBoolConditionDoesNotAbort)
+{
+   for (unsigned lane = 0; lane < 2; ++lane) {
+      nir_builder b = make_compute_shader("const-bitpack-vec-bool");
+      nir_variable *iv =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "iv");
+      nir_variable *acc =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+
+      nir_def *c0 = load_push_u32(&b, 0, 32);
+      nir_def *c1 = load_push_u32(&b, 4, 32);
+      nir_def *stride = load_push_u32(&b, 8, 32);
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+      const gl_access_qualifier ro =
+         (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_ige(&b, i, nir_imm_int(&b, 32)));
+
+         nir_def *pat = load_global_ex(
+            &b, 4, 32, make_buffer_addr(&b, 4, nir_ishl_imm(&b, i, 4)), 16, ro);
+         nir_def *x0 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 0), c0),
+                                nir_imul(&b, nir_channel(&b, pat, 1), c1));
+         nir_def *y0 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 0), c1),
+                                nir_imul(&b, nir_channel(&b, pat, 1), c0));
+         nir_def *x1 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 2), c0),
+                                nir_imul(&b, nir_channel(&b, pat, 3), c1));
+         nir_def *y1 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 2), c1),
+                                nir_imul(&b, nir_channel(&b, pat, 3), c0));
+         nir_def *o0 = nir_iadd(&b, x0, nir_imul(&b, y0, stride));
+         nir_def *o1 = nir_iadd(&b, x1, nir_imul(&b, y1, stride));
+         nir_def *va = load_global_ex(
+            &b, 2, 32, make_buffer_addr(&b, 8, nir_ishl_imm(&b, o0, 3)), 8, ro);
+         nir_def *vb = load_global_ex(
+            &b, 2, 32, make_buffer_addr(&b, 8, nir_ishl_imm(&b, o1, 3)), 8, ro);
+         nir_def *cmp_vec = nir_ilt(&b, va, vb);
+
+         nir_def *d = nir_load_var(&b, acc);
+         nir_def *mask =
+            nir_ishl(&b, nir_imm_int(&b, 1), nir_iand_imm(&b, i, 31));
+         nir_def *with_bit = nir_ior(&b, d, mask);
+         nir_def *d_next =
+            nir_bcsel(&b, nir_channel(&b, cmp_vec, lane), with_bit, d);
+         nir_store_var(&b, acc, d_next, 1);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+
+      store_global_ex(&b, nir_load_var(&b, acc),
+                      make_buffer_addr(&b, 12, nir_imm_int(&b, 0)), 4);
+
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "const-bitpack vec bool setup");
+
+      unsigned widest = 0;
+      EXPECT_TRUE(agx_nir_opt_const_loop_unroll(b.shader, 8, &widest))
+         << "lane=" << lane;
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "const-bitpack vec bool lowered");
+      EXPECT_EQ(widest, 8u) << "lane=" << lane;
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_ushr), 1u) << "lane=" << lane;
+      unsigned chunk_bcsels = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(blk, impl) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_bcsel) {
+                  EXPECT_EQ(alu->src[0].swizzle[0], lane) << "lane=" << lane;
+                  chunk_bcsels++;
+               }
+            }
+         }
+      }
+      EXPECT_EQ(chunk_bcsels, 8u) << "lane=" << lane;
+      ralloc_free(b.shader);
+   }
+}
+
+/* A loop whose preheader is unreachable (immediately after an if/else where
+ * both branches return) must not be unrolled. */
+TEST(FmWave2ConstLoopUnroll, UnreachablePreheaderRefused)
+{
+   nir_builder b = make_compute_shader("const-unroll-unreachable-pre");
+   nir_def *c0 = load_push_u32(&b, 0, 32);
+   nir_def *c1 = load_push_u32(&b, 4, 32);
+   nir_def *stride = load_push_u32(&b, 8, 32);
+
+   nir_push_if(&b, nir_ieq_imm(&b, c0, 0));
+   nir_jump(&b, nir_jump_return);
+   nir_push_else(&b, NULL);
+   nir_jump(&b, nir_jump_return);
+   nir_pop_if(&b, NULL);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   const gl_access_qualifier ro =
+      (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *hdr = nir_loop_first_block(loop);
+   nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+   nir_phi_instr_add_src(iv_phi, pre, zero);
+
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, pre, zero);
+
+   nir_def *i = &iv_phi->def;
+   nir_break_if(&b, nir_ige(&b, i, nir_imm_int(&b, 32)));
+
+   nir_def *pat = load_global_ex(
+      &b, 4, 32, make_buffer_addr(&b, 4, nir_ishl_imm(&b, i, 4)), 16, ro);
+   nir_def *x0 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 0), c0),
+                          nir_imul(&b, nir_channel(&b, pat, 1), c1));
+   nir_def *y0 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 0), c1),
+                          nir_imul(&b, nir_channel(&b, pat, 1), c0));
+   nir_def *x1 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 2), c0),
+                          nir_imul(&b, nir_channel(&b, pat, 3), c1));
+   nir_def *y1 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 2), c1),
+                          nir_imul(&b, nir_channel(&b, pat, 3), c0));
+   nir_def *o0 = nir_iadd(&b, x0, nir_imul(&b, y0, stride));
+   nir_def *o1 = nir_iadd(&b, x1, nir_imul(&b, y1, stride));
+   nir_def *a = load_global_ex(
+      &b, 1, 32, make_buffer_addr(&b, 8, nir_ishl_imm(&b, o0, 2)), 4, ro);
+   nir_def *bv = load_global_ex(
+      &b, 1, 32, make_buffer_addr(&b, 8, nir_ishl_imm(&b, o1, 2)), 4, ro);
+   nir_def *acc_next = nir_iadd(&b, &acc_phi->def, nir_iadd(&b, a, bv));
+   nir_def *iv_next = nir_iadd_imm(&b, i, 1);
+
+   nir_block *latch = nir_loop_last_block(loop);
+   nir_phi_instr_add_src(iv_phi, latch, iv_next);
+   nir_phi_instr_add_src(acc_phi, latch, acc_next);
+   nir_instr_insert(nir_before_block(hdr), &iv_phi->instr);
+   nir_instr_insert(nir_before_block(hdr), &acc_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   store_global_ex(&b, &acc_phi->def,
+                   make_buffer_addr(&b, 12, nir_imm_int(&b, 0)), 4);
+   nir_validate_shader(b.shader, "const-unroll unreachable pre setup");
+
+   unsigned widest = 0;
+   EXPECT_FALSE(agx_nir_opt_const_loop_unroll(b.shader, 8, &widest));
+   EXPECT_EQ(widest, 0u);
+   nir_validate_shader(b.shader, "const-unroll unreachable pre post");
+   ralloc_free(b.shader);
+}
+
+/* A bottom-tested loop whose induction variable comes from channel .x of a
+ * multi-component header phi must be rejected as a non-scalar IV. */
+TEST(FmWave2ConstLoopUnroll, VectorPhiIvRefused)
+{
+   nir_builder b = make_compute_shader("const-unroll-vec-phi-iv");
+   nir_def *c0 = load_push_u32(&b, 0, 32);
+   nir_def *c1 = load_push_u32(&b, 4, 32);
+   nir_def *stride = load_push_u32(&b, 8, 32);
+   nir_def *init_vec = nir_vec2(&b, nir_imm_int(&b, 0), c0);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   const gl_access_qualifier ro =
+      (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *hdr = nir_loop_first_block(loop);
+   nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv_phi->instr, &iv_phi->def, 2, 32);
+   nir_phi_instr_add_src(iv_phi, pre, init_vec);
+
+   nir_def *i = nir_channel(&b, &iv_phi->def, 0);
+   nir_def *acc = nir_channel(&b, &iv_phi->def, 1);
+
+   nir_def *pat = load_global_ex(
+      &b, 4, 32, make_buffer_addr(&b, 4, nir_ishl_imm(&b, i, 4)), 16, ro);
+   nir_def *x0 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 0), c0),
+                          nir_imul(&b, nir_channel(&b, pat, 1), c1));
+   nir_def *y0 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 0), c1),
+                          nir_imul(&b, nir_channel(&b, pat, 1), c0));
+   nir_def *x1 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 2), c0),
+                          nir_imul(&b, nir_channel(&b, pat, 3), c1));
+   nir_def *y1 = nir_iadd(&b, nir_imul(&b, nir_channel(&b, pat, 2), c1),
+                          nir_imul(&b, nir_channel(&b, pat, 3), c0));
+   nir_def *o0 = nir_iadd(&b, x0, nir_imul(&b, y0, stride));
+   nir_def *o1 = nir_iadd(&b, x1, nir_imul(&b, y1, stride));
+   nir_def *a = load_global_ex(
+      &b, 1, 32, make_buffer_addr(&b, 8, nir_ishl_imm(&b, o0, 2)), 4, ro);
+   nir_def *bv = load_global_ex(
+      &b, 1, 32, make_buffer_addr(&b, 8, nir_ishl_imm(&b, o1, 2)), 4, ro);
+   nir_def *acc_next = nir_iadd(&b, acc, nir_iadd(&b, a, bv));
+   nir_def *iv_next = nir_iadd_imm(&b, i, 1);
+   nir_def *next_vec = nir_vec2(&b, iv_next, acc_next);
+
+   nir_break_if(&b, nir_ige(&b, iv_next, nir_imm_int(&b, 32)));
+
+   nir_block *latch = nir_loop_last_block(loop);
+   nir_phi_instr_add_src(iv_phi, latch, next_vec);
+   nir_instr_insert(nir_before_block(hdr), &iv_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   store_global_ex(&b, acc_next,
+                   make_buffer_addr(&b, 12, nir_imm_int(&b, 0)), 4);
+   NIR_PASS(_, b.shader, nir_opt_copy_prop);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "const-unroll vec phi iv setup");
+
+   unsigned widest = 0;
+   EXPECT_FALSE(agx_nir_opt_const_loop_unroll(b.shader, 8, &widest));
+   EXPECT_EQ(widest, 0u);
+   nir_validate_shader(b.shader, "const-unroll vec phi iv post");
+   ralloc_free(b.shader);
+}
+
 /* Five additive terms in a byte-load address (as in a 2D neighborhood loop
  * with border + row*width + col + k) must parse in agx_nir_linear and merge
  * into one 4-byte vector load. */
@@ -1431,6 +1657,10 @@ TEST(FmWave2IlpSchedule, Agx3bPipeSplitAndIcPacingDoNotLeakOutsideComputeIntLoop
       ASSERT_EQ(ops.size(), 10u) << "kind=" << kind;
       if (kind == MIXED_FADD) {
          EXPECT_EQ(ops[0], AGX_OPCODE_FADD) << "kind=" << kind;
+         EXPECT_EQ(ops[1], AGX_OPCODE_BFEIL) << "kind=" << kind;
+         EXPECT_EQ(ops[2], AGX_OPCODE_BFEIL) << "kind=" << kind;
+      } else if (kind == MIXED_RCP) {
+         EXPECT_EQ(ops[0], AGX_OPCODE_RCP) << "kind=" << kind;
          EXPECT_EQ(ops[1], AGX_OPCODE_BFEIL) << "kind=" << kind;
          EXPECT_EQ(ops[2], AGX_OPCODE_BFEIL) << "kind=" << kind;
       } else {

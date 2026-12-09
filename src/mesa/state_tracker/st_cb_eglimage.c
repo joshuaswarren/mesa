@@ -373,6 +373,17 @@ st_get_egl_image(struct gl_context *ctx, GLeglImageOES image_handle,
       return false;
    }
 
+   /* The format check above is generic. A dma-buf import carries the binds
+    * the frontend could give it for its modifier: an import that cannot be
+    * an attachment (a sampled-only compressed modifier) is no renderbuffer.
+    */
+   if ((usage & PIPE_BIND_RENDER_TARGET) && out->imported_dmabuf &&
+       !(out->texture->bind & PIPE_BIND_RENDER_TARGET)) {
+      pipe_resource_reference(&out->texture, NULL);
+      _mesa_error(ctx, GL_INVALID_OPERATION, "%s(image is not renderable)", error);
+      return false;
+   }
+
    if (out->texture->compression_rate != PIPE_COMPRESSION_FIXED_RATE_NONE &&
        !tex_compression) {
       /* texture is fixed-rate compressed but a uncompressed one is expected */

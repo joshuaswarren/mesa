@@ -16,6 +16,10 @@
 
 #include "agx3_compose.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
  * Decode `size` bytes as one instruction of table `t`. Unless `mnemonic` is
  * AGX3_MN_NONE only forms of that mnemonic are tried. On success returns the form
@@ -24,5 +28,9 @@
 int32_t agx3_decode(const agx3_table *t, const uint8_t *data, unsigned size,
                     enum agx3_mnemonic mnemonic,
                     uint64_t fields[AGX3_MAX_FIELDS]);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

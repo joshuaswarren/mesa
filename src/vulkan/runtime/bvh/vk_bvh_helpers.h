@@ -178,6 +178,11 @@ load_vertices(VOID_REF vertices, triangle_indices indices, uint32_t vertex_forma
 {
    triangle_vertices result;
 
+#ifdef VK_BATCH_LEAVES
+   /* Share one wide format decoder across the three vertices. Unrolling
+    * increases register pressure and code size in the batched leaf shader. */
+   [[dont_unroll]]
+#endif
    for (uint32_t i = 0; i < 3; i++) {
       VOID_REF vertex_ptr = OFFSET(vertices, indices.index[i] * stride);
       vec4 vertex = vec4(0.0, 0.0, 0.0, 1.0);
@@ -510,6 +515,32 @@ vk_prefix_scan(uvec4 ballot, REF(vk_prefix_scan_partition) partitions, uint32_t 
 #if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_64BIT_KEYS) != 0)
 #define VK_TEST_BUILD_FLAG_64BIT_KEYS ((BUILD_FLAGS & VK_BUILD_FLAG_64BIT_KEYS) != 0)
 #endif
+
+#if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_PACKED_64BIT_KEYS) != 0)
+#define VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS ((BUILD_FLAGS & VK_BUILD_FLAG_PACKED_64BIT_KEYS) != 0)
+#else
+#define VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS false
+#endif
+
+#if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_PACKED_64BIT_MORTON17) != 0)
+#define VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 ((BUILD_FLAGS & VK_BUILD_FLAG_PACKED_64BIT_MORTON17) != 0)
+#else
+#define VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 false
+#endif
+
+#define VK_PACKED64_LEAF_MASK (VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 ? \
+                               VK_PACKED64_MORTON17_LEAF_MASK : VK_PACKED64_INVALID_LEAF)
+
+uint32_t
+unpack_packed64_id(key_packed64_pair packed, uint32_t ir_leaf_stride, uint32_t ir_leaf_type)
+{
+   uint32_t leaf_index = packed.lo & VK_PACKED64_LEAF_MASK;
+   if (VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17
+          ? (packed.lo & packed.hi) == 0xFFFFFFFFu
+          : leaf_index == VK_PACKED64_INVALID_LEAF)
+      return VK_BVH_INVALID_NODE;
+   return pack_ir_node_id(leaf_index * ir_leaf_stride, ir_leaf_type);
+}
 
 #if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_NO_HEADER_BOUNDS) != 0)
 #define VK_TEST_BUILD_FLAG_NO_HEADER_BOUNDS ((BUILD_FLAGS & VK_BUILD_FLAG_NO_HEADER_BOUNDS) != 0)

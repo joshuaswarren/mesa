@@ -109,16 +109,138 @@ agx_tilebuffer_allocate_before(const enum pipe_format *formats,
    return format_align_B(formats[a]) > format_align_B(formats[b]);
 }
 
+struct agx_tilebuffer_hole {
+   uint32_t lo;
+   uint32_t hi;
+};
+
+static inline bool
+agx_tilebuffer_offset_fits(uint32_t end_B, uint8_t nr_samples,
+                           unsigned max_bytes_per_sample,
+                           unsigned tile_capacity)
+{
+   return (end_B <= max_bytes_per_sample) &&
+          (ALIGN_POT(end_B, 8) * MIN_TILE_SIZE_PX * nr_samples) <=
+             tile_capacity;
+}
+
+/* Place the subset of render targets enabled in active_mask in the order
+ * given by `order[0..nr_cbufs)` (all other active targets are marked spilled).
+ *
+ * When `first_mask != 0`, an alignment jump between group 1 (`first_mask`) and
+ * group 2 (`~first_mask`) opens a 1..3-byte alignment hole. Track those tiny
+ * holes so smaller-aligned targets in group 2 can backfill them instead of
+ * inflating `offset_B`, and never advance `offset_B` for a spilled target. */
+static uint32_t
+agx_tilebuffer_allocate_ordered(struct agx_tilebuffer_layout *tib,
+                                const enum pipe_format *formats,
+                                const uint8_t order[AGX_MAX_RENDER_TARGETS],
+                                uint8_t nr_cbufs, uint8_t nr_samples,
+                                unsigned max_bytes_per_sample,
+                                unsigned tile_capacity, uint8_t first_mask,
+                                uint8_t active_mask, uint32_t *resident_bytes_out,
+                                bool *any_spilled_out)
+{
+   uint32_t offset_B = 0;
+   uint32_t resident_B = 0;
+   bool any_spilled = false;
+   struct agx_tilebuffer_hole holes[AGX_MAX_RENDER_TARGETS];
+   unsigned nr_holes = 0;
+
+   for (unsigned i = 0; i < nr_cbufs; ++i) {
+      const unsigned rt = order[i];
+      const enum pipe_format format = formats[rt];
+      tib->logical_format[rt] = format;
+      tib->spilled[rt] = false;
+      tib->_offset_B[rt] = 0;
+
+      if (format == PIPE_FORMAT_NONE)
+         continue;
+
+      if (!(active_mask & BITFIELD_BIT(rt))) {
+         tib->spilled[rt] = true;
+         any_spilled = true;
+         continue;
+      }
+
+      const unsigned align_B = MAX2(format_align_B(format), 1);
+      const unsigned size_B = format_size_B(format);
+
+      /* Group 2 targets may backfill alignment holes opened after group 1.
+       * Group 1 targets stay strictly packed at the start of the sample. */
+      bool placed_in_hole = false;
+      if (first_mask && !(first_mask & BITFIELD_BIT(rt))) {
+         for (unsigned h = 0; h < nr_holes; ++h) {
+            const uint32_t h_aligned = align(holes[h].lo, align_B);
+            if (h_aligned + size_B <= holes[h].hi) {
+               const uint32_t old_lo = holes[h].lo;
+               const uint32_t old_hi = holes[h].hi;
+               const uint32_t tail_lo = h_aligned + size_B;
+               tib->_offset_B[rt] = h_aligned;
+               resident_B += size_B;
+               placed_in_hole = true;
+
+               /* Replace hole with up to two remaining fragments. */
+               if (h_aligned > old_lo && tail_lo < old_hi) {
+                  holes[h].hi = h_aligned;
+                  if (nr_holes < ARRAY_SIZE(holes))
+                     holes[nr_holes++] =
+                        (struct agx_tilebuffer_hole){tail_lo, old_hi};
+               } else if (h_aligned > old_lo) {
+                  holes[h].hi = h_aligned;
+               } else if (tail_lo < old_hi) {
+                  holes[h].lo = tail_lo;
+               } else {
+                  holes[h] = holes[--nr_holes];
+               }
+               break;
+            }
+         }
+      }
+      if (placed_in_hole)
+         continue;
+
+      /* Padding only arises between the two groups. */
+      const uint32_t aligned_B = align(offset_B, align_B);
+      assert((first_mask || aligned_B == offset_B) &&
+             "loop invariant ensured by the sort");
+
+      /* If allocating this render target would exceed any tilebuffer limits,
+       * spill it without advancing offset_B by its alignment padding. */
+      const uint32_t new_offset_B = aligned_B + size_B;
+      if (agx_tilebuffer_offset_fits(new_offset_B, nr_samples,
+                                     max_bytes_per_sample, tile_capacity)) {
+         if (aligned_B > offset_B && nr_holes < ARRAY_SIZE(holes))
+            holes[nr_holes++] =
+               (struct agx_tilebuffer_hole){offset_B, aligned_B};
+         tib->_offset_B[rt] = aligned_B;
+         offset_B = new_offset_B;
+         resident_B += size_B;
+      } else {
+         tib->spilled[rt] = true;
+         any_spilled = true;
+      }
+   }
+
+   if (resident_bytes_out)
+      *resident_bytes_out = resident_B;
+   if (any_spilled_out)
+      *any_spilled_out = any_spilled;
+   return offset_B;
+}
+
 /* Allocate each render target a tilebuffer offset in the order above, or
- * spill it once it no longer fits. Returns the bytes used per sample. */
+ * spill it once it no longer fits. When spilling leaves unused tilebuffer
+ * bytes, search the <= 2^8 target subsets to strictly maximize resident bytes
+ * (minimizing spilled DRAM traffic) while keeping any fitting first_mask
+ * targets resident. Returns the bytes used per sample. */
 static uint32_t
 agx_tilebuffer_allocate(struct agx_tilebuffer_layout *tib,
                         const enum pipe_format *formats, uint8_t nr_cbufs,
                         uint8_t nr_samples, unsigned max_bytes_per_sample,
                         unsigned tile_capacity, uint8_t first_mask)
 {
-   uint32_t offset_B = 0;
-   uint8_t order[] = {0, 1, 2, 3, 4, 5, 6, 7};
+   uint8_t order[AGX_MAX_RENDER_TARGETS] = {0, 1, 2, 3, 4, 5, 6, 7};
 
    /* Insertion sort: simple, stable, fast for small n, and free for n=1. */
    for (int i = 1; i < nr_cbufs; ++i) {
@@ -129,38 +251,78 @@ agx_tilebuffer_allocate(struct agx_tilebuffer_layout *tib,
       }
    }
 
+   uint32_t greedy_resident_B = 0;
+   bool any_spilled = false;
+   uint32_t offset_B = agx_tilebuffer_allocate_ordered(
+      tib, formats, order, nr_cbufs, nr_samples, max_bytes_per_sample,
+      tile_capacity, first_mask, BITFIELD_MASK(nr_cbufs), &greedy_resident_B,
+      &any_spilled);
+   if (!any_spilled || nr_samples == 0)
+      return offset_B;
+
+   const unsigned tile_sample_cap =
+      (tile_capacity / (MIN_TILE_SIZE_PX * nr_samples)) & ~7u;
+   const unsigned budget_B = MIN2(max_bytes_per_sample, tile_sample_cap);
+   if (greedy_resident_B >= budget_B)
+      return offset_B;
+
+   /* Keep all fitting first_mask targets pinned; optimize the remaining set. */
+   uint8_t pinned_mask = 0;
+   uint32_t pinned_B = 0;
+   uint8_t flex_rts[AGX_MAX_RENDER_TARGETS];
+   uint8_t flex_sizes[AGX_MAX_RENDER_TARGETS];
+   unsigned nr_flex = 0;
    for (unsigned i = 0; i < nr_cbufs; ++i) {
-      unsigned rt = order[i];
-      enum pipe_format format = formats[rt];
-      tib->logical_format[rt] = format;
-      tib->spilled[rt] = false;
-      tib->_offset_B[rt] = 0;
-
-      /* Padding only arises between the two groups. */
-      const uint32_t aligned_B =
-         align(offset_B, MAX2(format_align_B(format), 1));
-      assert((first_mask || aligned_B == offset_B) &&
-             "loop invariant ensured by the sort");
-      offset_B = aligned_B;
-
-      unsigned size_B = format_size_B(format);
-
-      /* If allocating this render target would exceed any tilebuffer limits, we
-       * need to spill it to memory. Otherwise, allocate it to the tilebuffer.
-       */
-      unsigned new_offset_B = offset_B + size_B;
-      bool fits = (new_offset_B <= max_bytes_per_sample) &&
-                  (ALIGN_POT(new_offset_B, 8) * MIN_TILE_SIZE_PX *
-                   nr_samples) <= tile_capacity;
-      if (fits) {
-         tib->_offset_B[rt] = offset_B;
-         offset_B = new_offset_B;
-      } else {
-         tib->spilled[rt] = true;
+      const unsigned rt = order[i];
+      if (formats[rt] == PIPE_FORMAT_NONE)
+         continue;
+      const unsigned sz = format_size_B(formats[rt]);
+      if ((first_mask & BITFIELD_BIT(rt)) && !tib->spilled[rt]) {
+         pinned_mask |= BITFIELD_BIT(rt);
+         pinned_B += sz;
+      } else if (!(first_mask & BITFIELD_BIT(rt))) {
+         flex_rts[nr_flex] = rt;
+         flex_sizes[nr_flex] = sz;
+         nr_flex++;
       }
    }
 
-   return offset_B;
+   if (nr_flex <= 1)
+      return offset_B;
+
+   struct agx_tilebuffer_layout best_tib = *tib;
+   uint32_t best_offset_B = offset_B;
+   uint32_t best_resident_B = greedy_resident_B;
+   const uint32_t total_subsets = 1u << nr_flex;
+
+   for (uint32_t s = 1; s < total_subsets; ++s) {
+      uint32_t sub_B = pinned_B;
+      uint8_t sub_mask = pinned_mask;
+      for (unsigned k = 0; k < nr_flex; ++k) {
+         if (s & BITFIELD_BIT(k)) {
+            sub_B += flex_sizes[k];
+            sub_mask |= BITFIELD_BIT(flex_rts[k]);
+         }
+      }
+      if (sub_B <= best_resident_B || sub_B > budget_B)
+         continue;
+
+      struct agx_tilebuffer_layout cand = *tib;
+      uint32_t cand_resident_B = 0;
+      const uint32_t cand_offset_B = agx_tilebuffer_allocate_ordered(
+         &cand, formats, order, nr_cbufs, nr_samples, max_bytes_per_sample,
+         tile_capacity, first_mask, sub_mask, &cand_resident_B, NULL);
+      if (cand_resident_B > best_resident_B) {
+         best_resident_B = cand_resident_B;
+         best_offset_B = cand_offset_B;
+         best_tib = cand;
+         if (best_resident_B == budget_B)
+            break;
+      }
+   }
+
+   *tib = best_tib;
+   return best_offset_B;
 }
 
 static struct agx_tilebuffer_layout
@@ -398,6 +560,30 @@ agx_tilebuffer_set_samples(struct agx_tilebuffer_layout *tib,
                            unsigned nr_samples)
 {
    assert(tib->nr_samples == 0 && "must not be initialized");
+
+   *tib = (tib->native_imageblock ? agx_build_tilebuffer_layout_for_imageblock
+                                  : agx_build_tilebuffer_layout_with_limits)(
+      tib->logical_format, ARRAY_SIZE(tib->logical_format), nr_samples,
+      tib->layered, tib->max_sample_size_B, tib->max_bytes_per_tile,
+      tib->max_samples_per_tile);
+}
+
+/*
+ * With variableMultisampleRate in an attachmentless render pass, a later draw
+ * may switch to a different rasterization sample count after an earlier draw
+ * already initialized the layout. Rebuild the attachmentless tilebuffer layout
+ * for the new sample count (tile size and limits may change).
+ */
+void
+agx_tilebuffer_reset_samples(struct agx_tilebuffer_layout *tib,
+                             unsigned nr_samples)
+{
+#ifndef NDEBUG
+   for (unsigned rt = 0; rt < ARRAY_SIZE(tib->logical_format); ++rt) {
+      assert(tib->logical_format[rt] == PIPE_FORMAT_NONE &&
+             "only attachmentless layouts may vary");
+   }
+#endif
 
    *tib = (tib->native_imageblock ? agx_build_tilebuffer_layout_for_imageblock
                                   : agx_build_tilebuffer_layout_with_limits)(

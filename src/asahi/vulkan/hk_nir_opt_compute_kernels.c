@@ -119,7 +119,7 @@ match_push_const_u32(nir_def *def, uint16_t *offset_out)
       def = alu->src[0].src.ssa;
    }
 
-   if (!def || def->bit_size != 32 ||
+   if (!def || def->bit_size != 32 || comp >= def->num_components ||
        nir_def_instr(def)->type != nir_instr_type_intrinsic)
       return false;
 
@@ -129,9 +129,16 @@ match_push_const_u32(nir_def *def, uint16_t *offset_out)
    if (!nir_src_is_const(intr->src[0]))
       return false;
 
-   uint64_t off = (uint64_t)nir_intrinsic_base(intr) +
-                  nir_src_as_uint(intr->src[0]) + (uint64_t)comp * 4u;
-   if ((off & 3u) != 0 || off + 4u > HK_MAX_PUSH_SIZE)
+   const int base_i = nir_intrinsic_base(intr);
+   if (base_i < 0)
+      return false;
+
+   uint64_t off = 0;
+   if (__builtin_add_overflow((uint64_t)base_i, nir_src_as_uint(intr->src[0]),
+                              &off) ||
+       __builtin_add_overflow(off, (uint64_t)comp * 4u, &off) ||
+       (off & 3u) != 0 || off > HK_MAX_PUSH_SIZE ||
+       HK_MAX_PUSH_SIZE - off < 4u)
       return false;
 
    *offset_out = (uint16_t)off;
@@ -190,20 +197,22 @@ match_scaled_sysval_comp(const nir_alu_src *asrc, nir_intrinsic_op op,
    nir_alu_instr *mul = nir_instr_as_alu(nir_def_instr(bm));
    if (mul->op == nir_op_imul) {
       for (unsigned ms = 0; ms < 2; ms++) {
+         const unsigned sw = mul->src[1 - ms].swizzle[0];
          if (match_sysval_alu_src(&mul->src[ms], op, &sc) && sc == comp &&
              nir_src_is_const(mul->src[1 - ms].src) &&
-             nir_src_comp_as_uint(mul->src[1 - ms].src,
-                                  mul->src[1 - ms].swizzle[0]) ==
-                wg_size[comp])
+             sw < nir_src_num_components(mul->src[1 - ms].src) &&
+             nir_src_comp_as_uint(mul->src[1 - ms].src, sw) == wg_size[comp])
             return true;
       }
    } else if (mul->op == nir_op_ishl) {
+      const unsigned sw = mul->src[1].swizzle[0];
       if (match_sysval_alu_src(&mul->src[0], op, &sc) && sc == comp &&
           nir_src_is_const(mul->src[1].src) &&
-          (1u << nir_src_comp_as_uint(mul->src[1].src,
-                                      mul->src[1].swizzle[0])) ==
-             wg_size[comp])
-         return true;
+          sw < nir_src_num_components(mul->src[1].src)) {
+         const uint64_t sh = nir_src_comp_as_uint(mul->src[1].src, sw);
+         if (sh < 16u && (1u << sh) == wg_size[comp])
+            return true;
+      }
    } else if (mul->op == nir_op_iadd && wg_size[comp] == 2) {
       unsigned sc0 = 0, sc1 = 0;
       if (match_sysval_alu_src(&mul->src[0], op, &sc0) && sc0 == comp &&
@@ -239,7 +248,10 @@ match_global_id_comp(nir_def *def, const uint16_t wg_size[3],
             unsigned c = m->src[0].swizzle[0];
             nir_def *s0 = vadd->src[0].src.ssa;
             nir_def *s1 = vadd->src[1].src.ssa;
-            if (nir_def_instr(s0)->type == nir_instr_type_intrinsic &&
+            if (c < 3 && c < vadd->def.num_components && s0->bit_size == 32 &&
+                s1->bit_size == 32 && vadd->src[0].swizzle[c] == c &&
+                vadd->src[1].swizzle[c] == c &&
+                nir_def_instr(s0)->type == nir_instr_type_intrinsic &&
                 nir_def_instr(s1)->type == nir_instr_type_intrinsic) {
                nir_intrinsic_op op0 =
                   nir_instr_as_intrinsic(nir_def_instr(s0))->intrinsic;
@@ -401,9 +413,11 @@ struct bool_term {
 };
 
 static bool
-collect_and_terms(nir_def *cond, bool negated, struct bool_term *out,
-                  unsigned *count, unsigned max_terms)
+collect_and_terms_depth(nir_def *cond, bool negated, struct bool_term *out,
+                        unsigned *count, unsigned max_terms, unsigned depth)
 {
+   if (depth > 32)
+      return false;
    cond = strip_mov(cond);
    if (!cond || cond->bit_size != 1 || cond->num_components != 1)
       return false;
@@ -411,20 +425,20 @@ collect_and_terms(nir_def *cond, bool negated, struct bool_term *out,
    if (nir_def_instr(cond)->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
       if (alu->op == nir_op_inot)
-         return collect_and_terms(alu->src[0].src.ssa, !negated, out, count,
-                                  max_terms);
+         return collect_and_terms_depth(alu->src[0].src.ssa, !negated, out,
+                                        count, max_terms, depth + 1);
 
       if (!negated && alu->op == nir_op_iand) {
-         return collect_and_terms(alu->src[0].src.ssa, false, out, count,
-                                  max_terms) &&
-                collect_and_terms(alu->src[1].src.ssa, false, out, count,
-                                  max_terms);
+         return collect_and_terms_depth(alu->src[0].src.ssa, false, out, count,
+                                        max_terms, depth + 1) &&
+                collect_and_terms_depth(alu->src[1].src.ssa, false, out, count,
+                                        max_terms, depth + 1);
       }
       if (negated && alu->op == nir_op_ior) {
-         return collect_and_terms(alu->src[0].src.ssa, true, out, count,
-                                  max_terms) &&
-                collect_and_terms(alu->src[1].src.ssa, true, out, count,
-                                  max_terms);
+         return collect_and_terms_depth(alu->src[0].src.ssa, true, out, count,
+                                        max_terms, depth + 1) &&
+                collect_and_terms_depth(alu->src[1].src.ssa, true, out, count,
+                                        max_terms, depth + 1);
       }
       if (alu->op == nir_op_bcsel) {
          nir_def *c = alu->src[0].src.ssa;
@@ -432,18 +446,26 @@ collect_and_terms(nir_def *cond, bool negated, struct bool_term *out,
          nir_def *e = alu->src[2].src.ssa;
          if (!negated) {
             if (is_const_bool(e, false))
-               return collect_and_terms(c, false, out, count, max_terms) &&
-                      collect_and_terms(t, false, out, count, max_terms);
+               return collect_and_terms_depth(c, false, out, count, max_terms,
+                                              depth + 1) &&
+                      collect_and_terms_depth(t, false, out, count, max_terms,
+                                              depth + 1);
             if (is_const_bool(t, false))
-               return collect_and_terms(c, true, out, count, max_terms) &&
-                      collect_and_terms(e, false, out, count, max_terms);
+               return collect_and_terms_depth(c, true, out, count, max_terms,
+                                              depth + 1) &&
+                      collect_and_terms_depth(e, false, out, count, max_terms,
+                                              depth + 1);
          } else {
             if (is_const_bool(t, true))
-               return collect_and_terms(c, true, out, count, max_terms) &&
-                      collect_and_terms(e, true, out, count, max_terms);
+               return collect_and_terms_depth(c, true, out, count, max_terms,
+                                              depth + 1) &&
+                      collect_and_terms_depth(e, true, out, count, max_terms,
+                                              depth + 1);
             if (is_const_bool(e, true))
-               return collect_and_terms(c, false, out, count, max_terms) &&
-                      collect_and_terms(t, true, out, count, max_terms);
+               return collect_and_terms_depth(c, false, out, count, max_terms,
+                                              depth + 1) &&
+                      collect_and_terms_depth(t, true, out, count, max_terms,
+                                              depth + 1);
          }
       }
    }
@@ -455,37 +477,42 @@ collect_and_terms(nir_def *cond, bool negated, struct bool_term *out,
 }
 
 static bool
+collect_and_terms(nir_def *cond, bool negated, struct bool_term *out,
+                  unsigned *count, unsigned max_terms)
+{
+   return collect_and_terms_depth(cond, negated, out, count, max_terms, 0);
+}
+
+static bool
 decompose_cmp_term(struct bool_term t, nir_def **lhs_out, nir_def **rhs_out,
                    bool *is_lt_out, bool *is_unsigned_out)
 {
    if (nir_def_instr(t.def)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(t.def));
-   nir_def *a = alu->src[0].src.ssa;
-   nir_def *b = alu->src[1].src.ssa;
 
    switch (alu->op) {
    case nir_op_ilt:
-      *lhs_out = a;
-      *rhs_out = b;
+      *lhs_out = alu->src[0].src.ssa;
+      *rhs_out = alu->src[1].src.ssa;
       *is_lt_out = !t.negated;
       *is_unsigned_out = false;
       return true;
    case nir_op_ige:
-      *lhs_out = a;
-      *rhs_out = b;
+      *lhs_out = alu->src[0].src.ssa;
+      *rhs_out = alu->src[1].src.ssa;
       *is_lt_out = t.negated;
       *is_unsigned_out = false;
       return true;
    case nir_op_ult:
-      *lhs_out = a;
-      *rhs_out = b;
+      *lhs_out = alu->src[0].src.ssa;
+      *rhs_out = alu->src[1].src.ssa;
       *is_lt_out = !t.negated;
       *is_unsigned_out = true;
       return true;
    case nir_op_uge:
-      *lhs_out = a;
-      *rhs_out = b;
+      *lhs_out = alu->src[0].src.ssa;
+      *rhs_out = alu->src[1].src.ssa;
       *is_lt_out = t.negated;
       *is_unsigned_out = true;
       return true;
@@ -786,6 +813,18 @@ strip_u2u32(nir_def *def)
 }
 
 static bool
+deref_access_safe(const nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_access(intr) &
+       (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_NON_TEMPORAL))
+      return false;
+   if (intr->intrinsic == nir_intrinsic_store_deref &&
+       nir_intrinsic_write_mask(intr) != 1)
+      return false;
+   return true;
+}
+
+static bool
 is_allowed_base_intrinsic(nir_intrinsic_op op)
 {
    switch (op) {
@@ -821,9 +860,9 @@ match_u32_byte_channel(nir_def *def, nir_def *px, unsigned *chan_out)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
 
-   /* u8x4 load: `u2u32(mov(px).c)` */
+   /* u8x4 load: `u2u32(mov(px).c)` (signed i2i32 sign-extends bytes >= 128). */
    if (px->bit_size == 8 && px->num_components == 4) {
-      if (alu->op != nir_op_u2u32 && alu->op != nir_op_i2i32)
+      if (alu->op != nir_op_u2u32)
          return false;
       nir_def *s = alu->src[0].src.ssa;
       if (s && nir_def_instr(s)->type == nir_instr_type_alu) {
@@ -1031,11 +1070,11 @@ match_rgba8_to_gray(nir_shader *s, uint32_t set_layout_count,
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (intr->intrinsic == nir_intrinsic_load_deref) {
-            if (load_intr)
+            if (load_intr || !deref_access_safe(intr))
                return false;
             load_intr = intr;
          } else if (intr->intrinsic == nir_intrinsic_store_deref) {
-            if (store_intr)
+            if (store_intr || !deref_access_safe(intr))
                return false;
             store_intr = intr;
          } else if (!is_allowed_base_intrinsic(intr->intrinsic)) {
@@ -1046,7 +1085,8 @@ match_rgba8_to_gray(nir_shader *s, uint32_t set_layout_count,
    if (!load_intr || !store_intr)
       return false;
 
-   /* Verify no extra nested `if` or `loop`. */
+   /* Verify no extra nested `if` or `loop`, and that load/store actually live
+    * inside the guarded body (not unguarded before outer_if). */
    foreach_list_typed(nir_cf_node, node, node, &impl->body) {
       if (node->type == nir_cf_node_if) {
          if (nir_cf_node_as_if(node) != outer_if)
@@ -1060,6 +1100,20 @@ match_rgba8_to_gray(nir_shader *s, uint32_t set_layout_count,
       } else if (node->type != nir_cf_node_block) {
          return false;
       }
+   }
+   if (!early_ret) {
+      if (!exec_list_is_singular(body_list))
+         return false;
+      nir_block *body_blk = nir_cf_node_as_block(
+         exec_node_data(nir_cf_node, exec_list_get_head(body_list), node));
+      if (load_intr->instr.block != body_blk ||
+          store_intr->instr.block != body_blk)
+         return false;
+   } else {
+      unsigned after_idx = nir_if_last_else_block(outer_if)->index;
+      if (load_intr->instr.block->index <= after_idx ||
+          store_intr->instr.block->index <= after_idx)
+         return false;
    }
 
    /* Must load u32 (or u8x4) from src[y * src_stride + x] and store u8 to dst[y * dst_stride + x]. */
@@ -1260,35 +1314,41 @@ match_ge_2(nir_def *cond, nir_def **val_out)
    if (!cond || cond->bit_size != 1 || nir_def_instr(cond)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
-   nir_def *a = strip_mov(alu->src[0].src.ssa);
-   nir_def *b = strip_mov(alu->src[1].src.ssa);
-   if ((alu->op == nir_op_ige || alu->op == nir_op_uge) &&
-       is_const_u_any(b, 2)) {
-      *val_out = a;
-      return true;
-   }
-   if ((alu->op == nir_op_ilt || alu->op == nir_op_ult) &&
-       is_const_u_any(a, 1)) {
-      *val_out = b;
-      return true;
+   if (alu->op == nir_op_ige || alu->op == nir_op_uge) {
+      nir_def *a = strip_mov(alu->src[0].src.ssa);
+      nir_def *b = strip_mov(alu->src[1].src.ssa);
+      if (is_const_u_any(b, 2)) {
+         *val_out = a;
+         return true;
+      }
+   } else if (alu->op == nir_op_ilt || alu->op == nir_op_ult) {
+      nir_def *a = strip_mov(alu->src[0].src.ssa);
+      nir_def *b = strip_mov(alu->src[1].src.ssa);
+      if (is_const_u_any(a, 1)) {
+         *val_out = b;
+         return true;
+      }
    }
    return false;
 }
 
 /* Collect leaves of an `imax`/`umax` tree of u2u32(load_u8) values. */
 static bool
-collect_max_loads(nir_def *def, nir_intrinsic_instr **loads, unsigned *count,
-                  unsigned max_loads)
+collect_max_loads_depth(nir_def *def, nir_intrinsic_instr **loads,
+                        unsigned *count, unsigned max_loads, unsigned depth)
 {
+   if (depth > 32)
+      return false;
    def = strip_mov(def);
    if (!def)
       return false;
    if (nir_def_instr(def)->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
       if (alu->op == nir_op_imax || alu->op == nir_op_umax) {
-         return collect_max_loads(alu->src[0].src.ssa, loads, count,
-                                  max_loads) &&
-                collect_max_loads(alu->src[1].src.ssa, loads, count, max_loads);
+         return collect_max_loads_depth(alu->src[0].src.ssa, loads, count,
+                                        max_loads, depth + 1) &&
+                collect_max_loads_depth(alu->src[1].src.ssa, loads, count,
+                                        max_loads, depth + 1);
       }
    }
    nir_def *u = strip_u2u32(def);
@@ -1303,32 +1363,42 @@ collect_max_loads(nir_def *def, nir_intrinsic_instr **loads, unsigned *count,
 
 /* Collect leaves of an OR / bcsel(..., true, ...) chain of `load >= 2` terms. */
 static bool
-collect_ge2_or_loads(nir_def *cond, nir_intrinsic_instr **loads,
-                     unsigned *count, unsigned max_loads)
+collect_ge2_or_loads_depth(nir_def *cond, nir_intrinsic_instr **loads,
+                           unsigned *count, unsigned max_loads, unsigned depth)
 {
+   if (depth > 32)
+      return false;
    cond = strip_mov(cond);
    if (!cond || cond->bit_size != 1 ||
        nir_def_instr(cond)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
    if (alu->op == nir_op_ior) {
-      return collect_ge2_or_loads(alu->src[0].src.ssa, loads, count,
-                                  max_loads) &&
-             collect_ge2_or_loads(alu->src[1].src.ssa, loads, count, max_loads);
+      return collect_ge2_or_loads_depth(alu->src[0].src.ssa, loads, count,
+                                        max_loads, depth + 1) &&
+             collect_ge2_or_loads_depth(alu->src[1].src.ssa, loads, count,
+                                        max_loads, depth + 1);
    }
    if (alu->op == nir_op_bcsel) {
       if (is_const_bool(alu->src[1].src.ssa, true))
-         return collect_ge2_or_loads(alu->src[0].src.ssa, loads, count,
-                                     max_loads) &&
-                collect_ge2_or_loads(alu->src[2].src.ssa, loads, count,
-                                     max_loads);
+         return collect_ge2_or_loads_depth(alu->src[0].src.ssa, loads, count,
+                                           max_loads, depth + 1) &&
+                collect_ge2_or_loads_depth(alu->src[2].src.ssa, loads, count,
+                                           max_loads, depth + 1);
       if (is_const_bool(alu->src[2].src.ssa, true))
          return false;
    }
    nir_def *v = NULL;
    if (!match_ge_2(cond, &v))
       return false;
-   return collect_max_loads(v, loads, count, max_loads);
+   return collect_max_loads_depth(v, loads, count, max_loads, 0);
+}
+
+static bool
+collect_ge2_or_loads(nir_def *cond, nir_intrinsic_instr **loads,
+                     unsigned *count, unsigned max_loads)
+{
+   return collect_ge2_or_loads_depth(cond, loads, count, max_loads, 0);
 }
 
 static bool
@@ -1892,12 +1962,17 @@ match_canny_hysteresis(nir_shader *s, uint32_t set_layout_count,
             return false;
          if (instr->type == nir_instr_type_intrinsic) {
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_load_deref)
+            if (intr->intrinsic == nir_intrinsic_load_deref) {
+               if (!deref_access_safe(intr))
+                  return false;
                total_loads++;
-            else if (intr->intrinsic == nir_intrinsic_store_deref)
+            } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+               if (!deref_access_safe(intr))
+                  return false;
                total_stores++;
-            else if (!is_allowed_base_intrinsic(intr->intrinsic))
+            } else if (!is_allowed_base_intrinsic(intr->intrinsic)) {
                return false;
+            }
          }
       }
    }
@@ -2457,12 +2532,17 @@ match_canny_nms(nir_shader *s, uint32_t set_layout_count,
             return false;
          if (instr->type == nir_instr_type_intrinsic) {
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_load_deref)
+            if (intr->intrinsic == nir_intrinsic_load_deref) {
+               if (!deref_access_safe(intr))
+                  return false;
                total_loads++;
-            else if (intr->intrinsic == nir_intrinsic_store_deref)
+            } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+               if (!deref_access_safe(intr))
+                  return false;
                total_stores++;
-            else if (!is_allowed_base_intrinsic(intr->intrinsic))
+            } else if (!is_allowed_base_intrinsic(intr->intrinsic)) {
                return false;
+            }
          }
       }
    }
@@ -2706,12 +2786,17 @@ match_canny_finalize(nir_shader *s, uint32_t set_layout_count,
             return false;
          if (instr->type == nir_instr_type_intrinsic) {
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_load_deref)
+            if (intr->intrinsic == nir_intrinsic_load_deref) {
+               if (!deref_access_safe(intr))
+                  return false;
                total_loads++;
-            else if (intr->intrinsic == nir_intrinsic_store_deref)
+            } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+               if (!deref_access_safe(intr))
+                  return false;
                total_stores++;
-            else if (!is_allowed_base_intrinsic(intr->intrinsic))
+            } else if (!is_allowed_base_intrinsic(intr->intrinsic)) {
                return false;
+            }
          }
       }
    }
@@ -4795,7 +4880,7 @@ hoist_matcher_invariants(nir_shader *s)
          }
          if (hoist) {
             nir_instr_remove(instr);
-            nir_instr_insert_after_block(start, instr);
+            nir_instr_insert(nir_after_block_before_jump(start), instr);
             progress = true;
          }
       }
@@ -4821,7 +4906,8 @@ materialize_vector_alu_srcs(nir_shader *s)
          unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
          for (unsigned i = 0; i < num_srcs; i++) {
             nir_def *src = alu->src[i].src.ssa;
-            if (src->num_components <= 1)
+            if (nir_ssa_alu_instr_src_components(alu, i) != 1 ||
+                src->num_components <= 1)
                continue;
             b.cursor = nir_before_instr(instr);
             nir_def *ext = nir_channel(&b, src, alu->src[i].swizzle[0]);
@@ -6043,7 +6129,7 @@ resolve_ssbo_binding(const struct hk_descriptor_state *desc,
       const struct hk_descriptor_set_binding_layout *bl =
          &ds->layout->binding[b->binding];
       if (bl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
-          bl->offset != b->descriptor_offset_B)
+          bl->array_size != 1 || bl->offset != b->descriptor_offset_B)
          return false;
       if (bl->flags &
           (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |

@@ -137,7 +137,7 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
       'ASAHI_MESA_DEBUG=verify',
       'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
       'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
-      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=6,3,0,4',
+      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=5,4,0,4,1',
       'VK_DRIVER_FILES=' + _dev_icd.full_path(),
     ],
     depends : [_dev_icd, libvulkan_asahi],
@@ -158,7 +158,7 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
       'ASAHI_MESA_DEBUG=verify',
       'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
       'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1',
-      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=6,3,0,4',
+      'ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=4,5,0,4,2',
       'VK_DRIVER_FILES=' + _dev_icd.full_path(),
     ],
     depends : [_dev_icd, libvulkan_asahi],
@@ -349,6 +349,47 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
     suite : ['asahi'],
   )
 
+  # Standalone compute mipmap blits record source and destination attachments
+  # in DRM_ASAHI_SET_COMPUTE_ATTACHMENTS across block-mip, compressed raw-write
+  # and uncompressed GPU-tiled paths.
+  test(
+    'brl-g17p-mip-blit-attachments',
+    prog_python,
+    args : [
+      files('../gallium/drivers/asahi/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      hk_vulkan_mip_blit_attachments,
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g17p',
+      'ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_asahi],
+    suite : ['asahi'],
+  )
+
+  # Multi-dispatch compute meta upload and copy loops record compute attachments
+  # on every emitted compute stream when G18G's per-stream launch cap rotates
+  # mid-loop.
+  test(
+    'brl-g18g-meta-loop-attachments',
+    prog_python,
+    args : [
+      files('../gallium/drivers/asahi/tests/run-shim.py'),
+      libasahi_noop_drm_shim,
+      hk_vulkan_mip_blit_attachments,
+      '--g18g-loop-split',
+    ],
+    env : [
+      'ASAHI_SHIM_CHIP=g18g',
+      'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1',
+      'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+    ],
+    depends : [_dev_icd, libvulkan_asahi],
+    suite : ['asahi'],
+  )
+
   # Aliased compressed attachments over host-filled memory; recorded and
   # submitted, not executed (the hardware run needs the GPU).
   test(
@@ -522,7 +563,8 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
         files('../gallium/drivers/asahi/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_descriptor_buffer_texel,
-      ] + (chip == 'g17s' ? ['m5'] : []),
+        'strict',
+      ],
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
         'VK_DRIVER_FILES=' + _dev_icd.full_path(),

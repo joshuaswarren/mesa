@@ -142,6 +142,7 @@ struct dri_image {
    void *loader_private;
 
    bool imported_dmabuf;
+   bool p030_as_p010;
    /**
     * Provided by EGL_EXT_image_dma_buf_import.
     */

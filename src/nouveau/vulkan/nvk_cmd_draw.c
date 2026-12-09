@@ -600,7 +600,7 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
     * 32-bit pointer for this in 3D rather than a full 48 like we have for
     * compute.
     */
-   P_IMMD(p, NV9097, SET_SHADER_LOCAL_MEMORY_WINDOW, 0xff << 24);
+   P_IMMD(p, NV9097, SET_SHADER_LOCAL_MEMORY_WINDOW, 0xffu << 24);
 
    for (uint32_t group = 0; group < 5; group++) {
       for (uint32_t slot = 0; slot < 16; slot++) {
@@ -861,12 +861,14 @@ nvk_cmd_buffer_begin_graphics(struct nvk_cmd_buffer *cmd,
       }
    }
 
+   cmd->vk.last_graphics_pipeline = NULL;
    cmd->state.gfx.shaders_dirty = ~0;
 }
 
 void
 nvk_cmd_invalidate_graphics_state(struct nvk_cmd_buffer *cmd)
 {
+   cmd->vk.last_graphics_pipeline = NULL;
    vk_dynamic_graphics_state_dirty_all(&cmd->vk.dynamic_graphics_state);
 
    /* From the Vulkan 1.3.275 spec:
@@ -1912,6 +1914,7 @@ nvk_cmd_bind_graphics_shader(struct nvk_cmd_buffer *cmd,
                              struct nvk_shader *shader)
 {
    assert(stage < ARRAY_SIZE(cmd->state.gfx.shaders));
+   cmd->vk.last_graphics_pipeline = NULL;
    if (cmd->state.gfx.shaders[stage] == shader)
       return;
 
@@ -2726,9 +2729,12 @@ nvk_flush_vp_state(struct nvk_cmd_buffer *cmd)
    struct nv_push *p =
       nvk_cmd_buffer_push(cmd, 18 * viewport_count + 4 * NVK_MAX_VIEWPORTS);
 
-   /* Nothing to do for MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT */
-
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
+   /* The runtime only flags viewports and scissors that changed, but slots
+    * at or past the old count may never have been written to the hardware,
+    * so re-emit them all when the count changes.
+    */
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE) ||
        vp_broadcast_dirty) {
@@ -2750,7 +2756,9 @@ nvk_flush_vp_state(struct nvk_cmd_buffer *cmd)
          P_IMMD(p, NV9097, SET_SCISSOR_ENABLE(i), V_FALSE);
    }
 
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS) || vp_broadcast_dirty) {
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS) ||
+       vp_broadcast_dirty) {
       for (unsigned i = 0; i < scissor_count; i++) {
          const VkRect2D *s = &dyn->vp.scissors[need_turing_vp_broadcast ? 0 : i];
          nvk_emit_scissor(cmd, p, s, i);
@@ -4034,7 +4042,7 @@ nvk_mme_set_write_mask(struct mme_builder *b)
       mme_free_reg(b, val);
 
       /* Check if all masks are common */
-      struct mme_value temp = mme_add(b, mask, mme_imm(BITFIELD_RANGE(0, 4)));
+      struct mme_value temp = mme_and(b, mask, mme_imm(BITFIELD_RANGE(0, 4)));
       mme_if(b, ine, first, temp) {
          mme_mov_to(b, common_mask, mme_zero());
       }
@@ -4048,6 +4056,50 @@ nvk_mme_set_write_mask(struct mme_builder *b)
    mme_mthd(b, NV9097_SET_SINGLE_CT_WRITE_CONTROL);
    mme_emit(b, common_mask);
 }
+
+const struct nvk_mme_test_case nvk_mme_set_write_mask_tests[] = {{
+   .params = (uint32_t[]) { 1, 0x0 },
+   .expected = (struct nvk_mme_mthd_data[]) {
+      { NV9097_SET_CT_WRITE(0), 0x0000 },
+      { NV9097_SET_SINGLE_CT_WRITE_CONTROL, 1 },
+      { }
+   },
+}, {
+   .params = (uint32_t[]) { 1, 0xf },
+   .expected = (struct nvk_mme_mthd_data[]) {
+      { NV9097_SET_CT_WRITE(0), 0x1111 },
+      { NV9097_SET_SINGLE_CT_WRITE_CONTROL, 1 },
+      { }
+   },
+}, {
+   .params = (uint32_t[]) { 8, 0x0f0f8421 },
+   .expected = (struct nvk_mme_mthd_data[]) {
+      { NV9097_SET_CT_WRITE(0), 0x0001 },
+      { NV9097_SET_CT_WRITE(1), 0x0010 },
+      { NV9097_SET_CT_WRITE(2), 0x0100 },
+      { NV9097_SET_CT_WRITE(3), 0x1000 },
+      { NV9097_SET_CT_WRITE(4), 0x1111 },
+      { NV9097_SET_CT_WRITE(5), 0x0000 },
+      { NV9097_SET_CT_WRITE(6), 0x1111 },
+      { NV9097_SET_CT_WRITE(7), 0x0000 },
+      { NV9097_SET_SINGLE_CT_WRITE_CONTROL, 0 },
+      { }
+   },
+}, {
+   .params = (uint32_t[]) { 8, 0xffffffff },
+   .expected = (struct nvk_mme_mthd_data[]) {
+      { NV9097_SET_CT_WRITE(0), 0x1111 },
+      { NV9097_SET_CT_WRITE(1), 0x1111 },
+      { NV9097_SET_CT_WRITE(2), 0x1111 },
+      { NV9097_SET_CT_WRITE(3), 0x1111 },
+      { NV9097_SET_CT_WRITE(4), 0x1111 },
+      { NV9097_SET_CT_WRITE(5), 0x1111 },
+      { NV9097_SET_CT_WRITE(6), 0x1111 },
+      { NV9097_SET_CT_WRITE(7), 0x1111 },
+      { NV9097_SET_SINGLE_CT_WRITE_CONTROL, 1 },
+      { }
+   },
+}, {}};
 
 static void
 nvk_flush_cb_state(struct nvk_cmd_buffer *cmd)

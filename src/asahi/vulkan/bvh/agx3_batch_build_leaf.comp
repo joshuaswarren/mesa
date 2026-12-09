@@ -3,12 +3,14 @@
 #include "vk_bvh_defines.h"
 #define VK_USED_BUILD_FLAGS VK_LEAF_BUILD_FLAGS
 #define VK_BATCH_LEAVES 1
+#ifndef HK_GEN1_BATCH_LEAVES
 /* An M5 image starts at the reference rounded up to its 1 KiB alignment
  * (hk_as_native_va()): the reference itself is the structure's buffer
  * address, which may be 256-byte aligned. The IR keeps the reference for
  * serialization, and the encoder resolves it to the image. */
 #include "../../libagx/m5_as_metadata.h"
 #define VK_BVH_AS_ADDRESS(reference) LIBAGX_M5_AS_IMAGE_ADDRESS(reference)
+#endif
 uvec3 batch_global_id;
 #define gl_GlobalInvocationID batch_global_id
 #define main build_leaf_body
@@ -26,12 +28,30 @@ struct hk_leaf_task {
 TYPE(hk_leaf_task, 8);
 layout(push_constant) uniform BATCH_CONSTS {
    REF(hk_leaf_task) tasks;
+#ifdef HK_GEN1_BATCH_LEAVES
+   uint single_geom;
+   uint pad;
+#endif
 };
 void main()
 {
-   hk_leaf_task task = DEREF(INDEX(hk_leaf_task, tasks, gl_WorkGroupID.x));
-   args = task.leaf;
-   batch_global_id = uvec3(task.first + gl_LocalInvocationID.x, 0, 0);
-   if (gl_LocalInvocationID.x < task.count)
+#ifdef HK_GEN1_BATCH_LEAVES
+   if (single_geom != 0u) {
+      REF(hk_leaf_task) task = INDEX(hk_leaf_task, tasks, 0);
+      uint idx = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+      if (idx >= DEREF(task).count)
+         return;
+      args = DEREF(task).leaf;
+      batch_global_id = uvec3(idx, 0, 0);
       build_leaf_body();
+      return;
+   }
+#endif
+   REF(hk_leaf_task) task = INDEX(hk_leaf_task, tasks, gl_WorkGroupID.x);
+   if (gl_LocalInvocationID.x >= DEREF(task).count)
+      return;
+
+   args = DEREF(task).leaf;
+   batch_global_id = uvec3(DEREF(task).first + gl_LocalInvocationID.x, 0, 0);
+   build_leaf_body();
 }

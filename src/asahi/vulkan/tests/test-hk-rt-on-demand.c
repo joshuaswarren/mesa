@@ -14,6 +14,7 @@
 /* The driver headers see the same NDEBUG as the linked driver. */
 #undef NDEBUG
 #include <assert.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +34,7 @@ static uint64_t next_va = UINT64_C(0x2000000000);
    do {                                                                        \
       if (!(cond)) {                                                           \
          fprintf(stderr, "FAIL: %s\n", name);                                  \
-         ++failures;                                                           \
+         __atomic_fetch_add(&failures, 1, __ATOMIC_RELAXED);                   \
       }                                                                        \
    } while (0)
 
@@ -48,9 +49,9 @@ struct agx_va *
 __wrap_agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
                     enum agx_va_flags flags, uint64_t fixed_va)
 {
-   ++va_allocs;
+   __atomic_fetch_add(&va_allocs, 1, __ATOMIC_RELAXED);
    if (fixed_va == RQ_CODE_ALIAS_VA) {
-      ++alias_attempts;
+      __atomic_fetch_add(&alias_attempts, 1, __ATOMIC_RELAXED);
       if (fail_code_alias)
          return NULL;
    }
@@ -58,10 +59,13 @@ __wrap_agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
    assert(va);
    va->flags = flags;
    va->size_B = size_B;
-   va->addr = fixed_va ? fixed_va : next_va;
-   if (!fixed_va)
-      next_va += ALIGN_POT(size_B, UINT64_C(0x4000));
-   ++va_live;
+   if (fixed_va) {
+      va->addr = fixed_va;
+   } else {
+      const uint64_t aligned = ALIGN_POT(size_B, UINT64_C(0x4000));
+      va->addr = __atomic_fetch_add(&next_va, aligned, __ATOMIC_RELAXED);
+   }
+   __atomic_fetch_add(&va_live, 1, __ATOMIC_RELAXED);
    return va;
 }
 
@@ -70,8 +74,8 @@ __wrap_agx_va_free(struct agx_device *dev, struct agx_va *va, bool unbind)
 {
    if (!va)
       return;
-   assert(va_live);
-   --va_live;
+   const unsigned prev = __atomic_fetch_sub(&va_live, 1, __ATOMIC_RELAXED);
+   assert(prev > 0);
    free(va);
 }
 
@@ -79,9 +83,9 @@ struct agx_bo *
 __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
                      enum agx_bo_flags flags, const char *label)
 {
-   ++bo_creates;
+   __atomic_fetch_add(&bo_creates, 1, __ATOMIC_RELAXED);
    if (label && !strcmp(label, "Gen1 ray query programs"))
-      ++code_bos;
+      __atomic_fetch_add(&code_bos, 1, __ATOMIC_RELAXED);
    struct agx_bo *bo = calloc(1, sizeof(*bo));
    assert(bo);
    bo->size = size;
@@ -93,10 +97,10 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
    assert(bo->_map);
    bo->va = calloc(1, sizeof(*bo->va));
    assert(bo->va);
-   bo->va->addr = next_va;
+   const uint64_t aligned = ALIGN_POT((uint64_t)size, UINT64_C(0x4000));
+   bo->va->addr = __atomic_fetch_add(&next_va, aligned, __ATOMIC_RELAXED);
    bo->va->size_B = size;
-   next_va += ALIGN_POT((uint64_t)size, UINT64_C(0x4000));
-   ++bo_live;
+   __atomic_fetch_add(&bo_live, 1, __ATOMIC_RELAXED);
    return bo;
 }
 
@@ -105,8 +109,8 @@ __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
 {
    if (!bo)
       return;
-   assert(bo_live);
-   --bo_live;
+   const unsigned prev = __atomic_fetch_sub(&bo_live, 1, __ATOMIC_RELAXED);
+   assert(prev > 0);
    free(bo->_map);
    free(bo->va);
    free(bo);
@@ -117,9 +121,9 @@ __wrap_agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t address,
                    size_t size, uint64_t offset, uint32_t flags)
 {
    if (flags & DRM_ASAHI_BIND_UNBIND)
-      ++unbinds;
+      __atomic_fetch_add(&unbinds, 1, __ATOMIC_RELAXED);
    else
-      ++binds;
+      __atomic_fetch_add(&binds, 1, __ATOMIC_RELAXED);
    return 0;
 }
 
@@ -398,6 +402,90 @@ test_cache_key(void)
    free(pdev);
 }
 
+struct concurrent_init_ctx {
+   pthread_barrier_t barrier;
+   const struct vk_features *features;
+   const uint8_t *ref_code;
+   const uint8_t *ref_ift;
+   const uint8_t *ref_state;
+   size_t ref_state_size;
+   unsigned rounds;
+};
+
+static void *
+concurrent_init_worker(void *arg)
+{
+   struct concurrent_init_ctx *ctx = arg;
+   for (unsigned r = 0; r < ctx->rounds; ++r) {
+      struct hk_device *dev = new_device(AGX_CHIP_G17P, rt_kernel, ctx->features);
+      pthread_barrier_wait(&ctx->barrier);
+      const VkResult result = hk_device_init_accel_struct_state(dev);
+      T("concurrent RT init: succeeds", result == VK_SUCCESS);
+      if (result == VK_SUCCESS) {
+         T("concurrent RT init: code matches reference",
+           dev->gen1_rq_code && dev->gen1_rq_code->size == RQ_CODE_BYTES &&
+              memcmp(dev->gen1_rq_code->_map, ctx->ref_code, RQ_CODE_BYTES) == 0);
+         T("concurrent RT init: IFT matches reference",
+           dev->gen1_rq_ift && dev->gen1_rq_ift->size == 0x4000 &&
+              memcmp(dev->gen1_rq_ift->_map, ctx->ref_ift, 0x4000) == 0);
+         T("concurrent RT init: user state matches reference",
+           dev->gen1_rq_state && dev->gen1_rq_state->size == ctx->ref_state_size &&
+              memcmp(dev->gen1_rq_state->_map, ctx->ref_state,
+                     ctx->ref_state_size) == 0);
+      }
+      hk_gen1_rq_finish(dev);
+      free(dev);
+   }
+   return NULL;
+}
+
+/* Concurrent vkCreateDevice() calls with ray tracing enabled must not race on
+ * shared scratch while generating or verifying the Gen1 runtime image. */
+static void
+test_concurrent_device_init(const struct vk_features *features)
+{
+   reset_counts();
+   struct hk_device *ref = new_device(AGX_CHIP_G17P, rt_kernel, features);
+   const VkResult ref_res = hk_device_init_accel_struct_state(ref);
+   T("concurrent RT init: reference succeeds", ref_res == VK_SUCCESS);
+   assert(ref_res == VK_SUCCESS && ref->gen1_rq_code && ref->gen1_rq_ift &&
+          ref->gen1_rq_state);
+
+   uint8_t *ref_code = malloc(RQ_CODE_BYTES);
+   uint8_t *ref_ift = malloc(0x4000);
+   const size_t ref_state_size = ref->gen1_rq_state->size;
+   uint8_t *ref_state = malloc(ref_state_size);
+   assert(ref_code && ref_ift && ref_state);
+   memcpy(ref_code, ref->gen1_rq_code->_map, RQ_CODE_BYTES);
+   memcpy(ref_ift, ref->gen1_rq_ift->_map, 0x4000);
+   memcpy(ref_state, ref->gen1_rq_state->_map, ref_state_size);
+   hk_gen1_rq_finish(ref);
+   free(ref);
+
+   enum { NUM_THREADS = 8, ROUNDS = 4 };
+   struct concurrent_init_ctx ctx = {
+      .features = features,
+      .ref_code = ref_code,
+      .ref_ift = ref_ift,
+      .ref_state = ref_state,
+      .ref_state_size = ref_state_size,
+      .rounds = ROUNDS,
+   };
+   assert(pthread_barrier_init(&ctx.barrier, NULL, NUM_THREADS) == 0);
+
+   pthread_t threads[NUM_THREADS];
+   for (unsigned i = 0; i < NUM_THREADS; ++i)
+      assert(pthread_create(&threads[i], NULL, concurrent_init_worker, &ctx) == 0);
+   for (unsigned i = 0; i < NUM_THREADS; ++i)
+      assert(pthread_join(threads[i], NULL) == 0);
+
+   pthread_barrier_destroy(&ctx.barrier);
+   T("concurrent RT init: no leaked BOs or VAs", bo_live == 0 && va_live == 0);
+   free(ref_code);
+   free(ref_ift);
+   free(ref_state);
+}
+
 int
 main(void)
 {
@@ -434,6 +522,8 @@ main(void)
    setenv("ASAHI_G17P_RT_DISABLE", "1", 1);
    test_device_with_rt("ray query ignores the retired environment opt-out", &rq);
    unsetenv("ASAHI_G17P_RT_DISABLE");
+
+   test_concurrent_device_init(&rq);
 
    test_cache_key();
 

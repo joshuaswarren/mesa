@@ -449,6 +449,8 @@ if with_tests and not with_nir_headers_only
           'tests/lower_alu_width_tests.cpp',
           'tests/lower_blend_tests.cpp',
           'tests/lower_discard_if_tests.cpp',
+          'tests/lower_subgroups_partitioned_tests.cpp',
+          'tests/lower_tex_yuv_tests.cpp',
           'tests/minimize_call_live_states_test.cpp',
           'tests/mod_analysis_tests.cpp',
           'tests/negative_equal_tests.cpp',

@@ -1491,10 +1491,209 @@ test_unit_axis_wgid_matchers(void)
    HK_EVAL_CHECK(!hk_nir_dispatch_zero_base(nz_z));
 }
 
+static void
+check_push_base_wrap(void)
+{
+   /* Negative base (-4) + offset 4 wraps in uint64_t to 0 <= 64. */
+   {
+      nir_shader *s = build_linear_shader(
+         HK_IDENTITY_COPY4_LINEAR_COPY, glsl_float_type(),
+         ACCESS_NON_WRITEABLE, false, false, 4, 0, 0, 8);
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_push_constant)
+               nir_intrinsic_set_base(intr, -4);
+         }
+      }
+      struct hk_identity_copy4 info = {0};
+      nir_shader *alt = hk_nir_copy_identity4(s, &info);
+      HK_EVAL_CHECK(alt == NULL);
+      ralloc_free(s);
+   }
+
+   /* 64-bit push offset 0xfffffffffffffffc wraps byte_off + 4 to 0 <= 64. */
+   {
+      nir_shader *s = build_linear_shader(
+         HK_IDENTITY_COPY4_LINEAR_COPY, glsl_float_type(),
+         ACCESS_NON_WRITEABLE, false, false, 0, 0, 0, 4);
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_push_constant) {
+               b.cursor = nir_before_instr(instr);
+               nir_src_rewrite(&intr->src[0],
+                               nir_imm_int64(&b, (int64_t)UINT64_C(0xfffffffffffffffc)));
+            }
+         }
+      }
+      struct hk_identity_copy4 info = {0};
+      nir_shader *alt = hk_nir_copy_identity4(s, &info);
+      HK_EVAL_CHECK(alt == NULL);
+      ralloc_free(s);
+   }
+
+   /* Negative push range must be rejected. */
+   {
+      nir_shader *s = build_linear_shader(
+         HK_IDENTITY_COPY4_LINEAR_COPY, glsl_float_type(),
+         ACCESS_NON_WRITEABLE, false, false, 0, 0, 0, 4);
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_push_constant)
+               nir_intrinsic_set_range(intr, -4);
+         }
+      }
+      struct hk_identity_copy4 info = {0};
+      nir_shader *alt = hk_nir_copy_identity4(s, &info);
+      HK_EVAL_CHECK(alt == NULL);
+      ralloc_free(s);
+   }
+}
+
+static void
+check_fadd_dual_num_uniforms(void)
+{
+   nir_shader *orig = build_linear_shader(
+      HK_IDENTITY_COPY4_LINEAR_FADD, glsl_float_type(),
+      ACCESS_NON_WRITEABLE, false, false, 0, 0, 0, 4);
+   struct hk_identity_copy4 info = {0};
+   nir_shader *dual = hk_nir_copy_identity4_fadd_dual(orig, &info);
+   HK_EVAL_CHECK(dual != NULL);
+   nir_validate_shader(dual, "fadd_dual num_uniforms");
+   const uint32_t expected =
+      hk_dual_write_push_offset(info.push_bytes) +
+      sizeof(struct hk_dual_copy_push);
+   HK_EVAL_CHECK(dual->num_uniforms >= expected);
+   ralloc_free(dual);
+   ralloc_free(orig);
+}
+
+static void
+check_linear_push_bytes_limit(void)
+{
+   /* Shaders with push constant blocks larger than HK_COMPUTE_OPT_PUSH_BYTES
+    * must be rejected so fadd_dual cannot place its sideband push fields
+    * inside the application's push range. */
+   nir_shader *orig = build_linear_shader(
+      HK_IDENTITY_COPY4_LINEAR_FADD, glsl_float_type(),
+      ACCESS_NON_WRITEABLE, false, false, 0, 0, 0, 128);
+   struct hk_identity_copy4 info = {0};
+   nir_shader *alt = hk_nir_copy_identity4(orig, &info);
+   HK_EVAL_CHECK(alt == NULL);
+   nir_shader *dual = hk_nir_copy_identity4_fadd_dual(orig, &info);
+   HK_EVAL_CHECK(dual == NULL);
+   ralloc_free(orig);
+}
+
+static void
+check_pad4d_readonly_dst(void)
+{
+   const uint16_t in_off[4] = { 0, 4, 8, 12 };
+   const uint16_t out_off[4] = { 16, 20, 24, 28 };
+   const uint32_t pad_idx[4] = { 0, 1, 2, 3 };
+   nir_shader *orig = build_pad4d_shader(in_off, out_off, pad_idx, 32, false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(orig);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_vulkan_resource_index &&
+             nir_intrinsic_binding(intr) == 2) {
+            nir_intrinsic_set_resource_type(
+               intr, nir_resource_type_read_only_storage_buffer);
+         }
+      }
+   }
+   struct hk_identity_copy4 info = {0};
+   nir_shader *alt = hk_nir_copy_identity4(orig, &info);
+   HK_EVAL_CHECK(alt == NULL);
+   ralloc_free(orig);
+}
+
+static void
+check_im2col_null_orig(void)
+{
+   struct hk_pack_loop_bound lb = {0};
+   HK_EVAL_CHECK(hk_nir_im2col_vec4(NULL) == NULL);
+   HK_EVAL_CHECK(hk_nir_im2col_vec4_with_bound(NULL, &lb) == NULL);
+}
+
+static void
+check_im2col_no_entrypoint(void)
+{
+   nir_shader *s = nir_shader_create(NULL, MESA_SHADER_COMPUTE,
+                                     &agx_nir_options);
+   s->info.workgroup_size[0] = 16;
+   s->info.workgroup_size[1] = 16;
+   s->info.workgroup_size[2] = 1;
+   s->info.num_ssbos = 2;
+   nir_function *fn = nir_function_create(s, "main");
+   fn->is_entrypoint = true;
+
+   struct hk_pack_loop_bound lb = {0};
+   HK_EVAL_CHECK(hk_nir_im2col_vec4(s) == NULL);
+   HK_EVAL_CHECK(hk_nir_im2col_vec4_with_bound(s, &lb) == NULL);
+   ralloc_free(s);
+}
+
+static void
+check_null_info(void)
+{
+   nir_shader *copy = build_linear_shader(
+      HK_IDENTITY_COPY4_LINEAR_COPY, glsl_float_type(),
+      ACCESS_NON_WRITEABLE, false, false, 0, 0, 0, 4);
+   HK_EVAL_CHECK(hk_nir_copy_identity4(copy, NULL) == NULL);
+   ralloc_free(copy);
+
+   nir_shader *fadd = build_linear_shader(
+      HK_IDENTITY_COPY4_LINEAR_FADD, glsl_float_type(),
+      ACCESS_NON_WRITEABLE, false, false, 0, 0, 0, 4);
+   HK_EVAL_CHECK(hk_nir_copy_identity4_fadd_dual(fadd, NULL) == NULL);
+   ralloc_free(fadd);
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
    glsl_type_singleton_init_or_ref();
+
+   if (argc > 1) {
+      if (strcmp(argv[1], "--check-push-base-wrap") == 0) {
+         check_push_base_wrap();
+      } else if (strcmp(argv[1], "--check-fadd-dual-num-uniforms") == 0) {
+         check_fadd_dual_num_uniforms();
+      } else if (strcmp(argv[1], "--check-linear-push-bytes-limit") == 0) {
+         check_linear_push_bytes_limit();
+      } else if (strcmp(argv[1], "--check-pad4d-readonly-dst") == 0) {
+         check_pad4d_readonly_dst();
+      } else if (strcmp(argv[1], "--check-im2col-null-orig") == 0) {
+         check_im2col_null_orig();
+      } else if (strcmp(argv[1], "--check-im2col-no-entrypoint") == 0) {
+         check_im2col_no_entrypoint();
+      } else if (strcmp(argv[1], "--check-null-info") == 0) {
+         check_null_info();
+      } else {
+         fprintf(stderr, "unknown check: %s\n", argv[1]);
+         glsl_type_singleton_decref();
+         return 2;
+      }
+      glsl_type_singleton_decref();
+      printf("PASS: %s\n", argv[1]);
+      return 0;
+   }
 
    test_linear_bit_exact();
    test_fadd_dual_bit_exact();
@@ -1503,6 +1702,13 @@ main(void)
    test_borderless_im2col_bit_exact();
    test_permuted_layout_im2col_bit_exact();
    test_unit_axis_wgid_matchers();
+   check_push_base_wrap();
+   check_fadd_dual_num_uniforms();
+   check_linear_push_bytes_limit();
+   check_pad4d_readonly_dst();
+   check_im2col_null_orig();
+   check_im2col_no_entrypoint();
+   check_null_info();
 
    /* Negative: writable source load, extra store, or unsigned guard must reject. */
    {

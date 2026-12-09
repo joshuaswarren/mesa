@@ -27,6 +27,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include "xf86drm.h"
 
 struct instance_info {
@@ -57,12 +58,30 @@ struct device_info {
    uint32_t device_id;
 };
 
+struct device_drm_info {
+   bool has_primary;
+   int64_t primary_major;
+   int64_t primary_minor;
+   bool has_render;
+   int64_t render_major;
+   int64_t render_minor;
+};
+
 struct device_pci_info {
    struct device_info dev_info;
    drmPciBusInfo bus_info;
    bool has_bus_info;
+   struct device_drm_info drm_info;
+   bool has_drm_info;
    VkPhysicalDeviceType device_type;
 };
+
+int device_select_match_drm_device(const struct device_pci_info *devices, uint32_t device_count,
+                                   bool has_dev_id, dev_t dev_id, drmDevicePtr target);
+
+void device_select_query_device_extensions(const struct instance_info *info,
+                                           VkPhysicalDevice device, bool *has_pci_bus,
+                                           bool *has_drm_props);
 
 #ifdef VK_USE_PLATFORM_XCB_KHR
 int device_select_find_xcb_pci_default(struct device_pci_info *devices, uint32_t device_count);

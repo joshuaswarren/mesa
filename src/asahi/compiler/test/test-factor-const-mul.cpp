@@ -368,3 +368,193 @@ TEST(FactorConstMul, ValueEquivalenceSymmetricGaussian32)
    ralloc_free(orig);
    ralloc_free(b.shader);
 }
+
+TEST(FactorConstMul, SignedOppositeAndIsubValueEquivalence32)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "factor-signed-isub-32");
+
+   nir_def *vals[5];
+   for (unsigned i = 0; i < 5; ++i)
+      vals[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, i * 4),
+                                       .range = 4);
+
+   /* 100 + 6*v0 - 6*v1 + (-11)*v2 - 11*v3 + (-6)*v4
+    * -> factors magnitude 6 (v0 - v1 - v4) and magnitude 11 (-(v2 + v3)). */
+   nir_def *acc = nir_imm_int(&b, 100);
+   acc = nir_iadd(&b, acc, nir_imul_imm(&b, vals[0], 6));
+   acc = nir_isub(&b, acc, nir_imul_imm(&b, vals[1], 6));
+   acc = nir_iadd(&b, acc, nir_imul_imm(&b, vals[2], -11));
+   acc = nir_isub(&b, acc, nir_imul_imm(&b, vals[3], 11));
+   acc = nir_iadd(&b, acc, nir_imul_imm(&b, vals[4], -6));
+   nir_store_global(&b, acc, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   nir_shader *orig = nir_shader_clone(NULL, b.shader);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 5u);
+   EXPECT_TRUE(agx_nir_opt_factor_const_mul(b.shader));
+   nir_opt_dce(b.shader);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 2u);
+
+   const uint32_t cases[][5] = {
+      {0u, 0u, 0u, 0u, 0u},
+      {1u, 2u, 3u, 4u, 5u},
+      {0x80000000u, 0xffffffffu, 0x12345678u, 0x7fffffffu, 0xfedcba98u},
+   };
+   for (const auto &v : cases) {
+      EXPECT_EQ(eval_push_const_u32(b.shader, v, 5),
+                eval_push_const_u32(orig, v, 5));
+   }
+
+   nir_validate_shader(b.shader, "factor-signed-isub-32");
+   ralloc_free(orig);
+   ralloc_free(b.shader);
+}
+
+TEST(FactorConstMul, FuseAllImulAddsMultiUseAndImadChains32)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "fuse-all-imul-adds-32");
+
+   nir_def *v[6];
+   for (unsigned i = 0; i < 6; ++i)
+      v[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, i * 4),
+                                    .range = 4);
+
+   /* Multi-use const imul consumed by:
+    *   1. imadshl_agx -> imsubshl_agx chain merged via iadd with v[3]
+    *   2. direct isub(v[4], t) (negated const multiply)
+    *   3. imsubshl_agx chain merged via isub(..., v[5]) */
+   nir_def *t = nir_imul_imm(&b, v[0], 17);
+   nir_def *c0 = nir_imadshl_agx(&b, v[1], nir_imm_int(&b, 5), t, nir_imm_int(&b, 0));
+   nir_def *c1 = nir_imsubshl_agx(&b, v[2], nir_imm_int(&b, 9), c0, nir_imm_int(&b, 0));
+   nir_def *r0 = nir_iadd(&b, c1, v[3]);
+
+   nir_def *r1 = nir_isub(&b, v[4], t);
+
+   nir_def *c2 = nir_imsubshl_agx(&b, v[1], nir_imm_int(&b, -3), t, nir_imm_int(&b, 0));
+   nir_def *r2 = nir_isub(&b, c2, v[5]);
+
+   nir_def *out = nir_ixor(&b, nir_iadd(&b, r0, r1), r2);
+   nir_store_global(&b, out, nir_imm_int64(&b, 0), .align_mul = 4);
+
+   nir_shader *orig = nir_shader_clone(NULL, b.shader);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 1u);
+   EXPECT_TRUE(agx_nir_fuse_all_imul_adds(b.shader));
+   nir_opt_dce(b.shader);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 0u);
+   nir_validate_shader(b.shader, "fuse-all-imul-adds-32");
+
+   const uint32_t cases[][6] = {
+      {0u, 0u, 0u, 0u, 0u, 0u},
+      {1u, 2u, 3u, 4u, 5u, 6u},
+      {0xffffffffu, 0x80000000u, 0x12345678u, 0x9abcdef0u, 7u, 0x7fffffffu},
+   };
+   for (const auto &vals : cases) {
+      uint32_t a0 = vals[0], a1 = vals[1], a2 = vals[2],
+               a3 = vals[3], a4 = vals[4], a5 = vals[5];
+      uint32_t pt = a0 * 17u;
+      uint32_t er0 = (a2 * 9u - (a1 * 5u + pt)) + a3;
+      uint32_t er1 = a4 - pt;
+      uint32_t er2 = (a1 * (uint32_t)(-3) - pt) - a5;
+      uint32_t expected = (er0 + er1) ^ er2;
+      EXPECT_EQ(eval_push_const_u32(b.shader, vals, 6), expected);
+   }
+
+   ralloc_free(orig);
+   ralloc_free(b.shader);
+}
+
+TEST(FactorConstMul, FuseAllImulAddsDirectRewriteFeedsLaterChainAndPreservesIndices)
+{
+   /* Case 1: direct imul rewrite produces a new ALU instruction after an
+    * earlier imadshl_agx chain belonging to a later imul; the rewritten output
+    * is then used as the addend of that later chain. The pass must detect live
+    * block order and sink the chain past the rewritten addend. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fuse-all-imul-direct-then-chain");
+
+      nir_def *v[5];
+      for (unsigned i = 0; i < 5; ++i)
+         v[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, i * 4),
+                                       .range = 4);
+
+      nir_def *t1 = nir_imul(&b, v[0], v[1]);
+      nir_def *t2 = nir_imul(&b, v[2], v[3]);
+
+      /* Chain on t2 is defined BEFORE direct consumer r1 of t1. */
+      nir_def *c0 = nir_imadshl_agx(&b, v[1], nir_imm_int(&b, 7), t2,
+                                    nir_imm_int(&b, 0));
+      /* Direct consumer of t1 (rewritten in-place before t2 is processed). */
+      nir_def *r1 = nir_iadd(&b, t1, v[4]);
+      /* Chained consumer of t2 using r1 (the newly created ALU def) as addend. */
+      nir_def *r2 = nir_iadd(&b, c0, r1);
+
+      nir_store_global(&b, r2, nir_imm_int64(&b, 0), .align_mul = 4);
+
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 2u);
+      EXPECT_TRUE(agx_nir_fuse_all_imul_adds(b.shader));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_imul), 0u);
+      nir_validate_shader(b.shader, "fuse-all-imul-direct-then-chain");
+
+      const uint32_t cases[][5] = {
+         {0u, 0u, 0u, 0u, 0u},
+         {3u, 5u, 7u, 11u, 13u},
+         {0xffffffffu, 0x80000001u, 0x12345678u, 0x9abcdef0u, 0x7fffffffu},
+      };
+      for (const auto &vals : cases) {
+         uint32_t pt1 = vals[0] * vals[1];
+         uint32_t pt2 = vals[2] * vals[3];
+         uint32_t ec0 = vals[1] * 7u + pt2;
+         uint32_t er1 = pt1 + vals[4];
+         uint32_t expected = ec0 + er1;
+         EXPECT_EQ(eval_push_const_u32(b.shader, vals, 5), expected);
+      }
+
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: when no imul can be fused, valid nir_metadata_instr_index and
+    * per-instruction indices across multiple blocks must remain untouched. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fuse-all-imul-preserve-index");
+
+      nir_def *v0 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                           .range = 4);
+      nir_def *v1 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4),
+                                           .range = 4);
+      nir_def *cond = nir_ine_imm(&b, v0, 0);
+      nir_push_if(&b, cond);
+      nir_def *t = nir_imul(&b, v0, v1);
+      nir_def *x = nir_ixor(&b, t, v1);
+      nir_store_global(&b, x, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_metadata_require(impl, nir_metadata_instr_index);
+
+      std::vector<unsigned> expected_indices;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            expected_indices.push_back(instr->index);
+      }
+      ASSERT_FALSE(expected_indices.empty());
+
+      EXPECT_FALSE(agx_nir_fuse_all_imul_adds(b.shader));
+      EXPECT_TRUE(impl->valid_metadata & nir_metadata_instr_index);
+
+      size_t pos = 0;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            ASSERT_LT(pos, expected_indices.size());
+            EXPECT_EQ(instr->index, expected_indices[pos++]);
+         }
+      }
+      EXPECT_EQ(pos, expected_indices.size());
+
+      nir_validate_shader(b.shader, "fuse-all-imul-preserve-index");
+      ralloc_free(b.shader);
+   }
+}

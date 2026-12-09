@@ -73,26 +73,25 @@ static const nir_opt_peephole_select_options flatten = {
 
 TEST_F(PreamblePriority, EveryFragmentBeatsAColdBranch)
 {
-   nir_shader *s = cold_branch_shader();
-   unsigned sizes[] = {0, 1000, 1000};
-   ASSERT_TRUE(agx_nir_opt_preamble(s, sizes, true, false, &flatten));
-   EXPECT_EQ(main_loads(s, 4), 0u);
-   EXPECT_GT(main_loads(s, 1), 0u);
-   ralloc_free(s);
-}
-
-/* Only AGX3B weights: AGX3C and the older encodings keep the plain order. */
-TEST_F(PreamblePriority, UnweightedOffAGX3B)
-{
-   const bool agx3[] = {false, true};
-   const bool agx3c[] = {false, true};
-   for (unsigned i = 0; i < 2; ++i) {
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
       nir_shader *s = cold_branch_shader();
       unsigned sizes[] = {0, 1000, 1000};
-      ASSERT_TRUE(agx_nir_opt_preamble(s, sizes, agx3[i], agx3c[i], &flatten));
-      EXPECT_GT(main_loads(s, 4), 0u) << "agx3c " << agx3c[i];
+      ASSERT_TRUE(agx_nir_opt_preamble(s, sizes, true, agx3c, &flatten));
+      EXPECT_EQ(main_loads(s, 4), 0u);
+      EXPECT_GT(main_loads(s, 1), 0u);
       ralloc_free(s);
    }
+}
+
+/* Older AGX2 encoding keeps the plain unweighted order. */
+TEST_F(PreamblePriority, UnweightedOnAGX2)
+{
+   nir_shader *s = cold_branch_shader();
+   unsigned sizes[] = {0, 1000, 1000};
+   ASSERT_TRUE(agx_nir_opt_preamble(s, sizes, false, false, &flatten));
+   EXPECT_GT(main_loads(s, 4), 0u);
+   ralloc_free(s);
 }
 
 /* An if whose arms become selects once their loads move runs for every

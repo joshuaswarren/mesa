@@ -355,6 +355,14 @@ struct agx_shader_info {
 
    struct agx2_stats stats;
 
+   /* Register-allocator spill summary for the main program (excluding NIR
+    * explicit scratch below spill_base_B and non-spill TPS reservations). */
+   uint32_t ra_spill_ops;
+   uint32_t innermost_loop_ra_spill_ops;
+   uint32_t ra_spill_bytes;
+   uint32_t device_loads;
+   uint32_t shared_loads;
+
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
     * struct agx3_uvs_reloc entries (agx3_vary_core.h) stored in the binary at
@@ -850,9 +858,12 @@ bool agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
  * its last spill word. Hardware qualification is required before publication. */
 #define AGX3_CPROG_STATIC_SPILL_MAX_B 360u
 #define AGX3_CPROG_STATIC_SPILL_VERSION 1u
-/* Fragment TI resources have a separate hardware qualification scope. Keep
- * the published vertex version/range unchanged and never cross-admit tags. */
-#define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 192u
+/* Fragment: the HAL200 PPP fragment record carries the thread-invariant spill
+ * quad count in an 18-bit field (agx_ppp_hal200_fragment_ti_resources()), and
+ * the compiler bounds G17P graphics scratch frames to AGX3_G17P_MAX_SPILL_B
+ * (4 KiB). Keep the published vertex version/range unchanged and never
+ * cross-admit tags. */
+#define AGX3_CPROG_FS_STATIC_SPILL_MAX_B 4096u
 #define AGX3_CPROG_FS_STATIC_SPILL_VERSION 2u
 bool agx3_cprog_static_spill_info_valid(const struct agx_shader_info *info);
 
@@ -900,9 +911,10 @@ unsigned
 agx_sampled_compute_register_cap_tight(const struct agx_device_key *dev);
 
 enum agx_sampled_cap_level {
-   AGX_SAMPLED_CAP_TIGHT = 0,
-   AGX_SAMPLED_CAP_LOOSE = 1,
-   AGX_SAMPLED_CAP_OFF = 2,
+   AGX_SAMPLED_CAP_DENSE = 0,
+   AGX_SAMPLED_CAP_TIGHT = 1,
+   AGX_SAMPLED_CAP_LOOSE = 2,
+   AGX_SAMPLED_CAP_OFF = 3,
 };
 
 /* Vertex attributes a vertex prolog can hand to the main shader on this

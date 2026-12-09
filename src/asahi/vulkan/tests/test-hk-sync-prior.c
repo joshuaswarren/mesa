@@ -7,7 +7,9 @@
 #include <string.h>
 #include "util/ralloc.h"
 #include "hk_cmd_buffer.h"
+#include "hk_image.h"
 #include "hk_device.h"
+#include "hk_m5_acceleration_structure.h"
 #include "hk_drm_prior_core.h"
 #include "hk_queue.h"
 #include "agx_chip_caps.h"
@@ -542,6 +544,31 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+/* No robust-index repairs are queued here. */
+void
+hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
 bool
 hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -898,6 +925,143 @@ test_xfer_write_order(void)
 }
 
 static void
+test_xfer_bounds_and_fast_reject(void)
+{
+   struct hk_cmd_buffer *cmd = new_cmd();
+
+   /* Empty state: bounds [0, 0) and latest == NULL; normal, empty, and wrapped
+    * ranges all fast-reject and match slow scan identically. */
+   T("xfer bounds empty init",
+     cmd->sync.xfer_min_lo == 0 && cmd->sync.xfer_max_hi == 0 &&
+        cmd->sync.xfer_latest_cs == NULL);
+   T("xfer empty rejects all shapes",
+     hk_sync_xfer_match(cmd, 0, UINT64_MAX, NULL) == NULL &&
+        hk_sync_xfer_match(cmd, 0x1000, 0x1000, NULL) == NULL &&
+        hk_sync_xfer_match(cmd, 0x2000, 0x1000, NULL) == NULL &&
+        hk_sync_xfer_match_all(cmd, NULL) == NULL);
+
+   /* Record three disjoint writes; verify tight [xfer_min_lo, xfer_max_hi) and
+    * xfer_latest_cs. */
+   struct hk_cs *w1 = xfer_write(cmd, 0x20000, 0x30000, false);
+   struct hk_cs *w2 = xfer_write(cmd, 0x80000, 0x90000, false);
+   struct hk_cs *w3 = xfer_write(cmd, 0x10000, 0x18000, false);
+   T("xfer bounds enclose all three writes",
+     cmd->sync.xfer_min_lo == 0x10000 && cmd->sync.xfer_max_hi == 0x90000 &&
+        cmd->sync.xfer_latest_cs == w3);
+
+   /* Fast-reject outside bounding box, including touching half-open boundaries,
+    * empty ranges, and wrapped [hi < lo) ranges; compare inline vs slow scan. */
+   struct {
+      uint64_t lo, hi;
+      struct hk_cs *expect;
+   } cases[] = {
+      /* Below / touching min_lo */
+      {0x0, 0x10000, NULL},
+      {0x0, 0xffff, NULL},
+      /* Above / touching max_hi */
+      {0x90000, 0xa0000, NULL},
+      {UINT64_MAX - 16, UINT64_MAX, NULL},
+      /* Gap inside bounding box between writes */
+      {0x18000, 0x20000, NULL},
+      {0x30000, 0x80000, NULL},
+      /* Exact boundary overlaps */
+      {0xffff, 0x10001, w3},
+      {0x17fff, 0x18000, w3},
+      {0x20000, 0x20001, w1},
+      {0x2ffff, 0x30001, w1},
+      {0x80000, 0x80001, w2},
+      {0x8ffff, 0x90001, w2},
+      /* Multi-write span selects highest seq */
+      {0x10000, 0x90000, w3},
+      {0x25000, 0x85000, w2},
+      /* Empty ranges inside and outside writes */
+      {0x10000, 0x10000, NULL},
+      {0x14000, 0x14000, NULL},
+      {0x50000, 0x50000, NULL},
+      {0x90000, 0x90000, NULL},
+      /* Wrapped ranges (lo > hi): conservatively match latest transfer stream */
+      {0x90000, 0x10000, w3},
+      {0x25000, 0x15000, w3},
+      {0x12000, 0x10000, w3},
+      {0x12000, 0x11000, w3},
+      {UINT64_MAX, 0, w3},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct hk_cs *fast = hk_sync_xfer_match(cmd, cases[i].lo, cases[i].hi, NULL);
+      struct hk_cs *slow =
+         hk_sync_xfer_match_slow(cmd, cases[i].lo, cases[i].hi, NULL);
+      T("xfer match parity with slow scan",
+        fast == slow && fast == cases[i].expect);
+   }
+
+   /* Existing `best` earlier or later than a match is preserved on fast-reject. */
+   T("xfer fast-reject preserves caller best",
+     hk_sync_xfer_match(cmd, 0x0, 0x10000, w2) == w2);
+   T("xfer match_all returns latest",
+     hk_sync_xfer_match_all(cmd, NULL) == w3 &&
+        hk_sync_xfer_match_all(cmd, w1) == w3);
+
+   /* Widening an existing note updates bounding box. */
+   cmd->sync.xfer_depth = 1;
+   cmd->sync.xfer_dst = (struct hk_sync_xfer_dst){
+      .lo = 0x90000, .hi = 0xa0000, .valid = true};
+   hk_sync_note_xfer_write(cmd, w2);
+   cmd->sync.xfer_depth = 0;
+   T("xfer widen updates xfer_max_hi",
+     cmd->sync.xfer_min_lo == 0x10000 && cmd->sync.xfer_max_hi == 0xa0000 &&
+        hk_sync_xfer_match(cmd, 0x98000, 0x98001, NULL) == w2);
+
+   /* Partial forget shrinks bounding box to remaining writes. */
+   hk_sync_order_xfer(cmd, w2);
+   T("xfer partial forget shrinks bounds to w3 only",
+     cmd->sync.xfer_write_count == 1 && cmd->sync.xfer_min_lo == 0x10000 &&
+        cmd->sync.xfer_max_hi == 0x18000 && cmd->sync.xfer_latest_cs == w3 &&
+        hk_sync_xfer_match(cmd, 0x20000, 0xa0000, NULL) == NULL);
+
+   /* xfer_any alongside xfer_writes: fast-reject outside bounds STILL returns
+    * xfer_any and xfer_latest_cs tracks max(xfer_writes, xfer_any). */
+   struct hk_cs *any = xfer_write(cmd, 0x500000, 0x501000, true);
+   T("xfer_any updates latest and survives fast-reject",
+     cmd->sync.xfer_any == any && cmd->sync.xfer_latest_cs == any &&
+        hk_sync_xfer_match(cmd, 0x0, 0x1000, NULL) == any &&
+        hk_sync_xfer_match(cmd, 0x14000, 0x14001, NULL) == any &&
+        hk_sync_xfer_match_all(cmd, NULL) == any);
+
+   /* Ordering latest clears bounds and xfer_latest_cs back to empty. */
+   hk_sync_order_xfer(cmd, any);
+   T("xfer full forget resets bounds to empty",
+     cmd->sync.xfer_write_count == 0 && cmd->sync.xfer_any == NULL &&
+        cmd->sync.xfer_min_lo == 0 && cmd->sync.xfer_max_hi == 0 &&
+        cmd->sync.xfer_latest_cs == NULL);
+
+   /* Merging / forgetting streams updates xfer_latest_cs and bounds:
+    * 1) forgetting a non-first stream moves its notes onto its predecessor;
+    * 2) forgetting the first stream drops all notes and resets bounds. */
+   struct hk_cs *m1 = xfer_write(cmd, 0x40000, 0x50000, false);
+   struct hk_cs *m2 = xfer_write(cmd, 0x60000, 0x70000, false);
+   T("xfer before merge", cmd->sync.xfer_latest_cs == m2 &&
+                             cmd->sync.xfer_min_lo == 0x40000 &&
+                             cmd->sync.xfer_max_hi == 0x70000);
+   hk_sync_merge(cmd, m1, m2);
+   T("xfer after merge updates latest to m1",
+     cmd->sync.xfer_latest_cs == m1 && cmd->sync.xfer_min_lo == 0x40000 &&
+        cmd->sync.xfer_max_hi == 0x70000);
+   hk_sync_forget_stream(cmd, m1);
+   T("xfer after forget moves latest to predecessor",
+     cmd->sync.xfer_write_count == 2 && cmd->sync.xfer_latest_cs == any &&
+        cmd->sync.xfer_min_lo == 0x40000 && cmd->sync.xfer_max_hi == 0x70000);
+
+   struct hk_cmd_buffer *fresh = new_cmd();
+   struct hk_cs *f1 = xfer_write(fresh, 0x40000, 0x50000, false);
+   struct hk_cs *f2 = xfer_write(fresh, 0x60000, 0x70000, false);
+   hk_sync_merge(fresh, f1, f2);
+   hk_sync_forget_stream(fresh, f1);
+   T("xfer after forgetting first stream resets bounds",
+     fresh->sync.xfer_write_count == 0 && fresh->sync.xfer_min_lo == 0 &&
+        fresh->sync.xfer_max_hi == 0 && fresh->sync.xfer_latest_cs == NULL);
+}
+
+static void
 test_multiview_layer_preservation(void)
 {
    const void *image = (void *)0x1234;
@@ -969,12 +1133,108 @@ compute_clear_pass(struct hk_cmd_buffer *cmd, const void *image,
    hk_sync_stream_created(cmd, clear, &cmd->current_cs.cs, true);
    list_addtail(&clear->node, &cmd->control_streams);
    cmd->sync.kind_override = 0;
-   hk_sync_replace_render(cmd, render, clear);
+   hk_sync_pass_fill(cmd, image, 0, base_layer, base_layer + 1);
+   hk_sync_replace_render(cmd, render, &render->node);
    hk_sync_forget_stream(cmd, render);
    list_del(&render->node);
    if (end)
       hk_sync_end_rendering(cmd, false);
    return clear;
+}
+
+/* The same over two attachments where every fill dispatch seals its stream
+ * (G18G): one compute stream per fill, x first. With fill_y false, y is
+ * bound but not cleared and gets no fill. A carrier is a timestamp stream
+ * the first fill's creation can flush ahead of it. */
+static void
+compute_clear_pass2(struct hk_cmd_buffer *cmd, const void *x, const void *y,
+                    bool fill_y, struct hk_cs **carrier, struct hk_cs *fills[2])
+{
+   const void *images[] = {x, y};
+   hk_sync_begin_rendering(cmd, false);
+   for (unsigned i = 0; i < 2; ++i)
+      hk_sync_pass_footprint(cmd, images[i], 0, 0, 1, 32, 32,
+                             (VkRect2D){{0, 0}, {32, 32}}, false, false);
+   hk_sync_pass_footprints_done(cmd);
+   struct hk_cs *render = test_alloc(sizeof(*render));
+   render->type = HK_CS_VDM;
+   hk_sync_stream_created(cmd, render, &cmd->current_cs.gfx, false);
+   list_addtail(&render->node, &cmd->control_streams);
+   if (carrier) {
+      *carrier = test_alloc(sizeof(**carrier));
+      (*carrier)->type = HK_CS_CDM;
+      (*carrier)->stats.cmds = 1;
+      cmd->sync.kind_override = HK_SYNC_STAMP;
+      hk_sync_stream_created(cmd, *carrier, &cmd->current_cs.cs, true);
+      list_addtail(&(*carrier)->node, &cmd->control_streams);
+   }
+   for (unsigned i = 0; i < 2; ++i) {
+      fills[i] = NULL;
+      if (i && !fill_y)
+         continue;
+      hk_sync_pass_fill(cmd, images[i], 0, 0, 1);
+      fills[i] = test_alloc(sizeof(*fills[i]));
+      fills[i]->type = HK_CS_CDM;
+      fills[i]->stats.cmds = 1;
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      hk_sync_stream_created(cmd, fills[i], &cmd->current_cs.cs, true);
+      list_addtail(&fills[i]->node, &cmd->control_streams);
+   }
+   cmd->sync.kind_override = 0;
+   hk_sync_replace_render(cmd, render, &render->node);
+   hk_sync_forget_stream(cmd, render);
+   list_del(&render->node);
+   hk_sync_end_rendering(cmd, false);
+}
+
+/* A clear-only instance that binds two views of one image at one level: it
+ * clears the layers [fill0, fill1) and binds the layers [bound0, bound1)
+ * through another view without clearing them. One fill. */
+static struct hk_cs *
+compute_clear_pass_views(struct hk_cmd_buffer *cmd, const void *image,
+                         uint32_t fill0, uint32_t fill1, uint32_t bound0,
+                         uint32_t bound1, bool bound_load)
+{
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint(cmd, image, 0, fill0, fill1, 32, 32,
+                          (VkRect2D){{0, 0}, {32, 32}}, false, false);
+   hk_sync_pass_footprint(cmd, image, 0, bound0, bound1, 32, 32,
+                          (VkRect2D){{0, 0}, {32, 32}}, false, bound_load);
+   hk_sync_pass_footprints_done(cmd);
+   struct hk_cs *render = test_alloc(sizeof(*render));
+   render->type = HK_CS_VDM;
+   hk_sync_stream_created(cmd, render, &cmd->current_cs.gfx, false);
+   list_addtail(&render->node, &cmd->control_streams);
+   hk_sync_pass_fill(cmd, image, 0, fill0, fill1);
+   struct hk_cs *fill = test_alloc(sizeof(*fill));
+   fill->type = HK_CS_CDM;
+   fill->stats.cmds = 1;
+   cmd->sync.kind_override = HK_SYNC_GFX;
+   hk_sync_stream_created(cmd, fill, &cmd->current_cs.cs, true);
+   list_addtail(&fill->node, &cmd->control_streams);
+   cmd->sync.kind_override = 0;
+   hk_sync_replace_render(cmd, render, &render->node);
+   hk_sync_forget_stream(cmd, render);
+   list_del(&render->node);
+   hk_sync_end_rendering(cmd, false);
+   return fill;
+}
+
+/* A pass that writes the layers [layer0, layer1) of an image whole. */
+static struct hk_cs *
+render_layers(struct hk_cmd_buffer *cmd, const void *image, uint32_t layer0,
+              uint32_t layer1)
+{
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint(cmd, image, 0, layer0, layer1, 32, 32,
+                          (VkRect2D){{0, 0}, {32, 32}}, false, false);
+   hk_sync_pass_footprints_done(cmd);
+   struct hk_cs *cs = test_alloc(sizeof(*cs));
+   cs->type = HK_CS_VDM;
+   hk_sync_stream_created(cmd, cs, &cmd->current_cs.gfx, false);
+   list_addtail(&cs->node, &cmd->control_streams);
+   hk_sync_end_rendering(cmd, false);
+   return cs;
 }
 
 /* An empty suspended instance whose render was replaced by a compute clear:
@@ -1046,8 +1306,8 @@ test_loaded_color_preservation(void)
      !other->sync.dep[HK_SYNC_CDM].cut &&
      !other->sync.dep[HK_SYNC_VDM].cut);
    struct hk_cs *overwrite = render_pass(cmd, image, 1, false);
-   T("complete clear or discard does not preserve prior color",
-     !overwrite->sync.dep[HK_SYNC_CDM].cut &&
+   T("complete clear or discard still lands after its compute clear",
+     overwrite->sync.dep[HK_SYNC_CDM].cut == clear &&
      !overwrite->sync.dep[HK_SYNC_VDM].cut);
 
    struct hk_cmd_buffer *a = new_cmd(), *b = new_cmd();
@@ -1163,6 +1423,528 @@ test_compute_clear_layer_preservation(void)
    T("render continuation waits on replaced clear",
      continued->sync.dep[HK_SYNC_CDM].cut == clear);
    hk_sync_end_rendering(cmd, false);
+}
+
+/* A clear done as a compute fill and a render that writes the same tiles
+ * whole. Neither reads what the other wrote, but both write the same memory
+ * and no ring holds both: the later one waits for the earlier one, whichever
+ * it is, or the earlier write lands last. */
+static void
+test_compute_clear_complete_writes(void)
+{
+   const void *image = (void *)0x2468;
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *clear = compute_clear_pass(cmd, image, 0, true);
+   struct hk_cs *write = render_pass(cmd, image, 1, false);
+   T("complete write waits on an earlier compute clear of its tiles",
+     write->sync.dep[HK_SYNC_CDM].cut == clear &&
+     write->sync.dep_ta[HK_SYNC_CDM].cut == clear &&
+     !write->sync.dep[HK_SYNC_VDM].cut);
+   struct hk_queue *queue = new_queue(true);
+   T("complete write after compute clear submit", submit(queue, cmd));
+   T("complete write names the compute clear in both halves",
+     write->sync.resolved.barrier[HK_SYNC_CDM] == clear->sync.resolved.index &&
+     write->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+        clear->sync.resolved.index &&
+     write->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+
+   cmd = new_cmd();
+   compute_clear_pass(cmd, image, 1, true);
+   write = render_pass(cmd, image, 1, false);
+   T("complete write of another layer does not wait on the compute clear",
+     !write->sync.dep[HK_SYNC_CDM].cut);
+   write = render_pass(cmd, (void *)0x1357, 2, false);
+   T("complete write of another image does not wait on the compute clear",
+     !write->sync.dep[HK_SYNC_CDM].cut);
+
+   cmd = new_cmd();
+   write = render_pass(cmd, image, 1, false);
+   struct hk_cs *second = render_pass(cmd, image, 1, false);
+   T("two complete render writes stay unordered by the driver",
+     !second->sync.dep[HK_SYNC_VDM].cut);
+   clear = compute_clear_pass(cmd, image, 0, true);
+   T("compute clear waits on the earlier complete writes of its tiles",
+     clear->sync.dep[HK_SYNC_VDM].cut == second);
+   queue = new_queue(true);
+   T("compute clear after complete write submit", submit(queue, cmd));
+   T("compute clear names the earlier render",
+     clear->sync.resolved.barrier[HK_SYNC_VDM] == second->sync.resolved.index);
+
+   cmd = new_cmd();
+   render_pass(cmd, image, 1, false);
+   clear = compute_clear_pass(cmd, image, 1, true);
+   T("compute clear of another layer does not wait on the render",
+     !clear->sync.dep[HK_SYNC_VDM].cut);
+
+   /* Across the command buffers of one submission, both ways. */
+   struct hk_cmd_buffer *a = new_cmd(), *b = new_cmd();
+   clear = compute_clear_pass(a, image, 0, true);
+   write = render_pass(b, image, 1, false);
+   struct hk_cmd_buffer *pair[] = {a, b};
+   queue = new_queue(true);
+   T("compute clear then complete write across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("complete write in a later command buffer names the compute clear",
+     write->sync.resolved.barrier[HK_SYNC_CDM] == clear->sync.resolved.index &&
+     write->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+        clear->sync.resolved.index &&
+     write->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+
+   a = new_cmd(); b = new_cmd();
+   write = render_pass(a, image, 1, false);
+   clear = compute_clear_pass(b, image, 0, true);
+   pair[0] = a; pair[1] = b;
+   queue = new_queue(true);
+   T("complete write then compute clear across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("compute clear in a later command buffer names the render",
+     clear->sync.resolved.barrier[HK_SYNC_VDM] == write->sync.resolved.index);
+
+   a = new_cmd(); b = new_cmd();
+   compute_clear_pass(a, image, 1, true);
+   write = render_pass(b, image, 1, false);
+   pair[0] = a; pair[1] = b;
+   queue = new_queue(true);
+   T("disjoint layers across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("disjoint layers across command buffers stay independent",
+     write->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+
+   /* Against an earlier submission that may still run, both ways, with the
+    * precise eviction rule the driver uses. */
+   a = new_cmd(); b = new_cmd();
+   compute_clear_pass(a, image, 0, true);
+   write = render_pass(b, image, 1, false);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("compute clear first queue submission", submit(queue, a));
+   queue->drm.timeline_value = 2;
+   struct hk_cmd_buffer *single[] = {b};
+   uint64_t start = queue->sync.submitted[HK_SYNC_CDM];
+   T("complete write later queue submission",
+     hk_sync_resolve_submit(queue, single, 1, false, false, 0, NULL));
+   T("complete write waits on the running compute clear",
+     waits_on_history(write, HK_SYNC_CDM, start) &&
+     waits_on_nothing(write, HK_SYNC_VDM));
+
+   a = new_cmd(); b = new_cmd();
+   render_pass(a, image, 1, false);
+   clear = compute_clear_pass(b, image, 0, true);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("complete write first queue submission", submit(queue, a));
+   queue->drm.timeline_value = 2;
+   single[0] = b;
+   start = queue->sync.submitted[HK_SYNC_VDM];
+   T("compute clear later queue submission",
+     hk_sync_resolve_submit(queue, single, 1, false, false, 0, NULL));
+   T("compute clear waits on the running complete write",
+     clear->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     clear->sync.resolved.prior[HK_SYNC_VDM] == start && start != 0);
+}
+
+/* A clear-only instance done as several compute streams: the first fill
+ * holds the waits on the earlier writers of every filled attachment, the
+ * others follow it, and a later writer that waits on the last one waits on
+ * them all. */
+static void
+test_compute_clear_fill_streams(void)
+{
+   const void *x = (void *)0x3690, *y = (void *)0x3691;
+   struct hk_cs *fills[2], *carrier;
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *write = render_pass(cmd, x, 1, false);
+   compute_clear_pass2(cmd, x, y, true, &carrier, fills);
+   T("first of two fills waits on the earlier complete write",
+     fills[0]->sync.dep[HK_SYNC_VDM].cut == write);
+   T("second fill follows the first",
+     fills[1]->sync.dep[HK_SYNC_CDM].cut == fills[0]);
+   T("a timestamp carrier ahead of the fills is not one of them",
+     !carrier->sync.dep[HK_SYNC_VDM].cut);
+   struct hk_cs *later = render_pass(cmd, x, 1, false);
+   T("complete write after two fills waits on the last, and so on both",
+     later->sync.dep[HK_SYNC_CDM].cut == fills[1] &&
+     later->sync.dep_ta[HK_SYNC_CDM].cut == fills[1]);
+   struct hk_queue *queue = new_queue(true);
+   T("two fills submit", submit(queue, cmd));
+   T("first of two fills names the earlier render",
+     fills[0]->sync.resolved.barrier[HK_SYNC_VDM] ==
+        write->sync.resolved.index);
+   T("second fill names the first",
+     fills[1]->sync.resolved.barrier[HK_SYNC_CDM] ==
+        fills[0]->sync.resolved.index);
+
+   cmd = new_cmd();
+   write = render_pass(cmd, y, 1, false);
+   compute_clear_pass2(cmd, x, y, true, NULL, fills);
+   T("an earlier write of the second attachment holds back the first fill",
+     fills[0]->sync.dep[HK_SYNC_VDM].cut == write &&
+     fills[1]->sync.dep[HK_SYNC_CDM].cut == fills[0]);
+
+   /* Across the command buffers of one submission, both ways. */
+   struct hk_cmd_buffer *a = new_cmd(), *b = new_cmd();
+   write = render_pass(a, x, 1, false);
+   compute_clear_pass2(b, x, y, true, NULL, fills);
+   struct hk_cmd_buffer *pair[] = {a, b};
+   queue = new_queue(true);
+   T("complete write then two fills across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("first of two fills in a later command buffer names the render",
+     fills[0]->sync.resolved.barrier[HK_SYNC_VDM] ==
+        write->sync.resolved.index);
+   T("second fill in a later command buffer names the first",
+     fills[1]->sync.resolved.barrier[HK_SYNC_CDM] ==
+        fills[0]->sync.resolved.index);
+
+   a = new_cmd(); b = new_cmd();
+   compute_clear_pass2(a, x, y, true, NULL, fills);
+   write = render_pass(b, x, 1, false);
+   pair[0] = a; pair[1] = b;
+   queue = new_queue(true);
+   T("two fills then complete write across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("complete write in a later command buffer names the last fill",
+     write->sync.resolved.barrier[HK_SYNC_CDM] ==
+        fills[1]->sync.resolved.index &&
+     write->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+        fills[1]->sync.resolved.index);
+
+   /* Against an earlier submission that may still run. */
+   a = new_cmd(); b = new_cmd();
+   render_pass(a, x, 1, false);
+   compute_clear_pass2(b, x, y, true, NULL, fills);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("complete write before two fills queue submission", submit(queue, a));
+   queue->drm.timeline_value = 2;
+   uint64_t start = queue->sync.submitted[HK_SYNC_VDM];
+   T("two fills later queue submission", submit(queue, b));
+   T("first of two fills waits on the running complete write",
+     fills[0]->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     fills[0]->sync.resolved.prior[HK_SYNC_VDM] == start && start != 0);
+   T("second fill still names the first",
+     fills[1]->sync.resolved.barrier[HK_SYNC_CDM] ==
+        fills[0]->sync.resolved.index);
+
+   /* Only what a fill writes is ordered like this: an attachment the
+    * instance binds without clearing keeps the rule for renders. */
+   cmd = new_cmd();
+   compute_clear_pass2(cmd, x, y, false, NULL, fills);
+   write = render_pass(cmd, y, 1, false);
+   T("complete write of an attachment the fill does not write does not wait",
+     !write->sync.dep[HK_SYNC_CDM].cut);
+   write = render_pass(cmd, x, 1, false);
+   T("complete write of the filled attachment waits",
+     write->sync.dep[HK_SYNC_CDM].cut == fills[0]);
+
+   /* Two fills of the same tiles, in a command buffer, across command
+    * buffers and across submissions. */
+   const void *image = (void *)0x3692;
+   cmd = new_cmd();
+   struct hk_cs *one = compute_clear_pass(cmd, image, 0, true);
+   struct hk_cs *two = compute_clear_pass(cmd, image, 0, true);
+   T("a fill waits on an earlier fill of its tiles",
+     two->sync.dep[HK_SYNC_CDM].cut == one);
+   a = new_cmd(); b = new_cmd();
+   one = compute_clear_pass(a, image, 0, true);
+   two = compute_clear_pass(b, image, 0, true);
+   pair[0] = a; pair[1] = b;
+   queue = new_queue(true);
+   T("fill then fill across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("a fill in a later command buffer names the earlier fill",
+     two->sync.resolved.barrier[HK_SYNC_CDM] == one->sync.resolved.index);
+   a = new_cmd(); b = new_cmd();
+   compute_clear_pass(a, image, 0, true);
+   two = compute_clear_pass(b, image, 0, true);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("fill first queue submission", submit(queue, a));
+   queue->drm.timeline_value = 2;
+   start = queue->sync.submitted[HK_SYNC_CDM];
+   T("fill later queue submission", submit(queue, b));
+   T("a fill waits on the running earlier fill",
+     two->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+     two->sync.resolved.prior[HK_SYNC_CDM] == start && start != 0);
+
+   /* Where a pass that loads whole tiles waits in its fragment half alone
+    * (hk_sync_queue::load_hazard_frag), a fill still waits whole on the
+    * earlier render: it has no fragment half. */
+   for (unsigned exact = 0; exact < 2; ++exact) {
+      cmd = new_cmd();
+      hk_cmd_buffer_device(cmd)->load_hazard_frag = true;
+      write = render_pass(cmd, image, 1, false);
+      one = compute_clear_pass(cmd, image, 0, true);
+      T("fill waits whole on the earlier render (fragment-only loads)",
+        one->sync.dep[HK_SYNC_VDM].cut == write);
+      later = render_pass(cmd, image, 1, false);
+      T("complete write waits whole on the fill (fragment-only loads)",
+        later->sync.dep[HK_SYNC_CDM].cut == one &&
+        later->sync.dep_ta[HK_SYNC_CDM].cut == one);
+
+      a = new_cmd(); b = new_cmd();
+      hk_cmd_buffer_device(a)->load_hazard_frag = true;
+      hk_cmd_buffer_device(b)->load_hazard_frag = true;
+      write = render_pass(a, image, 1, false);
+      one = compute_clear_pass(b, image, 0, true);
+      pair[0] = a; pair[1] = b;
+      queue = new_queue(exact);
+      queue->sync.precise_tile_evictions = true;
+      queue->sync.load_hazard_frag = true;
+      T("render then fill across command buffers submit (fragment-only loads)",
+        hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+      T("fill in a later command buffer names the render (fragment-only loads)",
+        one->sync.resolved.barrier[HK_SYNC_VDM] == write->sync.resolved.index);
+
+      a = new_cmd(); b = new_cmd();
+      hk_cmd_buffer_device(a)->load_hazard_frag = true;
+      hk_cmd_buffer_device(b)->load_hazard_frag = true;
+      render_pass(a, image, 1, false);
+      one = compute_clear_pass(b, image, 0, true);
+      queue = new_queue(exact);
+      queue->sync.precise_tile_evictions = true;
+      queue->sync.load_hazard_frag = true;
+      queue->drm.timeline_value = 1;
+      T("render first queue submission (fragment-only loads)",
+        submit(queue, a));
+      queue->drm.timeline_value = 2;
+      start = queue->sync.submitted[HK_SYNC_VDM];
+      T("fill later queue submission (fragment-only loads)", submit(queue, b));
+      if (exact) {
+         T("fill waits on the running render (fragment-only loads)",
+           one->sync.resolved.prior[HK_SYNC_VDM] == start && start != 0);
+      } else {
+         T("fill waits on earlier ioctls (fragment-only loads)",
+           one->sync.resolved.barrier[HK_SYNC_VDM] == 0);
+      }
+   }
+}
+
+/* Two views of one array image bound in a clear-only instance, one cleared
+ * and one not: only the layers the fill writes are ordered like a fill. The
+ * other layers keep the rule for renders, so a complete write of them and
+ * the fill do not wait for each other. */
+static void
+test_compute_clear_fill_layers(void)
+{
+   const void *image = (void *)0x3694;
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *other = render_layers(cmd, image, 1, 2);
+   struct hk_cs *fill =
+      compute_clear_pass_views(cmd, image, 0, 1, 1, 2, false);
+   T("fill of layer 0 does not wait on a complete write of bound layer 1",
+     !fill->sync.dep[HK_SYNC_VDM].cut);
+   struct hk_cs *write = render_layers(cmd, image, 1, 2);
+   T("complete write of bound layer 1 does not wait on the fill of layer 0",
+     !write->sync.dep[HK_SYNC_CDM].cut && !write->sync.dep_ta[HK_SYNC_CDM].cut);
+   write = render_layers(cmd, image, 0, 1);
+   T("complete write of the filled layer waits on the fill",
+     write->sync.dep[HK_SYNC_CDM].cut == fill &&
+     write->sync.dep_ta[HK_SYNC_CDM].cut == fill);
+   (void)other;
+
+   cmd = new_cmd();
+   other = render_layers(cmd, image, 0, 1);
+   fill = compute_clear_pass_views(cmd, image, 0, 1, 1, 2, false);
+   T("fill of layer 0 waits on an earlier complete write of layer 0",
+     fill->sync.dep[HK_SYNC_VDM].cut == other);
+
+   /* A pass that writes both layers shares the filled one. */
+   cmd = new_cmd();
+   other = render_layers(cmd, image, 0, 2);
+   fill = compute_clear_pass_views(cmd, image, 0, 1, 1, 2, false);
+   T("fill of layer 0 waits on an earlier complete write of both layers",
+     fill->sync.dep[HK_SYNC_VDM].cut == other);
+   write = render_layers(cmd, image, 0, 2);
+   T("complete write of both layers waits on the fill of layer 0",
+     write->sync.dep[HK_SYNC_CDM].cut == fill);
+
+   /* The cleared view covers the other one: a layered clear of both layers
+    * with layer 1 also bound alone, and a fill of the upper layers with the
+    * bound view reaching into them. Every footprint names a filled layer. */
+   cmd = new_cmd();
+   other = render_layers(cmd, image, 1, 2);
+   fill = compute_clear_pass_views(cmd, image, 0, 2, 1, 2, false);
+   T("layered fill waits on an earlier complete write of its second layer",
+     fill->sync.dep[HK_SYNC_VDM].cut == other);
+   write = render_layers(cmd, image, 1, 2);
+   T("complete write of the second layer waits on the layered fill",
+     write->sync.dep[HK_SYNC_CDM].cut == fill);
+   cmd = new_cmd();
+   fill = compute_clear_pass_views(cmd, image, 1, 3, 0, 2, false);
+   write = render_layers(cmd, image, 0, 1);
+   T("complete write under a bound view that reaches a filled layer waits",
+     write->sync.dep[HK_SYNC_CDM].cut == fill);
+
+   /* A bound layer the instance loads is preserved by it as by any render:
+    * a later complete write of it waits for the instance. */
+   cmd = new_cmd();
+   fill = compute_clear_pass_views(cmd, image, 0, 1, 1, 2, true);
+   write = render_layers(cmd, image, 1, 2);
+   T("complete write of a loaded bound layer waits on the instance",
+     write->sync.dep[HK_SYNC_CDM].cut == fill);
+
+   /* Across the command buffers of one submission, both ways. */
+   struct hk_cmd_buffer *a = new_cmd(), *b = new_cmd();
+   fill = compute_clear_pass_views(a, image, 0, 1, 1, 2, false);
+   write = render_layers(b, image, 1, 2);
+   struct hk_cs *write0 = render_layers(b, image, 0, 1);
+   struct hk_cmd_buffer *pair[] = {a, b};
+   struct hk_queue *queue = new_queue(true);
+   T("fill of layer 0 then writes across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("complete write of bound layer 1 in a later command buffer stays free",
+     write->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+     write->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+   T("complete write of layer 0 in a later command buffer names the fill",
+     write0->sync.resolved.barrier[HK_SYNC_CDM] == fill->sync.resolved.index);
+
+   a = new_cmd(); b = new_cmd();
+   render_layers(a, image, 1, 2);
+   fill = compute_clear_pass_views(b, image, 0, 1, 1, 2, false);
+   pair[0] = a; pair[1] = b;
+   queue = new_queue(true);
+   T("write of layer 1 then fill of layer 0 across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("fill of layer 0 in a later command buffer does not name the render",
+     fill->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE);
+
+   /* Against an earlier submission that may still run, both ways. */
+   a = new_cmd(); b = new_cmd();
+   compute_clear_pass_views(a, image, 0, 1, 1, 2, false);
+   write = render_layers(b, image, 1, 2);
+   write0 = render_layers(b, image, 0, 1);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("fill of layer 0 first queue submission", submit(queue, a));
+   queue->drm.timeline_value = 2;
+   uint64_t start = queue->sync.submitted[HK_SYNC_CDM];
+   T("writes later queue submission", submit(queue, b));
+   T("complete write of bound layer 1 does not wait on the running fill",
+     waits_on_nothing(write, HK_SYNC_CDM));
+   T("complete write of layer 0 waits on the running fill",
+     waits_on_history(write0, HK_SYNC_CDM, start));
+
+   a = new_cmd(); b = new_cmd();
+   render_layers(a, image, 1, 2);
+   fill = compute_clear_pass_views(b, image, 0, 1, 1, 2, false);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("write of layer 1 first queue submission", submit(queue, a));
+   queue->drm.timeline_value = 2;
+   T("fill of layer 0 later queue submission", submit(queue, b));
+   T("fill of layer 0 does not wait on the running write of layer 1",
+     waits_on_nothing(fill, HK_SYNC_VDM));
+}
+
+/* A whole-image clear-only instance whose clear is deferred: its render is
+ * dropped when the instance ends, and when nothing takes the clear it is
+ * recorded as a compute fill later, outside any instance, followed by the
+ * barrier that orders later work after it. */
+static struct hk_cs *
+deferred_clear_fill(struct hk_cmd_buffer *cmd, const void *image)
+{
+   hk_sync_begin_rendering(cmd, false);
+   hk_sync_pass_footprint(cmd, image, 0, 0, 1, 32, 32,
+                          (VkRect2D){{0, 0}, {32, 32}}, false, false);
+   hk_sync_pass_footprints_done(cmd);
+   struct hk_cs *render = test_alloc(sizeof(*render));
+   render->type = HK_CS_VDM;
+   hk_sync_stream_created(cmd, render, &cmd->current_cs.gfx, false);
+   list_addtail(&render->node, &cmd->control_streams);
+   hk_sync_forget_stream(cmd, render);
+   list_del(&render->node);
+   hk_sync_end_rendering(cmd, false);
+
+   const struct list_head *after = cmd->control_streams.prev;
+   struct hk_cs *fill = test_alloc(sizeof(*fill));
+   fill->type = HK_CS_CDM;
+   fill->stats.cmds = 1;
+   cmd->sync.kind_override = HK_SYNC_GFX;
+   hk_sync_stream_created(cmd, fill, &cmd->current_cs.cs, true);
+   list_addtail(&fill->node, &cmd->control_streams);
+   cmd->sync.kind_override = 0;
+   hk_sync_flushed_fill(cmd, after, image, 32, 32);
+   hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_ALL);
+   return fill;
+}
+
+/* Such a fill is a compute write of tiles earlier instances wrote: it waits
+ * for them like a fill recorded inside its instance, complete writes
+ * included. */
+static void
+test_deferred_clear_fill(void)
+{
+   const void *image = (void *)0x5791;
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *write = render_pass(cmd, image, 1, false);
+   struct hk_cs *fill = deferred_clear_fill(cmd, image);
+   T("deferred fill waits on the earlier complete write of its image",
+     fill->sync.dep[HK_SYNC_VDM].cut == write);
+   struct hk_cs *later = render_pass(cmd, image, 1, false);
+   T("complete write after a deferred fill waits on it",
+     later->sync.dep[HK_SYNC_CDM].cut == fill &&
+     later->sync.dep_ta[HK_SYNC_CDM].cut == fill);
+   struct hk_queue *queue = new_queue(true);
+   T("deferred fill submit", submit(queue, cmd));
+   T("deferred fill names the earlier render",
+     fill->sync.resolved.barrier[HK_SYNC_VDM] == write->sync.resolved.index);
+
+   cmd = new_cmd();
+   render_pass(cmd, (void *)0x5792, 1, false);
+   fill = deferred_clear_fill(cmd, image);
+   T("deferred fill does not wait on a write of another image",
+     !fill->sync.dep[HK_SYNC_VDM].cut);
+
+   cmd = new_cmd();
+   fill = deferred_clear_fill(cmd, image);
+   T("deferred fill in an empty command buffer waits on nothing in it",
+     !fill->sync.dep[HK_SYNC_VDM].cut && !fill->sync.dep[HK_SYNC_CDM].cut);
+
+   /* Across the command buffers of one submission, both ways. */
+   struct hk_cmd_buffer *a = new_cmd(), *b = new_cmd();
+   write = render_pass(a, image, 1, false);
+   fill = deferred_clear_fill(b, image);
+   struct hk_cmd_buffer *pair[] = {a, b};
+   queue = new_queue(true);
+   T("complete write then deferred fill across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("deferred fill in a later command buffer names the render",
+     fill->sync.resolved.barrier[HK_SYNC_VDM] == write->sync.resolved.index);
+
+   a = new_cmd(); b = new_cmd();
+   fill = deferred_clear_fill(a, image);
+   write = render_pass(b, image, 1, false);
+   pair[0] = a; pair[1] = b;
+   queue = new_queue(true);
+   T("deferred fill then complete write across command buffers submit",
+     hk_sync_resolve_submit(queue, pair, 2, false, false, 0, NULL));
+   T("complete write in a later command buffer names the deferred fill",
+     write->sync.resolved.barrier[HK_SYNC_CDM] == fill->sync.resolved.index &&
+     write->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+        fill->sync.resolved.index);
+
+   /* Against an earlier submission that may still run. */
+   a = new_cmd(); b = new_cmd();
+   render_pass(a, image, 1, false);
+   fill = deferred_clear_fill(b, image);
+   queue = new_queue(true);
+   queue->sync.precise_tile_evictions = true;
+   queue->drm.timeline_value = 1;
+   T("complete write before a deferred fill queue submission",
+     submit(queue, a));
+   queue->drm.timeline_value = 2;
+   const uint64_t start = queue->sync.submitted[HK_SYNC_VDM];
+   T("deferred fill later queue submission", submit(queue, b));
+   T("deferred fill waits on the running complete write",
+     fill->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+     fill->sync.resolved.prior[HK_SYNC_VDM] == start && start != 0);
 }
 
 /* XFB counter copies can precede creation of their consuming render stream.
@@ -1524,11 +2306,36 @@ test_g17p_vertex_after_memory_writers(void)
         after_alias->sync.resolved.ta_split == !stale);
    }
 
-   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G15S, true);
+   /* All native AGX3 chips (G15G, G15S, G15C, G16G, and G17P above) share the
+    * vertex/fragment split for render-to-render barriers. */
+   const enum agx_chip native_chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(native_chips); ++i) {
+      struct hk_cmd_buffer *ncmd = timestamp_cmd(native_chips[i], true);
+      struct hk_cs *nwriter = add(ncmd, false);
+      hk_sync_note_memory_write(ncmd, nwriter);
+      hk_sync_barrier(ncmd, HK_SYNC_ALL, HK_SYNC_ALL);
+      struct hk_cs *nplain = add(ncmd, false);
+      hk_sync_barrier(ncmd, HK_SYNC_ALL, HK_SYNC_ALL);
+      struct hk_cs *nnext = add(ncmd, false);
+      T("native AGX3 fragment half waits on the previous render",
+        nnext->sync.dep[HK_SYNC_VDM].cut == nplain);
+      T("native AGX3 vertex half waits on the latest memory writer",
+        nnext->sync.dep_ta[HK_SYNC_VDM].cut == nwriter);
+      struct hk_queue *nqueue = new_queue(true);
+      T("native AGX3 memory-writer submit", submit(nqueue, ncmd));
+      T("native AGX3 resolved vertex half",
+        nnext->sync.resolved.barrier[HK_SYNC_VDM] == 2 &&
+        nnext->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+        nnext->sync.resolved.ta_split);
+   }
+
+   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G14G, true);
    struct hk_cs *plain = add(cmd, false);
    hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_ALL);
    struct hk_cs *next = add(cmd, false);
-   T("other chips: vertex half keeps the whole dependency",
+   T("AGX2 chips: vertex half keeps the whole dependency",
      next->sync.dep_ta[HK_SYNC_VDM].cut == plain);
 }
 
@@ -1730,6 +2537,48 @@ test_image_barrier_vertex_class(void)
    T("spilling pre-graphics honours image class",
      pre_spill->sync.dep[HK_SYNC_VDM].cut == producer);
    hk_sync_end_rendering(cmd, false);
+}
+
+static void
+test_depth_only_pre_graphics(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S, AGX_CHIP_G16S, AGX_CHIP_G17P, AGX_CHIP_G17S,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); i++) {
+      for (unsigned separate = 0; separate < 2; separate++) {
+         for (unsigned color = 0; color < 2; color++) {
+            struct hk_cmd_buffer *a = timestamp_cmd(chips[i], true);
+            struct hk_cmd_buffer *b = separate ? timestamp_cmd(chips[i], true) : a;
+            struct hk_cs *producer = add(a, false);
+            hk_sync_barrier(a, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+
+            hk_sync_begin_rendering(b, false);
+            b->state.gfx.render.color_att_count = color;
+            b->state.gfx.render.depth_att.iview =
+               (struct hk_image_view *)(uintptr_t)1;
+            struct hk_cs *render = add_slot(b, &b->current_cs.gfx, false);
+            struct hk_cs *pre = add_slot(b, &b->current_cs.pre_gfx, true);
+            if (!separate) {
+               T("the local fragment wait stays off depth-only pre-graphics",
+                 pre->sync.dep[HK_SYNC_VDM].cut == (color ? producer : NULL));
+            }
+            hk_sync_end_rendering(b, false);
+
+            struct hk_queue *queue = new_queue(true);
+            struct hk_cmd_buffer *pair[] = {a, b};
+            T("depth-only pre-graphics submit resolves",
+              hk_sync_resolve_submit(queue, pair, separate ? 2 : 1,
+                                     false, false, 0, NULL));
+            T("fragment-only dependency does not reach depth-only CDM",
+              waits_on_nothing(pre, HK_SYNC_VDM) == !color);
+            T("the render keeps the fragment wait and its draw-data producer",
+              render->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+              render->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+         }
+      }
+   }
 }
 
 static void
@@ -2341,6 +3190,36 @@ test_discard_transition_carry(void)
    T("merged pre-graphics stream preserves heap_slot and last_heap_slot",
      api_cs->sync.heap_slot == 3 &&
         hc->sync.last_heap_slot[2][HK_SYNC_CDM] == api_cs);
+}
+
+static void
+test_timestamp_carrier_with_lowered_wait(void)
+{
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *cmd = new_cmd();
+   struct hk_cs *render = add(cmd, false);
+   struct hk_cmd_buffer *cmds[] = {cmd};
+   q->sync.submitted[HK_SYNC_VDM] = 14;
+   q->sync.submitted[HK_SYNC_CDM] = 17;
+   q->sync.wait_floor[HK_SYNC_VDM] = 10;
+   q->sync.wait_floor[HK_SYNC_CDM] = 12;
+
+   T("timestamp carrier permits lowering on the original exact queue",
+     hk_queue_submit_can_lower_gpu_waits(true, true, false, false));
+   T("legacy queues, segmented submits, queue replacement and SSTT flushes "
+     "retain their kernel waits",
+     !hk_queue_submit_can_lower_gpu_waits(false, true, false, false) &&
+     !hk_queue_submit_can_lower_gpu_waits(true, false, false, false) &&
+     !hk_queue_submit_can_lower_gpu_waits(true, true, true, false) &&
+     !hk_queue_submit_can_lower_gpu_waits(true, true, false, true));
+   T("timestamp carrier resolves without a kernel input wait",
+     hk_sync_resolve_submit(q, cmds, 1, true, false, 0, NULL));
+   T("both halves of the render follow the carrier",
+     render->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+     render->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+   T("both halves retain the lowered render floor",
+     render->sync.resolved.prior[HK_SYNC_VDM] == 10 &&
+     render->sync.resolved.prior_ta[HK_SYNC_VDM] == 10);
 }
 
 static void
@@ -3295,6 +4174,38 @@ test_retired_history(void)
      q->sync.retired_count == 0);
 }
 
+static void
+test_m5_as_update_barrier(void)
+{
+   struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17C, true);
+   struct hk_cs *deform = add(cmd, true);
+   hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+   struct hk_cs *grid = add(cmd, true);
+
+   const VkDependencyInfo *dep = hk_m5_update_barrier_info();
+   uint8_t src, dst;
+   hk_sync_dependency_kinds(dep, false, &src, &dst);
+   T("M5 refit grid publication is a compute-only memory dependency",
+     src == HK_SYNC_COMPUTE && dst == HK_SYNC_COMPUTE &&
+        dep->pMemoryBarriers[0].srcAccessMask == VK_ACCESS_2_SHADER_WRITE_BIT &&
+        (dep->pMemoryBarriers[0].dstAccessMask & VK_ACCESS_2_SHADER_READ_BIT));
+   hk_sync_barrier(cmd, src, dst);
+   struct hk_cs *refit = add(cmd, true);
+   T("M5 indirect refit waits for its grid",
+     refit->sync.dep[HK_SYNC_CDM].cut == grid);
+
+   hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX_FRAG);
+   hk_sync_begin_rendering(cmd, false);
+   struct hk_cs *gfx = add(cmd, false);
+   hk_sync_end_rendering(cmd, false);
+   T("M5 refit leaves tiling waiting only for deformation",
+     gfx->sync.dep_ta[HK_SYNC_CDM].cut == deform &&
+        gfx->sync.dep[HK_SYNC_CDM].cut == refit);
+   T("M5 refit preserves the resolved tiling split",
+     submit(new_queue(true), cmd) && gfx->sync.resolved.ta_split);
+}
+
+
 int
 main(void)
 {
@@ -3307,10 +4218,16 @@ main(void)
    test_precise_tile_evictions();
    test_direct_single_footprints();
    test_xfer_write_order();
+   test_xfer_bounds_and_fast_reject();
    test_draw_indirect_scope();
+   test_m5_as_update_barrier();
    test_barrier_chains_without_work();
    test_multiview_layer_preservation();
    test_compute_clear_layer_preservation();
+   test_compute_clear_complete_writes();
+   test_compute_clear_fill_streams();
+   test_compute_clear_fill_layers();
+   test_deferred_clear_fill();
    test_resume_after_compute_clear();
    test_loaded_color_preservation();
    test_history_tile_hazard_split();
@@ -3323,6 +4240,7 @@ main(void)
    test_g17p_tiling_order();
    test_sibling_prefix();
    test_chain_first_skips_empty_buffers();
+   test_timestamp_carrier_with_lowered_wait();
    test_repeated_recording();
    test_simultaneous_recording();
    test_rt_kernel_gate();
@@ -3571,6 +4489,137 @@ main(void)
       T("merge allowed when later render does not wait on earlier compute",
         !hk_sync_merge_delays(m, deform, as_build));
    }
+   /* Full M5 deform -> AS build -> G-buffer -> RT sequence:
+    * hk_sync_end_cs_if_gfx_waits() splits the deform stream before the build
+    * and cmd->sync.as_build keeps internal DRAW_INDIRECT build barriers from
+    * ordering the G-buffer render pass behind the AS build. */
+   {
+      struct hk_cmd_buffer *m = new_cmd();
+      hk_cmd_buffer_device(m)->dev.chip = AGX_CHIP_G17C;
+
+      struct hk_cs *deform = add(m, true);
+      m->current_cs.cs = deform;
+      deform->stats.cmds = 1;
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                           VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("M5 AS build splits compute stream waited on by graphics",
+        m->current_cs.cs == NULL);
+
+      const bool was_as_build = m->sync.as_build;
+      m->sync.as_build = true;
+      struct hk_cs *as_build = add(m, true);
+      m->current_cs.cs = as_build;
+      as_build->stats.cmds = 1;
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+      m->sync.as_build = was_as_build;
+
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+
+      hk_sync_begin_rendering(m, false);
+      struct hk_cs *render = add(m, false);
+      render->stats.cmds = 1;
+      hk_sync_end_rendering(m, false);
+
+      T("G-buffer render waits on deform only, overlapping M5 AS build",
+        render->sync.dep[HK_SYNC_CDM].cut == deform &&
+           render->sync.dep_ta[HK_SYNC_CDM].cut == deform);
+      T("merge keeps deform separate from M5 AS build",
+        hk_sync_merge_delays(m, deform, as_build));
+
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                              VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                              VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+      struct hk_cs *rt = add(m, true);
+      T("post-render RT dispatch waits on both render and M5 AS build",
+        rt->sync.dep[HK_SYNC_VDM].cut == render &&
+           rt->sync.dep[HK_SYNC_CDM].cut == as_build);
+   }
+   /* Deferred clear flushed before an M5 AS build: flushing before
+    * hk_sync_end_cs_if_gfx_waits() and cmd->sync.as_build keeps the clear's
+    * graphics barrier intact so a later render pass waits on the clear stream
+    * while still overlapping the AS build. */
+   {
+      struct hk_cmd_buffer *m = new_cmd();
+      hk_cmd_buffer_device(m)->dev.chip = AGX_CHIP_G17C;
+
+      /* Flush a deferred clear before the split: emits a compute fill and a
+       * graphics-visible barrier while cmd->sync.as_build is still false. */
+      hk_sync_xfer_begin(m);
+      struct hk_cs *clear = add(m, true);
+      m->current_cs.cs = clear;
+      clear->stats.cmds = 1;
+      hk_sync_xfer_end(m);
+      hk_sync_barrier(m, HK_SYNC_XFER, HK_SYNC_ALL);
+
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("deferred clear before AS build splits into its own stream",
+        m->current_cs.cs == NULL);
+
+      const bool was_as_build = m->sync.as_build;
+      m->sync.as_build = true;
+      struct hk_cs *as_build = add(m, true);
+      m->current_cs.cs = as_build;
+      as_build->stats.cmds = 1;
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+      m->sync.as_build = was_as_build;
+
+      hk_sync_begin_rendering(m, false);
+      struct hk_cs *render = add(m, false);
+      render->stats.cmds = 1;
+      hk_sync_end_rendering(m, false);
+
+      T("render after deferred clear + AS build waits on clear only",
+        render->sync.dep[HK_SYNC_CDM].cut == clear &&
+           render->sync.dep_ta[HK_SYNC_CDM].cut == clear);
+      T("merge keeps deferred clear separate from AS build",
+        hk_sync_merge_delays(m, clear, as_build));
+   }
+   /* A run of acceleration-structure builds with an application barrier into
+    * every stage after each, as for one build per bottom-level structure:
+    * the stream that ends with the previous build stays open, so the run
+    * shares one stream. Other compute work after a build still splits. */
+   {
+      struct hk_cmd_buffer *m = new_cmd();
+      hk_cmd_buffer_device(m)->dev.chip = AGX_CHIP_G17C;
+
+      struct hk_cs *builds = add(m, true);
+      m->current_cs.cs = builds;
+      builds->stats.cmds = 3;
+      hk_sync_note_as_build_end(m);
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
+
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("AS build right after a build keeps the build stream open",
+        m->current_cs.cs == builds);
+
+      builds->stats.cmds = 6;
+      hk_sync_note_as_build_end(m);
+      hk_sync_barrier(
+         m, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR),
+         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
+      /* An application dispatch after the build. */
+      builds->stats.cmds = 7;
+      hk_sync_end_cs_if_gfx_waits(m);
+      T("AS build after other compute work splits the stream",
+        m->current_cs.cs == NULL);
+   }
    /* hk_sync_resolve_submit_ex() tail_raised_out and barrier-free empty CBs. */
    {
       struct hk_queue *eq = new_queue(true);
@@ -3613,27 +4662,94 @@ main(void)
            eq->sync.submitted[HK_SYNC_VDM] == 1 &&
            eq->sync.submitted[HK_SYNC_CDM] == 0);
 
-      /* Barrier-only CB after render raises tail once, not on repeat. */
-      tail_raised = false;
-      T("barrier-only CB after render raises tail",
+      /* A barrier into compute shaders alone orders later dispatches, not a
+       * later leading top-of-pipe timestamp: the queue tail rises, the
+       * stamp's part of it does not. */
+      tail_raised = true;
+      T("compute-destination barrier after render does not raise the stamp tail",
         hk_sync_resolve_submit_ex(eq, &bar, 1, false, false, 0, NULL,
+                                  &tail_raised) &&
+           !tail_raised &&
+           memcmp(tail_before, eq->sync.tail, sizeof(tail_before)) != 0);
+
+      /* A TOP_OF_PIPE destination holds the stamp: raised once, not on
+       * repeat. */
+      struct hk_cmd_buffer *top = new_cmd();
+      hk_sync_barrier(top, HK_SYNC_GFX,
+                      hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT));
+      tail_raised = false;
+      T("top-of-pipe-destination barrier-only CB after render raises tail",
+        hk_sync_resolve_submit_ex(eq, &top, 1, false, false, 0, NULL,
                                   &tail_raised) &&
            tail_raised);
       tail_raised = true;
       T("repeated barrier-only CB with no new work does not raise tail again",
-        hk_sync_resolve_submit_ex(eq, &bar, 1, false, false, 0, NULL,
+        hk_sync_resolve_submit_ex(eq, &top, 1, false, false, 0, NULL,
                                   &tail_raised) &&
            !tail_raised);
 
-      /* Non-empty CB with a trailing barrier raises tail. */
+      /* Back-to-back verified dispatches (GPUBench query kind=timestamp
+       * --verify): every command buffer makes its dispatch wait for the
+       * earlier one, ALL_COMMANDS into COMPUTE_SHADER. The compute tail
+       * rises with each submission; the stamp's does not. */
+      for (unsigned i = 0; i < 3; ++i) {
+         struct hk_cmd_buffer *disp = new_cmd();
+         hk_sync_barrier(disp,
+                         hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT),
+                         hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+         add(disp, true);
+         memcpy(tail_before, eq->sync.tail, sizeof(tail_before));
+         tail_raised = true;
+         T("dispatch after a compute-only barrier does not raise the stamp tail",
+           hk_sync_resolve_submit_ex(eq, &disp, 1, false, false, 0, NULL,
+                                     &tail_raised) &&
+              !tail_raised &&
+              (i == 0 ||
+               memcmp(tail_before, eq->sync.tail, sizeof(tail_before)) != 0));
+      }
+
+      /* The same dispatches behind an ALL_COMMANDS destination raise it. */
+      struct hk_cmd_buffer *all = new_cmd();
+      hk_sync_barrier(all, hk_sync_kinds_src(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT),
+                      hk_sync_kinds_dst(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
+      add(all, true);
+      tail_raised = false;
+      T("dispatch after an all-commands barrier raises the stamp tail",
+        hk_sync_resolve_submit_ex(eq, &all, 1, false, false, 0, NULL,
+                                  &tail_raised) &&
+           tail_raised);
+
+      /* So does a TOP_OF_PIPE image barrier, whose graphics class becomes the
+       * fragment and image-reading classes (brl_sync_image_barrier_kinds()). */
+      const VkImageMemoryBarrier2 image_top = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+      };
+      uint8_t image_src = 0, image_dst = 0;
+      brl_sync_image_barrier_kinds(&image_top, true, &image_src, &image_dst);
+      T("top-of-pipe image barrier keeps compute and transfer classes",
+        !(image_dst & HK_SYNC_GFX) &&
+           (image_dst & (HK_SYNC_COMPUTE | HK_SYNC_XFER)) ==
+              (HK_SYNC_COMPUTE | HK_SYNC_XFER));
+      struct hk_cmd_buffer *img = new_cmd();
+      add(img, true);
+      hk_sync_barrier(img, image_src, image_dst);
+      tail_raised = false;
+      T("compute with a trailing top-of-pipe image barrier raises the stamp tail",
+        hk_sync_resolve_submit_ex(eq, &img, 1, false, false, 0, NULL,
+                                  &tail_raised) &&
+           tail_raised);
+
+      /* A barrier into graphics stages alone does not. */
       struct hk_cmd_buffer *src2 = new_cmd();
       add(src2, true);
       hk_sync_barrier(src2, HK_SYNC_COMPUTE, HK_SYNC_GFX);
-      tail_raised = false;
-      T("compute with trailing barrier raises tail",
+      tail_raised = true;
+      T("compute with a trailing graphics-only barrier does not raise the stamp tail",
         hk_sync_resolve_submit_ex(eq, &src2, 1, false, false, 0, NULL,
                                   &tail_raised) &&
-           tail_raised);
+           !tail_raised);
 
       /* Legacy queue (exact_prior == false) never sets tail_raised. */
       struct hk_queue *lq = new_queue(false);
@@ -3766,6 +4882,7 @@ main(void)
         n->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
         n->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
    }
+   test_depth_only_pre_graphics();
    test_vertex_image_bloom();
    /* Forgetting a singleton render pass (such as an absorbed deferred-clear
     * VDM render) drops its pass footprint instead of rebinding it to an
@@ -3953,6 +5070,711 @@ main(void)
         hk_sync_resolve_submit(tq, &probe_nm, 1, false, false, 40, NULL));
       T("recent-fast non-monotonic detects conflict",
         pnm->sync.resolved.prior[HK_SYNC_VDM] > 0);
+   }
+   {
+      /* Serialized AGX2 queue with stage_overlap: fragment-only end-of-render
+       * and fragment-only pipeline barriers keep the next render's tiling half
+       * free of render-subqueue dependencies (so DRM_ASAHI_RENDER_FRAGMENT_BARRIERS
+       * fires), while a vertex-destination barrier still blocks tiling. */
+      struct hk_queue *sq = new_queue(false);
+      sq->sync.serialize = true;
+      sq->sync.stage_overlap = true;
+
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *r0 = add(cmd, false);
+      (void)r0;
+      /* End-of-render implicit fragment ordering (hk_cmd_draw.c). */
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      /* Fragment-only application barrier (e.g. COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER). */
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      struct hk_cs *r1 = add(cmd, false);
+      /* Vertex-reading application barrier (e.g. COLOR_ATTACHMENT_OUTPUT -> VERTEX_SHADER). */
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX);
+      struct hk_cs *r2 = add(cmd, false);
+
+      T("agx2 stage_overlap resolve",
+        hk_sync_resolve_submit(sq, &cmd, 1, false, false, 0, NULL));
+      T("agx2 stage_overlap r1 keeps fragment dep on r0",
+        r1->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+      T("agx2 stage_overlap r1 tiling stays clear for fragment barriers",
+        r1->sync.resolved.ta_split &&
+        r1->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r1->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+      T("agx2 stage_overlap r2 vertex barrier blocks tiling",
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 2);
+   }
+   {
+      /* Per-slot sync_undo rollback restores hk_sync_queue byte-for-byte
+       * across inline ring writes with wraparound, inline-cap overflow
+       * fallback, non-monotonic retired-ring pops, and scalar mutations. */
+      struct hk_queue *uq = new_queue(true);
+      uq->sync.precise_tile_evictions = true;
+      uq->sync.direct_single_footprints = true;
+
+      /* Pre-fill all three rings so recent[] is 2 slots shy of wrapping. */
+      for (unsigned i = 0; i < HK_SYNC_RECENT_FOOTPRINTS - 2; ++i) {
+         uq->drm.timeline_value = 10 + i;
+         struct hk_cmd_buffer *c = new_cmd();
+         render_pass(c, (const void *)(uintptr_t)(0x80000 + i * 0x100), 1,
+                     (i & 3) == 0);
+         T("undo seed",
+           hk_sync_resolve_submit(uq, &c, 1, false, false, 0, NULL));
+      }
+
+      /* 1. Inline undo log across recent[] wraparound + host flush + ta_cover. */
+      struct hk_sync_queue before;
+      memcpy(&before, &uq->sync, sizeof(before));
+      T("undo detached before submit", uq->sync.undo == NULL);
+
+      hk_sync_queue_undo_begin(&uq->sync, &uq->sync_undo);
+      uq->drm.timeline_value = 400;
+      struct hk_cmd_buffer *small = new_cmd();
+      for (unsigned i = 0; i < 4; ++i)
+         render_pass(small, (const void *)(uintptr_t)(0x90000 + i * 0x100), 1,
+                     true);
+      add(small, true);
+      add(small, true);
+      const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
+         uq->sync.submitted[HK_SYNC_VDM], uq->sync.submitted[HK_SYNC_CDM],
+      };
+      const uint32_t sq_count[HK_SYNC_NUM_SQ] = {4, 2};
+      T("undo small resolve",
+        hk_sync_resolve_submit(uq, &small, 1, false, false, 0, NULL));
+      hk_sync_queue_undo_end(&uq->sync);
+      uint16_t fb[HK_SYNC_NUM_SQ];
+      uint64_t fp[HK_SYNC_NUM_SQ];
+      T("undo small host flush",
+        hk_sync_host_flush_prefix(&uq->sync, HK_SYNC_GFX, prior_base, sq_count,
+                                  fb, fp));
+      uq->sync.ta_cover = 999;
+
+      T("undo detached after resolve", uq->sync.undo == NULL);
+      T("undo small stays inline",
+        !uq->sync_undo.recent_full_saved && !uq->sync_undo.vdm_att_full_saved &&
+        !uq->sync_undo.retired_full_saved && uq->sync_undo.recent_count == 4 &&
+        uq->sync_undo.vdm_att_count == 4 && uq->sync_undo.retired_count == 1);
+      T("undo small mutated queue state",
+        memcmp(&uq->sync, &before, sizeof(before)) != 0);
+
+      hk_sync_queue_undo_rollback(&uq->sync, &uq->sync_undo);
+      T("undo small rollback byte-identical",
+        memcmp(&uq->sync, &before, sizeof(before)) == 0);
+
+      /* 2. Inline-cap overflow fallback (> 32 footprints and > 64 VDM renders,
+       * wrapping recent_vdm_att[] past a full ring). */
+      memcpy(&before, &uq->sync, sizeof(before));
+      hk_sync_queue_undo_begin(&uq->sync, &uq->sync_undo);
+      uq->drm.timeline_value = 401;
+      struct hk_cmd_buffer *giant = new_cmd();
+      for (unsigned i = 0; i < HK_SYNC_RECENT_VDM_ATT + 10; ++i)
+         render_pass(giant, (const void *)(uintptr_t)(0xa0000 + i * 0x100), 1,
+                     (i & 1) == 0);
+      T("undo giant resolve",
+        hk_sync_resolve_submit(uq, &giant, 1, false, false, 0, NULL));
+      hk_sync_queue_undo_end(&uq->sync);
+
+      T("undo giant triggers full fallback for recent and vdm_att",
+        uq->sync_undo.recent_full_saved && uq->sync_undo.vdm_att_full_saved &&
+        !uq->sync_undo.retired_full_saved);
+      hk_sync_queue_undo_rollback(&uq->sync, &uq->sync_undo);
+      T("undo giant rollback byte-identical",
+        memcmp(&uq->sync, &before, sizeof(before)) == 0);
+
+      /* 3. Non-monotonic retired-ring pop + overwrite rolls back cleanly. */
+      memcpy(&before, &uq->sync, sizeof(before));
+      hk_sync_queue_undo_begin(&uq->sync, &uq->sync_undo);
+      uq->drm.timeline_value = 250;
+      struct hk_cmd_buffer *nonmono = new_cmd();
+      render_pass(nonmono, (const void *)0xb0000, 1, true);
+      T("undo nonmono resolve",
+        hk_sync_resolve_submit(uq, &nonmono, 1, false, false, 0, NULL));
+      hk_sync_queue_undo_end(&uq->sync);
+      T("undo nonmono popped retired entries",
+        uq->sync.retired_count < before.retired_count);
+
+      hk_sync_queue_undo_rollback(&uq->sync, &uq->sync_undo);
+      T("undo nonmono rollback byte-identical",
+        memcmp(&uq->sync, &before, sizeof(before)) == 0);
+   }
+   /* Differential check: single-stream exact-prior fast path (count == 1)
+    * matches the general resolver (count == 2 with a leading empty CB)
+    * bit-for-bit across compute, render (ta_split, m5_vertex_tps,
+    * dep_ta_img_prior, retired pruning, wait_floor, tail_raised_out, out),
+    * undo rollback, overflow refusal, and general-path heap_slot / legacy. */
+   {
+      struct hk_queue *qf = new_queue(true);
+      struct hk_queue *qg = new_queue(true);
+      qf->sync.precise_tile_evictions = true;
+      qf->sync.direct_single_footprints = true;
+      qf->sync.wait_floor[HK_SYNC_CDM] = 1;
+      *qg = *qf;
+
+      struct hk_cmd_buffer *empty = new_cmd();
+
+      /* 1. Compute stream with tail barrier raising COMPUTE only (tail_raised=false). */
+      struct hk_cmd_buffer *c1f = new_cmd(), *c1g = new_cmd();
+      struct hk_cs *s1f = add(c1f, true), *s1g = add(c1g, true);
+      hk_sync_barrier(c1f, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      hk_sync_barrier(c1g, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+      qf->drm.timeline_value = qg->drm.timeline_value = 1;
+      struct hk_sync_resolved out1f = {0}, out1g = {0};
+      bool tr1f = true, tr1g = true;
+      struct hk_cmd_buffer *g1[] = {empty, c1g};
+      T("single-fast step 1 compute resolve",
+        hk_sync_resolve_submit_ex(qf, &c1f, 1, false, false, 0, &out1f, &tr1f) &&
+        hk_sync_resolve_submit_ex(qg, g1, 2, false, false, 0, &out1g, &tr1g));
+      T("single-fast step 1 exact parity",
+        tr1f == false && tr1f == tr1g &&
+        memcmp(&out1f, &out1g, sizeof(out1f)) == 0 &&
+        memcmp(&s1f->sync.resolved, &s1g->sync.resolved, sizeof(out1f)) == 0 &&
+        memcmp(&qf->sync, &qg->sync, sizeof(qf->sync)) == 0);
+
+      /* 2. Compute stream raising BOTH COMPUTE & XFER tails (tail_raised=true)
+       *    and consuming carried prior from step 1. */
+      struct hk_cmd_buffer *c2f = new_cmd(), *c2g = new_cmd();
+      struct hk_cs *s2f = add(c2f, true), *s2g = add(c2g, true);
+      hk_sync_barrier(c2f, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE | HK_SYNC_XFER);
+      hk_sync_barrier(c2g, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE | HK_SYNC_XFER);
+      qf->drm.timeline_value = qg->drm.timeline_value = 2;
+      struct hk_sync_resolved out2f = {0}, out2g = {0};
+      bool tr2f = false, tr2g = false;
+      struct hk_cmd_buffer *g2[] = {empty, c2g};
+      T("single-fast step 2 compute tail raise",
+        hk_sync_resolve_submit_ex(qf, &c2f, 1, false, false, 0, &out2f, &tr2f) &&
+        hk_sync_resolve_submit_ex(qg, g2, 2, false, false, 0, &out2g, &tr2g));
+      T("single-fast step 2 exact parity",
+        tr2f == true && tr2f == tr2g &&
+        s2f->sync.resolved.prior[HK_SYNC_CDM] == 1 &&
+        memcmp(&out2f, &out2g, sizeof(out2f)) == 0 &&
+        memcmp(&s2f->sync.resolved, &s2g->sync.resolved, sizeof(out2f)) == 0 &&
+        memcmp(&qf->sync, &qg->sync, sizeof(qf->sync)) == 0);
+
+      /* 3. Render pass (non-preserving) with fragment-only end-of-render tail
+       *    and att_bloom recording, plus completed=1 retiring step 1 priors. */
+      const void *img_r = (const void *)0xbeef0100;
+      struct hk_cmd_buffer *r1f = new_cmd(), *r1g = new_cmd();
+      struct hk_cs *rs1f = render_pass(r1f, img_r, 1, false);
+      struct hk_cs *rs1g = render_pass(r1g, img_r, 1, false);
+      rs1f->sync.att_bloom = rs1g->sync.att_bloom = 0x55aaULL;
+      hk_sync_barrier(r1f, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      hk_sync_barrier(r1g, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+      qf->drm.timeline_value = qg->drm.timeline_value = 3;
+      struct hk_sync_resolved out3f = {0}, out3g = {0};
+      bool tr3f = true, tr3g = true;
+      struct hk_cmd_buffer *g3[] = {empty, r1g};
+      T("single-fast step 3 render pass",
+        hk_sync_resolve_submit_ex(qf, &r1f, 1, false, false, 1, &out3f, &tr3f) &&
+        hk_sync_resolve_submit_ex(qg, g3, 2, false, false, 1, &out3g, &tr3g));
+      T("single-fast step 3 exact parity",
+        tr3f == tr3g &&
+        memcmp(&out3f, &out3g, sizeof(out3f)) == 0 &&
+        memcmp(&rs1f->sync.resolved, &rs1g->sync.resolved, sizeof(out3f)) == 0 &&
+        memcmp(&qf->sync, &qg->sync, sizeof(qf->sync)) == 0);
+
+      /* 4. Next render pass sees GFX_FRAG tail -> ta_split == true;
+       *    test both normal (ta_split=true) and m5_vertex_tps (ta_split=false). */
+      for (unsigned tps = 0; tps < 2; ++tps) {
+         struct hk_queue qf_copy = *qf, qg_copy = *qg;
+         struct hk_cmd_buffer *r2f = new_cmd(), *r2g = new_cmd();
+         struct hk_cs *rs2f = render_pass(r2f, img_r, 1, false);
+         struct hk_cs *rs2g = render_pass(r2g, img_r, 1, false);
+         rs2f->m5_vertex_tps = rs2g->m5_vertex_tps = (tps != 0);
+         if (!tps) {
+            rs2f->sync.dep_ta_img_prior = HK_SYNC_GFX_IMG;
+            rs2g->sync.dep_ta_img_prior = HK_SYNC_GFX_IMG;
+         }
+         qf_copy.drm.timeline_value = qg_copy.drm.timeline_value = 4;
+         struct hk_sync_resolved out4f = {0}, out4g = {0};
+         bool tr4f = true, tr4g = true;
+         struct hk_cmd_buffer *g4[] = {empty, r2g};
+         T("single-fast step 4 render ta_split",
+           hk_sync_resolve_submit_ex(&qf_copy, &r2f, 1, false, false, 1, &out4f, &tr4f) &&
+           hk_sync_resolve_submit_ex(&qg_copy, g4, 2, false, false, 1, &out4g, &tr4g));
+         T("single-fast step 4 exact parity",
+           rs2f->sync.resolved.ta_split == !tps &&
+           tr4f == tr4g &&
+           memcmp(&out4f, &out4g, sizeof(out4f)) == 0 &&
+           memcmp(&rs2f->sync.resolved, &rs2g->sync.resolved, sizeof(out4f)) == 0 &&
+           memcmp(&qf_copy.sync, &qg_copy.sync, sizeof(qf_copy.sync)) == 0);
+      }
+
+      /* 5. Overflow refusal on single-stream path returns false cleanly. */
+      struct hk_queue q_ovf = *qf;
+      q_ovf.sync.submitted[HK_SYNC_CDM] = UINT64_MAX;
+      struct hk_cmd_buffer *ovf_cb = new_cmd();
+      add(ovf_cb, true);
+      T("single-fast overflow refusal",
+        !hk_sync_resolve_submit_ex(&q_ovf, &ovf_cb, 1, false, false, 0, NULL, NULL));
+
+      /* 6. General-path heap_slot bitmask tracking across exact & legacy queues. */
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         struct hk_queue *hq = new_queue(exact != 0);
+         struct hk_cmd_buffer *ha = new_cmd(), *hb = new_cmd();
+         struct hk_cs *hsa = add(ha, true), *hsb = add(hb, true);
+         hsa->sync.heap_slot = 2;
+         hsb->sync.heap_slot = 2;
+         struct hk_cmd_buffer *pair[] = {ha, hb};
+         hq->drm.timeline_value = 1;
+         T("heap_mask multi-CB resolve",
+           hk_sync_resolve_submit(hq, pair, 2, false, false, 0, NULL));
+         T("heap_mask orders second CB on same slot",
+           hsb->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+           (hq->sync.heap_slot_ever[HK_SYNC_CDM] & BITFIELD_BIT(1)) &&
+           (!exact || hq->sync.last_heap_slot[1][HK_SYNC_CDM] == 2));
+      }
+      /* 7. Single-stream fast path integrates cleanly with per-slot sync_undo. */
+      {
+         struct hk_sync_queue before;
+         memcpy(&before, &qf->sync, sizeof(before));
+         hk_sync_queue_undo_begin(&qf->sync, &qf->sync_undo);
+         qf->drm.timeline_value = 9;
+         struct hk_cmd_buffer *ru = new_cmd();
+         struct hk_cs *rsu = render_pass(ru, img_r, 1, false);
+         rsu->sync.att_bloom = 0x1234ULL;
+         hk_sync_barrier(ru, HK_SYNC_GFX, HK_SYNC_ALL);
+         T("single-fast undo resolve",
+           hk_sync_resolve_submit_ex(qf, &ru, 1, false, false, 1, NULL, NULL));
+         hk_sync_queue_undo_end(&qf->sync);
+         T("single-fast undo logged inline slots",
+           !qf->sync_undo.recent_full_saved && !qf->sync_undo.vdm_att_full_saved &&
+           !qf->sync_undo.retired_full_saved && qf->sync_undo.recent_count == 1 &&
+           qf->sync_undo.vdm_att_count == 1 && qf->sync_undo.retired_count == 1);
+         hk_sync_queue_undo_rollback(&qf->sync, &qf->sync_undo);
+         T("single-fast undo rollback byte-identical",
+           memcmp(&qf->sync, &before, sizeof(before)) == 0);
+      }
+   }
+   /* Attachment-only VDM image barriers narrow VDM->CDM and VDM->FRG waits
+    * both within a command buffer and across submits using att_bloom. */
+   {
+      struct hk_image img_a = {0}, img_b = {0};
+      img_a.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img_b.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img_a.plane_count = 1;
+      img_a.planes[0].addr = 0x20000000ULL;
+      img_b.plane_count = 1;
+      img_b.planes[0].addr = 0x20010000ULL;
+      while (hk_image_att_bloom(&img_a.vk) == hk_image_att_bloom(&img_b.vk))
+         img_b.planes[0].addr += 0x10000ULL;
+
+      const VkImageMemoryBarrier2 bar_a_cdm = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .image = hk_image_to_handle(&img_a),
+      };
+      const VkDependencyInfo dep_a_cdm = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_a_cdm,
+      };
+      const VkImageMemoryBarrier2 bar_a_frg = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .image = hk_image_to_handle(&img_a),
+      };
+      const VkDependencyInfo dep_a_frg = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_a_frg,
+      };
+      const VkImageMemoryBarrier2 bar_nonatt_cdm = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .image = hk_image_to_handle(&img_a),
+      };
+      const VkDependencyInfo dep_nonatt_cdm = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_nonatt_cdm,
+      };
+
+      /* In-CB: R1(A), R2(B), barrier(A -> CDM) => C waits on R1, not R2. */
+      struct hk_cmd_buffer *cb = new_cmd();
+      hk_sync_begin_rendering(cb, false);
+      cb->state.gfx.render.att_bloom = hk_image_att_bloom(&img_a.vk);
+      struct hk_cs *r1 = add(cb, false);
+      hk_sync_end_rendering(cb, false);
+
+      hk_sync_begin_rendering(cb, false);
+      cb->state.gfx.render.att_bloom = hk_image_att_bloom(&img_b.vk);
+      struct hk_cs *r2 = add(cb, false);
+      hk_sync_end_rendering(cb, false);
+
+      hk_sync_pipeline_barrier_info(cb, &dep_a_cdm, true);
+      struct hk_cs *c1 = add(cb, true);
+      T("in-CB VDM->CDM attachment barrier narrows to matching render",
+        c1->sync.dep[HK_SYNC_VDM].cut == r1 && c1->sync.dep[HK_SYNC_VDM].cut != r2);
+
+      hk_sync_pipeline_barrier_info(cb, &dep_a_frg, true);
+      struct hk_cs *r3 = add(cb, false);
+      T("in-CB VDM->FRG attachment barrier narrows to matching render",
+        r3->sync.dep[HK_SYNC_VDM].cut == r1 && r3->sync.dep[HK_SYNC_VDM].cut != r2);
+
+      /* Non-attachment srcStage stays conservative (waits on latest render R3). */
+      hk_sync_pipeline_barrier_info(cb, &dep_nonatt_cdm, true);
+      struct hk_cs *c2 = add(cb, true);
+      T("in-CB non-attachment srcStage stays conservative",
+        c2->sync.dep[HK_SYNC_VDM].cut == r3);
+
+      /* Cross-submit with exact_prior: Submit 1 [R1(A), R2(B)], Submit 2 [bar(A->CDM), C]. */
+      struct hk_queue *vq = new_queue(true);
+      struct hk_cmd_buffer *s1 = new_cmd();
+      hk_sync_begin_rendering(s1, false);
+      s1->state.gfx.render.att_bloom = hk_image_att_bloom(&img_a.vk);
+      add(s1, false); /* ordinal 1 */
+      hk_sync_end_rendering(s1, false);
+      hk_sync_begin_rendering(s1, false);
+      s1->state.gfx.render.att_bloom = hk_image_att_bloom(&img_b.vk);
+      add(s1, false); /* ordinal 2 */
+      hk_sync_end_rendering(s1, false);
+      T("vdm-bloom cross-submit producer", submit(vq, s1));
+
+      struct hk_cmd_buffer *s2 = new_cmd();
+      hk_sync_pipeline_barrier_info(s2, &dep_a_cdm, true);
+      struct hk_cs *c_x = add(s2, true);
+      T("vdm-bloom cross-submit consumer", submit(vq, s2));
+      T("cross-submit VDM->CDM attachment barrier resolves exact matching ordinal",
+        c_x->sync.resolved.prior[HK_SYNC_VDM] == 1);
+
+      struct hk_cmd_buffer *s3 = new_cmd();
+      hk_sync_pipeline_barrier_info(s3, &dep_nonatt_cdm, true);
+      struct hk_cs *c_nonatt = add(s3, true);
+      T("vdm-bloom cross-submit non-att consumer", submit(vq, s3));
+      T("cross-submit non-attachment barrier resolves latest ordinal",
+        c_nonatt->sync.resolved.prior[HK_SYNC_VDM] == 2);
+
+      /* Mixed batch: COMPUTE buffer barrier + COLOR_ATTACHMENT image barrier
+       * targeting FRAGMENT_SHADER must NOT poison vdm_bloom_ok for img_a. */
+      struct hk_cmd_buffer *cbm = new_cmd();
+      hk_sync_begin_rendering(cbm, false);
+      cbm->state.gfx.render.att_bloom = hk_image_att_bloom(&img_a.vk);
+      struct hk_cs *rm1 = add(cbm, false);
+      hk_sync_end_rendering(cbm, false);
+      hk_sync_begin_rendering(cbm, false);
+      cbm->state.gfx.render.att_bloom = hk_image_att_bloom(&img_b.vk);
+      struct hk_cs *rm2 = add(cbm, false);
+      hk_sync_end_rendering(cbm, false);
+      VkBufferMemoryBarrier2 buf_cdm_frg = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      };
+      VkDependencyInfo dep_mixed_cdm_att = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &buf_cdm_frg,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_a_frg,
+      };
+      hk_sync_pipeline_barrier_info(cbm, &dep_mixed_cdm_att, true);
+      struct hk_cs *rm3 = add(cbm, false);
+      T("mixed COMPUTE buffer + COLOR_ATTACHMENT image barrier preserves VDM bloom",
+        rm3->sync.dep[HK_SYNC_VDM].cut == rm1 && rm3->sync.dep[HK_SYNC_VDM].cut != rm2);
+
+      /* Cross-submit mixed batch preserves exact matching ordinal 1. */
+      struct hk_cmd_buffer *s4 = new_cmd();
+      hk_sync_pipeline_barrier_info(s4, &dep_mixed_cdm_att, true);
+      struct hk_cs *r_mixed = add(s4, false);
+      T("mixed cross-submit consumer", submit(vq, s4));
+      T("cross-submit mixed COMPUTE buffer + attachment barrier resolves ordinal 1",
+        r_mixed->sync.resolved.prior[HK_SYNC_VDM] == 1);
+
+      /* WS38: TRANSFER image barrier skips pure buffer transfer and unrelated image transfer. */
+      struct hk_cmd_buffer *cbx = new_cmd();
+      struct hk_cs *x_img_a = add(cbx, true);
+      x_img_a->sync.kind = HK_SYNC_XFER;
+      x_img_a->sync.xfer_img_bloom = hk_image_att_bloom(&img_a.vk);
+      cbx->sync.last[util_logbase2(HK_SYNC_XFER)][HK_SYNC_CDM] = x_img_a;
+      struct hk_cs *x_buf = add(cbx, true);
+      x_buf->sync.kind = HK_SYNC_XFER;
+      x_buf->sync.xfer_img_bloom = 0; /* pure buffer copy */
+      cbx->sync.last[util_logbase2(HK_SYNC_XFER)][HK_SYNC_CDM] = x_buf;
+      struct hk_cs *x_img_b = add(cbx, true);
+      x_img_b->sync.kind = HK_SYNC_XFER;
+      x_img_b->sync.xfer_img_bloom = hk_image_att_bloom(&img_b.vk);
+      cbx->sync.last[util_logbase2(HK_SYNC_XFER)][HK_SYNC_CDM] = x_img_b;
+
+      VkImageMemoryBarrier2 bar_xfer_a = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .image = hk_image_to_handle(&img_a),
+      };
+      VkDependencyInfo dep_xfer_a = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_xfer_a,
+      };
+      hk_sync_pipeline_barrier_info(cbx, &dep_xfer_a, true);
+      struct hk_cs *rx = add(cbx, false);
+      T("TRANSFER image barrier narrows CDM cut past buffer & unrelated image transfers",
+        rx->sync.dep[HK_SYNC_CDM].cut == x_img_a &&
+        rx->sync.dep[HK_SYNC_CDM].cut != x_img_b &&
+        rx->sync.dep[HK_SYNC_CDM].cut != x_buf);
+
+      struct hk_cs *x_trans = add(cbx, true);
+      x_trans->sync.kind = HK_SYNC_XFER;
+      x_trans->sync.brl_transition = true;
+      x_trans->sync.xfer_img_bloom = 0;
+      cbx->sync.last[util_logbase2(HK_SYNC_XFER)][HK_SYNC_CDM] = x_trans;
+      hk_sync_pipeline_barrier_info(cbx, &dep_xfer_a, true);
+      struct hk_cs *rx2 = add(cbx, false);
+      T("TRANSFER image barrier never skips a layout-transition CDM stream",
+        rx2->sync.dep[HK_SYNC_CDM].cut == x_trans);
+
+      /* hk_sync_after_stream() on CDM marks cdm_img_bloom = UINT64_MAX so a
+       * following vertex-image render TA does not drop its CDM wait, both
+       * within a CB and across submissions. */
+      struct hk_cmd_buffer *cb_after = new_cmd();
+      struct hk_cs *c_after = add(cb_after, true);
+      hk_sync_after_stream(cb_after, c_after, HK_SYNC_GFX_IMG);
+      T("hk_sync_after_stream sets cdm_img_bloom to UINT64_MAX",
+        cb_after->sync.cdm_img_bloom == UINT64_MAX);
+      struct hk_cs *r_after = add(cb_after, false);
+      hk_sync_vertex_images_bloom(cb_after, r_after, hk_image_att_bloom(&img_a.vk));
+      T("hk_sync_after_stream keeps CDM TA cut for vertex-image render",
+        r_after->sync.dep_ta[HK_SYNC_CDM].cut == c_after);
+
+      struct hk_queue *qa = new_queue(true);
+      struct hk_cmd_buffer *cb_prod = new_cmd();
+      struct hk_cs *c_prod = add(cb_prod, true);
+      hk_sync_after_stream(cb_prod, c_prod, HK_SYNC_GFX_IMG);
+      T("hk_sync_after_stream cross-submit prod resolve",
+        hk_sync_resolve_submit(qa, &cb_prod, 1, false, false, 0, NULL));
+      T("hk_sync_after_stream cross-submit sets tail_cdm_img_bloom",
+        qa->sync.tail_cdm_img_bloom == UINT64_MAX);
+      struct hk_cmd_buffer *cb_cons = new_cmd();
+      struct hk_cs *r_cons = add(cb_cons, false);
+      hk_sync_vertex_images_bloom(cb_cons, r_cons, hk_image_att_bloom(&img_a.vk));
+      T("hk_sync_after_stream cross-submit cons resolve",
+        hk_sync_resolve_submit(qa, &cb_cons, 1, false, false, 0, NULL));
+      T("hk_sync_after_stream cross-submit preserves CDM TA prior wait",
+        r_cons->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+
+      /* Merging narrowed and unnarrowed VDM priors widens rpack_vdm_img_bloom
+       * to UINT64_MAX rather than keeping only the narrowed bloom. */
+      struct hk_sync_dep d_narrow = {
+         .prior = HK_SYNC_GFX,
+         .rpack_vdm_img_bloom = hk_image_att_bloom(&img_a.vk),
+      };
+      hk_sync_dep_merge_prior(&d_narrow, HK_SYNC_GFX, 0);
+      T("narrowed + unnarrowed VDM prior widens bloom to UINT64_MAX",
+        d_narrow.rpack_vdm_img_bloom == UINT64_MAX);
+
+      struct hk_sync_dep d_wide = {
+         .prior = HK_SYNC_GFX,
+         .rpack_vdm_img_bloom = 0,
+      };
+      hk_sync_dep_merge_prior(&d_wide, HK_SYNC_GFX, hk_image_att_bloom(&img_a.vk));
+      T("unnarrowed + narrowed VDM prior widens bloom to UINT64_MAX",
+        d_wide.rpack_vdm_img_bloom == UINT64_MAX);
+
+      struct hk_sync_dep d_two = {
+         .prior = HK_SYNC_GFX,
+         .rpack_vdm_img_bloom = hk_image_att_bloom(&img_a.vk),
+      };
+      hk_sync_dep_merge_prior(&d_two, HK_SYNC_GFX, hk_image_att_bloom(&img_b.vk));
+      T("two narrowed VDM priors union their blooms",
+        d_two.rpack_vdm_img_bloom ==
+           (hk_image_att_bloom(&img_a.vk) | hk_image_att_bloom(&img_b.vk)));
+
+      /* Pure ring-heap-slot post-graphics reset deferral behind disjoint CDM
+       * work, promotion on non-heap work, same-slot flush, and cross-submit
+       * last_heap_slot writeback. */
+      {
+         struct hk_queue *hq = new_queue(true);
+         struct hk_cmd_buffer *hc = new_cmd();
+
+         /* Pass 1 on ring slot 0 (encoded heap_slot = 1) with a pure
+          * heap_reset_only post_gfx CDM. */
+         hk_sync_begin_rendering(hc, false);
+         struct hk_cs *r1 = test_alloc(sizeof(*r1));
+         r1->type = HK_CS_VDM;
+         list_addtail(&r1->node, &hc->control_streams);
+         hk_sync_stream_created(hc, r1, &hc->current_cs.gfx, false);
+         hc->current_cs.gfx = r1;
+         hk_sync_heap_slot_used(hc, 0);
+
+         hc->sync.heap_reset_recording = true;
+         struct hk_cs *hr1 = test_alloc(sizeof(*hr1));
+         hr1->type = HK_CS_CDM;
+         list_addtail(&hr1->node, &hc->control_streams);
+         hk_sync_stream_created(hc, hr1, &hc->current_cs.post_gfx, true);
+         hc->sync.heap_reset_recording = false;
+         hc->current_cs.post_gfx = hr1;
+         hr1->stats.cmds = 1;
+         hk_sync_end_rendering(hc, false);
+         hc->current_cs.gfx = NULL;
+         hc->current_cs.post_gfx = NULL;
+
+         T("pure ring-heap-slot post_gfx marks heap_reset_only and kind 0",
+           hr1->sync.heap_reset_only && hr1->sync.kind == 0 &&
+           hr1->sync.heap_slot == 1 &&
+           hk_sync_cs_is_deferrable_heap_reset(hq, hr1));
+         T("heap_reset_only post_gfx does not advance last_any[CDM]",
+           hc->sync.last_any[HK_SYNC_CDM] == NULL);
+
+         /* Independent CDM dispatch after the pass does not wait on hr1. */
+         struct hk_cs *c1 = add(hc, true);
+         c1->stats.cmds = 1;
+         T("independent CDM after heap_reset_only does not cut on hr1",
+           c1->sync.dep[HK_SYNC_CDM].cut == NULL);
+
+         /* Resolve: c1 gets CDM ordinal 1, deferred hr1 flushes at submit end
+          * as CDM ordinal 2, waiting only on r1 (VDM 1), not on c1! */
+         T("deferred heap_reset_only submit resolves", submit(hq, hc));
+         T("disjoint CDM runs before deferred heap_reset_only",
+           c1->sync.resolved.index == 1 && hr1->sync.resolved.index == 2 &&
+           hr1->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           hr1->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+         T("deferred heap_reset_only updates queue last_heap_slot[0][CDM]",
+           hq->sync.last_heap_slot[0][HK_SYNC_CDM] == 2);
+
+         /* Next submit reusing slot 0 waits on previous submit's deferred
+          * heap reset (CDM ordinal 2). */
+         struct hk_cmd_buffer *hc2 = new_cmd();
+         hk_sync_begin_rendering(hc2, false);
+         struct hk_cs *r2 = test_alloc(sizeof(*r2));
+         r2->type = HK_CS_VDM;
+         list_addtail(&r2->node, &hc2->control_streams);
+         hk_sync_stream_created(hc2, r2, &hc2->current_cs.gfx, false);
+         hc2->current_cs.gfx = r2;
+         hk_sync_heap_slot_used(hc2, 0);
+         hk_sync_end_rendering(hc2, false);
+         T("cross-submit slot-1 reuse resolves", submit(hq, hc2));
+         T("cross-submit slot-1 reuse waits on prior deferred reset ordinal",
+           r2->sync.resolved.prior[HK_SYNC_CDM] == 2 &&
+           r2->sync.resolved.prior_ta[HK_SYNC_CDM] == 2);
+
+         /* Same-submit slot-1 reuse flushes hr_a before r_b, while disjoint
+          * CDM c_mid still overtakes hr_a. */
+         struct hk_queue *hq2 = new_queue(true);
+         struct hk_cmd_buffer *hc3 = new_cmd();
+         hk_sync_begin_rendering(hc3, false);
+         struct hk_cs *r_a = test_alloc(sizeof(*r_a));
+         r_a->type = HK_CS_VDM;
+         list_addtail(&r_a->node, &hc3->control_streams);
+         hk_sync_stream_created(hc3, r_a, &hc3->current_cs.gfx, false);
+         hc3->current_cs.gfx = r_a;
+         hk_sync_heap_slot_used(hc3, 1);
+         hc3->sync.heap_reset_recording = true;
+         struct hk_cs *hr_a = test_alloc(sizeof(*hr_a));
+         hr_a->type = HK_CS_CDM;
+         list_addtail(&hr_a->node, &hc3->control_streams);
+         hk_sync_stream_created(hc3, hr_a, &hc3->current_cs.post_gfx, true);
+         hc3->sync.heap_reset_recording = false;
+         hr_a->stats.cmds = 1;
+         hk_sync_end_rendering(hc3, false);
+         hc3->current_cs.gfx = NULL;
+         hc3->current_cs.post_gfx = NULL;
+
+         struct hk_cs *c_mid = add(hc3, true);
+         c_mid->stats.cmds = 1;
+
+         hk_sync_begin_rendering(hc3, false);
+         struct hk_cs *r_b = test_alloc(sizeof(*r_b));
+         r_b->type = HK_CS_VDM;
+         list_addtail(&r_b->node, &hc3->control_streams);
+         hk_sync_stream_created(hc3, r_b, &hc3->current_cs.gfx, false);
+         hc3->current_cs.gfx = r_b;
+         hk_sync_heap_slot_used(hc3, 1);
+         hk_sync_end_rendering(hc3, false);
+
+         T("same-submit slot-1 reuse resolves", submit(hq2, hc3));
+         T("same-submit slot-1 reuse flushes deferred reset after disjoint CDM and before r_b",
+           c_mid->sync.resolved.index == 1 && hr_a->sync.resolved.index == 2 &&
+           r_b->sync.resolved.barrier[HK_SYNC_CDM] == 2 &&
+           r_b->sync.resolved.barrier_ta[HK_SYNC_CDM] == 2);
+
+         /* Promotion turns heap_reset_only into a regular GFX|GFX_MEM post_gfx
+          * stream and advances last_any[CDM] so later barriers see it. */
+         struct hk_cmd_buffer *hc4 = new_cmd();
+         hk_sync_begin_rendering(hc4, false);
+         struct hk_cs *r_p = test_alloc(sizeof(*r_p));
+         r_p->type = HK_CS_VDM;
+         list_addtail(&r_p->node, &hc4->control_streams);
+         hk_sync_stream_created(hc4, r_p, &hc4->current_cs.gfx, false);
+         hc4->current_cs.gfx = r_p;
+         hk_sync_heap_slot_used(hc4, 2);
+         hc4->sync.heap_reset_recording = true;
+         struct hk_cs *hr_p = test_alloc(sizeof(*hr_p));
+         hr_p->type = HK_CS_CDM;
+         list_addtail(&hr_p->node, &hc4->control_streams);
+         hk_sync_stream_created(hc4, hr_p, &hc4->current_cs.post_gfx, true);
+         hc4->sync.heap_reset_recording = false;
+         hk_sync_promote_heap_reset(hc4, hr_p);
+         T("hk_sync_promote_heap_reset clears heap_reset_only and restores GFX|GFX_MEM",
+           !hr_p->sync.heap_reset_only &&
+           hr_p->sync.kind == (HK_SYNC_GFX | HK_SYNC_GFX_MEM) &&
+           hc4->sync.last_any[HK_SYNC_CDM] == hr_p &&
+           !hk_sync_cs_is_deferrable_heap_reset(hq2, hr_p));
+
+         /* Untracked query access or vtx_end timestamp prevents deferral. */
+         struct hk_cs hr_bad = *hr1;
+         hr_bad.query_access_untracked = true;
+         T("query_access_untracked blocks heap-reset deferral",
+           !hk_sync_cs_is_deferrable_heap_reset(hq2, &hr_bad));
+         hr_bad = *hr1;
+         hr_bad.timestamp.vtx_end.handle = 1;
+         T("vtx_end timestamp blocks heap-reset deferral",
+           !hk_sync_cs_is_deferrable_heap_reset(hq2, &hr_bad));
+
+         /* A query ended after its render pass (a secondary command buffer
+          * inheriting the query) writes availability in a new post-graphics
+          * stream, which hk_cmd_buffer_merge_control_streams() folds into
+          * the pass's pure heap reset. A later WAIT copy polls that
+          * availability on the same subqueue, so the merged stream must not
+          * be deferred behind it. */
+         struct hk_queue *hq3 = new_queue(true);
+         struct hk_cmd_buffer *hc5 = new_cmd();
+         hk_sync_begin_rendering(hc5, false);
+         struct hk_cs *r_q = test_alloc(sizeof(*r_q));
+         r_q->type = HK_CS_VDM;
+         list_addtail(&r_q->node, &hc5->control_streams);
+         hk_sync_stream_created(hc5, r_q, &hc5->current_cs.gfx, false);
+         hc5->current_cs.gfx = r_q;
+         hk_sync_heap_slot_used(hc5, 3);
+         hc5->sync.heap_reset_recording = true;
+         struct hk_cs *hr_q = test_alloc(sizeof(*hr_q));
+         hr_q->type = HK_CS_CDM;
+         list_addtail(&hr_q->node, &hc5->control_streams);
+         hk_sync_stream_created(hc5, hr_q, &hc5->current_cs.post_gfx, true);
+         hc5->sync.heap_reset_recording = false;
+         hr_q->stats.cmds = 1;
+         hk_sync_end_rendering(hc5, false);
+         hc5->current_cs.gfx = NULL;
+         hc5->current_cs.post_gfx = NULL;
+
+         hc5->sync.kind_override = HK_SYNC_STAMP;
+         struct hk_cs *avail = test_alloc(sizeof(*avail));
+         avail->type = HK_CS_CDM;
+         list_addtail(&avail->node, &hc5->control_streams);
+         hk_sync_stream_created(hc5, avail, &hc5->current_cs.post_gfx, true);
+         hc5->sync.kind_override = HK_SYNC_ALL;
+         avail->stats.cmds = 1;
+         hc5->current_cs.post_gfx = NULL;
+
+         struct hk_cs *copy = add(hc5, true);
+         hc5->sync.kind_override = 0;
+         copy->stats.calls = 1;
+         copy->stats.cmds = 1;
+
+         T("pure heap reset before the availability merge is deferrable",
+           hr_q->sync.heap_reset_only &&
+           hk_sync_cs_is_deferrable_heap_reset(hq3, hr_q));
+         hk_sync_merge(hc5, hr_q, avail);
+         list_del(&avail->node);
+         T("heap reset that takes in availability is no longer deferrable",
+           !hr_q->sync.heap_reset_only &&
+           (hr_q->sync.kind & HK_SYNC_STAMP) && hr_q->sync.heap_slot == 4 &&
+           !hk_sync_cs_is_deferrable_heap_reset(hq3, hr_q));
+         T("merged availability submit resolves", submit(hq3, hc5));
+         T("merged availability runs before the copy that polls it",
+           hr_q->sync.resolved.index == 1 && copy->sync.resolved.index == 2);
+      }
    }
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);

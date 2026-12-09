@@ -23,10 +23,12 @@ libagx_predicate_indirect(global uint32_t *out, constant uint32_t *in,
    out += draw * words;
    in += draw * stride_el;
 
-   /* Copy enabled draws, zero predicated draws. */
-   for (uint i = 0; i < words; ++i) {
-      out[i] = enabled ? in[i] : 0;
-   }
+   /* Vulkan strides only guarantee dword alignment, including for the
+    * fifth indexed-draw word. The vector builtins require scalar alignment. */
+   uint4 command = enabled ? vload4(0, in) : (uint4)(0);
+   vstore4(command, 0, out);
+   if (indexed__2)
+      out[4] = enabled ? in[4] : 0;
 }
 
 /*
@@ -122,8 +124,10 @@ libagx_build_indirect_vdm_coalesce(
    barrier(CLK_LOCAL_MEM_FENCE);
 
    uint32_t is_start = 0u, is_end = 0u;
-   libagx_indirect_vdm_coalesce_chunk_classify(sh_cmd, lid, num_nonempty,
-                                               &is_start, &is_end);
+   const bool allow_merge =
+      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE) != 0u;
+   libagx_indirect_vdm_coalesce_chunk_classify(
+      sh_cmd, lid, num_nonempty, allow_merge, &is_start, &is_end);
    uint32_t num_runs = 0u;
    const uint32_t run_id =
       libagx_wg_scan_exclusive_u32(is_start, sh_sg_sums, &sh_total, &num_runs);
@@ -153,6 +157,25 @@ libagx_patch_vdm_indirect_count(
 {
    libagx_vdm_patch_indirect_count_impl(state, spans, draw_count, num_spans,
                                         max_draw_count, link_w0, link_w1);
+}
+
+/*
+ * G17P indirect mesh draws: launches 1..9 are recorded inline after launch 0
+ * for grids exceeding one hardware launch (> 524,287 workgroups or Y > 65,535).
+ * When the runtime indirect grid fits in launch 0 or the draw is disabled or
+ * empty, patch launch 1's first 8 bytes with a non-returning VDM_STREAM_LINK
+ * jumping past launch 9; otherwise restore launch 1's original 8 bytes so
+ * reusable command buffers stay exact across changing indirect grids.
+ */
+KERNEL(64)
+libagx_g17p_patch_mesh_skip(constant struct libagx_g17p_mesh_skip_job *jobs,
+                            uint32_t count)
+{
+   const uint32_t idx = cl_global_id.x;
+   if (idx >= count)
+      return;
+
+   libagx_g17p_patch_mesh_skip_one(jobs + idx);
 }
 
 /* VK_EXT_transform_feedback exposes the byte count written by streamout as a
@@ -412,27 +435,21 @@ libagx_draw_without_adj(global VkDrawIndirectCommand *out,
  * A workgroup repairs one draw; the batch entry point assigns independent
  * records to workgroups, retaining a single publication barrier at the end.
  */
-static void
-libagx_draw_robust_index_impl(
-   global uint32_t *vdm, global struct poly_heap *heap,
-   global uint32_t *printf_buffer,
-   constant VkDrawIndexedIndirectCommand *cmd, uint64_t in_buf_ptr,
-   uint64_t in_buf_range_B, ushort restart, uint32_t restart_index,
-   enum agx_chip chip, enum agx_primitive topology,
-   uint32_t draw_state_context_offset,
-   uint32_t render_state_emitted, uint64_t empty_draw_jump,
-   enum agx_index_size index_size__3)
+static struct agx_draw
+libagx_resolve_robust_index(
+   global struct poly_heap *heap, global uint32_t *printf_buffer,
+   constant VkDrawIndexedIndirectCommand *cmd, uint2 counts, uint64_t in_buf_ptr,
+   uint64_t in_buf_range_B, ushort restart, enum agx_primitive topology,
+   enum agx_index_size index_size, uint tid)
 {
-   uint tid = get_sub_group_local_id();
    bool first = tid == 0;
-   enum agx_index_size index_size = index_size__3;
-
+   uint first_index = cmd->firstIndex;
    struct agx_draw draw = agx_draw_indexed(
-      cmd->indexCount, cmd->instanceCount, cmd->firstIndex, cmd->vertexOffset,
-      cmd->firstInstance, in_buf_ptr, in_buf_range_B, index_size, restart);
+      counts.x, counts.y, first_index, 0, 0, in_buf_ptr, in_buf_range_B,
+      index_size, restart);
 
    uint in_size_el =
-      agx_robust_index_available(cmd->firstIndex, in_buf_range_B, index_size);
+      agx_robust_index_available(first_index, in_buf_range_B, index_size);
    if (in_size_el == 0) {
       /* If the entire draw is out-of-bounds, skip it. We handle this specially
        * for both performance and to avoid integer wrapping issues in the main
@@ -441,7 +458,7 @@ libagx_draw_robust_index_impl(
       draw.index_buffer = AGX_ZERO_PAGE_ADDRESS;
       draw.index_buffer_range_B = 4;
       draw.start = 0;
-   } else if (cmd->instanceCount != 0 && cmd->indexCount > in_size_el) {
+   } else if (counts.y != 0 && counts.x > in_size_el) {
       uint64_t start_B = (uint64_t)draw.start << draw.index_size;
       constant void *in_buf =
          (constant void *)(draw.index_buffer + start_B);
@@ -479,10 +496,9 @@ libagx_draw_robust_index_impl(
       }
 
       padded_offs = sub_group_broadcast(padded_offs, 0);
-      bool allocated =
-         size_valid &&
-         poly_heap_allocation_fits(padded_offs, alloc_size_B, heap->size);
-      if (!allocated) {
+      /* The winning reservation already proved that the full byte range
+       * fits. A unit-aligned offset cannot equal the failure sentinel. */
+      if (padded_offs == 0xffffffffu) {
          /* Match nir_lower_printf's abort word. The address is a runtime
           * argument, never embedded in cached code. vk_check_printf_status()
           * turns this sticky execution failure into VK_ERROR_DEVICE_LOST.
@@ -507,7 +523,29 @@ libagx_draw_robust_index_impl(
       }
    }
 
-   if (first) {
+   return draw;
+}
+
+static void
+libagx_draw_robust_index_impl(global uint32_t *vdm, global struct poly_heap *heap,
+                         global uint32_t *printf_buffer,
+                         constant VkDrawIndexedIndirectCommand *cmd,
+                         uint64_t in_buf_ptr, uint64_t in_buf_range_B,
+                         ushort restart, uint32_t restart_index,
+                         enum agx_chip chip, enum agx_primitive topology,
+                         uint32_t draw_state_context_offset,
+                         uint32_t render_state_emitted,
+                         uint64_t empty_draw_jump,
+                         enum agx_index_size index_size__3)
+{
+   uint tid = get_sub_group_local_id();
+   uint2 counts = vload2(0, (constant uint32_t *)cmd);
+   struct agx_draw draw = libagx_resolve_robust_index(
+      heap, printf_buffer, cmd, counts, in_buf_ptr, in_buf_range_B, restart,
+      topology, index_size__3, tid);
+   if (tid == 0) {
+      draw.index_bias = cmd->vertexOffset;
+      draw.start_instance = cmd->firstInstance;
       agx_vdm_draw_robust_index(vdm, chip, draw, topology, restart_index,
                                 draw_state_context_offset,
                                 render_state_emitted != 0, empty_draw_jump);
@@ -544,17 +582,53 @@ libagx_draw_robust_index_batch(constant struct libagx_robust_index_draw *draws,
                                uint32_t batch_count)
 {
    uint g = get_group_id(0);
-   constant struct libagx_robust_index_draw *draw = draws + g;
-   uint64_t empty_draw_jump =
-      get_sub_group_local_id() == 0
-         ? libagx_robust_index_coalesce_empty_jump(draws, g, batch_count, chip)
-         : 0;
-   libagx_draw_robust_index_impl(
-      (global uint32_t *)draw->vdm, heap, printf_buffer,
-      (constant VkDrawIndexedIndirectCommand *)draw->command, in_buf_ptr,
-      in_buf_range_B, restart, restart_index, chip, topology,
-      draw->draw_state_offset, draw->render_state_emitted, empty_draw_jump,
-      index_size__3);
+   uint tid = get_sub_group_local_id();
+   constant struct libagx_robust_index_draw *job = draws + g;
+   constant VkDrawIndexedIndirectCommand *cmd =
+      (constant VkDrawIndexedIndirectCommand *)job->command;
+   uint2 counts = vload2(0, (constant uint32_t *)cmd);
+   struct agx_draw draw = libagx_resolve_robust_index(
+      heap, printf_buffer, cmd, counts, in_buf_ptr, in_buf_range_B, restart,
+      topology, index_size__3, tid);
+   if (tid == 0) {
+      uint64_t jump = libagx_robust_index_coalesce_empty_jump(
+         draws, g, batch_count, chip, counts.x == 0 || counts.y == 0);
+      draw.index_bias = cmd->vertexOffset;
+      draw.start_instance = cmd->firstInstance;
+      agx_vdm_draw_robust_index((global uint32_t *)job->vdm, chip, draw,
+                                topology, restart_index, job->draw_state_offset,
+                                job->render_state_emitted != 0, jump);
+   }
+}
+
+/* One workgroup per record, as libagx_draw_robust_index_batch, for draws of
+ * several API commands: every record has its own index binding and keeps
+ * the empty-draw link recorded for its slot. */
+KERNEL(32)
+libagx_draw_robust_index_jobs(constant struct libagx_robust_index_job *jobs,
+                              global struct poly_heap *heap,
+                              global uint32_t *printf_buffer, ushort restart,
+                              uint32_t restart_index, enum agx_chip chip,
+                              enum agx_primitive topology,
+                              enum agx_index_size index_size__3)
+{
+   uint g = get_group_id(0);
+   uint tid = get_sub_group_local_id();
+   constant struct libagx_robust_index_job *job = jobs + g;
+   constant VkDrawIndexedIndirectCommand *cmd =
+      (constant VkDrawIndexedIndirectCommand *)job->command;
+   uint2 counts = vload2(0, (constant uint32_t *)cmd);
+   struct agx_draw draw = libagx_resolve_robust_index(
+      heap, printf_buffer, cmd, counts, job->index_buffer,
+      job->index_buffer_range_B, restart, topology, index_size__3, tid);
+   if (tid == 0) {
+      draw.index_bias = cmd->vertexOffset;
+      draw.start_instance = cmd->firstInstance;
+      agx_vdm_draw_robust_index((global uint32_t *)job->vdm, chip, draw,
+                                topology, restart_index, job->draw_state_offset,
+                                job->render_state_emitted != 0,
+                                job->empty_draw_jump);
+   }
 }
 
 /*

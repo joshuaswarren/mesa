@@ -25,9 +25,17 @@ struct libagx_m5_as_metadata {
  * address, which may be only 256-byte aligned.
  */
 #define LIBAGX_M5_AS_IMAGE_ALIGN 1024u
+/* The mask must be 64-bit: `ul` is only 32-bit in a 32-bit C build (the FEX
+ * guest driver), where it would clear the top half of the address. GLSL and
+ * OpenCL C have a 64-bit `ul` and no 32-bit long.
+ */
+#if defined(__SIZEOF_LONG__) && __SIZEOF_LONG__ < 8
+#define LIBAGX_M5_AS_IMAGE_MASK (LIBAGX_M5_AS_IMAGE_ALIGN - 1ull)
+#else
+#define LIBAGX_M5_AS_IMAGE_MASK (LIBAGX_M5_AS_IMAGE_ALIGN - 1ul)
+#endif
 #define LIBAGX_M5_AS_IMAGE_ADDRESS(reference)                                  \
-   (((reference) + (LIBAGX_M5_AS_IMAGE_ALIGN - 1ul)) &                         \
-    ~(LIBAGX_M5_AS_IMAGE_ALIGN - 1ul))
+   (((reference) + LIBAGX_M5_AS_IMAGE_MASK) & ~LIBAGX_M5_AS_IMAGE_MASK)
 
 /* Word 11 of an instance record is the bottom-level image that traversal
  * enters. Word 13 is the byte offset from the record to its 64-byte transform

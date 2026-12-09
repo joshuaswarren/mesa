@@ -3459,10 +3459,9 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
          ctx->dynamic_fb.info.renderArea.extent.height = ctx->fb_state.height;
       }
       /* clamp for late swapchain resize */
-      if (res->base.b.width0 < ctx->dynamic_fb.info.renderArea.extent.width)
-         ctx->dynamic_fb.info.renderArea.extent.width = res->base.b.width0;
-      if (res->base.b.height0 < ctx->dynamic_fb.info.renderArea.extent.height)
-         ctx->dynamic_fb.info.renderArea.extent.height = res->base.b.height0;
+      zink_clamp_render_area_to_extent(&ctx->dynamic_fb.info.renderArea,
+                                       res->base.b.width0,
+                                       res->base.b.height0);
    }
    if (ctx->fb_state.zsbuf.texture && zsbuf_used) {
       struct zink_resource *res = zink_resource(ctx->fb_state.zsbuf.texture);
@@ -5973,6 +5972,10 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
 
    ctx->base.screen = pscreen;
    ctx->base.priv = priv;
+   /* report the priority the shared queue actually runs at */
+   ctx->base.context_priority =
+      screen->queue_global_priority == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR ?
+      PIPE_CONTEXT_PRIORITY_HIGH : PIPE_CONTEXT_PRIORITY_MEDIUM;
 
    ctx->base.destroy = zink_context_destroy;
    ctx->base.set_debug_callback = zink_set_debug_callback;

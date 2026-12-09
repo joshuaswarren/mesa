@@ -96,16 +96,24 @@ struct hk_pack_member {
    /* Pure vkCmdResetQueryPool compute stream (only packs with other
     * query-reset streams so regular compute packets keep NO_QUERY_ACCESS). */
    bool query_reset;
+   /* Streamless command buffer (empty or barrier-only) that may bridge two
+    * adjacent compute streams into one packed run without adding stream bytes. */
+   bool empty;
 };
 
 struct hk_pack_limits {
    /* Compute attachments one command may carry. */
    uint32_t max_attachments;
+   /* Per-packet launch count cap; 0 uses HK_PACK_MAX_DISPATCHES. */
+   uint32_t max_dispatches;
    /* Bytes a packet needs beyond its members' streams. */
    size_t overhead;
    /* Per-packet static thread-instruction budget; 0 uses
     * HK_PACK_MAX_STATIC_WORK. */
    uint64_t max_static_work;
+   /* Threads of the SCS window an M5 command that drives the intersector
+    * opens (hk_m5_rt_window_threads()); 0 where no command opens one. */
+   uint32_t m5_window_threads;
 };
 
 struct hk_pack_run {
@@ -198,10 +206,19 @@ bool hk_pack_atomics_choice(bool serial_kernel, const char *opt,
  * participate as producer or consumer in submit-time compute pair fusion. */
 bool hk_compute_pair_stream_eligible(const struct hk_cs *cs);
 
-/* The single compute stream of `cmd` that a packet may copy, or NULL. */
+/* Whether copying bytes to a submission-owned stream preserves alias scope.
+ * Call under the shared alias patch lock when dynamic aliasing is enabled. */
+bool hk_pack_stream_copy_eligible(const struct hk_cs *cs, bool alias_scope);
+
+/* The single compute stream of `cmd` that a packet may pack, or NULL. */
 const struct hk_cs *hk_pack_run_member(const struct hk_device *dev,
                                        const struct hk_cmd_buffer *cmd,
                                        const uint8_t *terminate, bool atomics);
+
+/* Whether `cmd` is a streamless command buffer (empty or barrier-only, with no
+ * events, timestamps, query resets, host flushes, or render-pack fixups) that
+ * may bridge two compute members into a single packed run. */
+bool hk_pack_is_empty_bridge(const struct hk_cmd_buffer *cmd);
 
 /* Fills members[0..n) for the command buffers of a submission to the queue
  * whose synchronization state is `sync`, as hk_pack_plan() takes them, and
@@ -234,6 +251,13 @@ void hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                          const struct hk_cmd_buffer *source,
                          const struct hk_cs *item, bool last,
                          uint8_t *preceding_kinds);
+
+/* Records a bridged streamless command buffer `source` (between two real
+ * members of a packed run) in the packet's synchronization state: its tail
+ * requirements carry out of the packet and into later members of the packet. */
+void hk_pack_fold_empty_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
+                               const struct hk_cmd_buffer *source,
+                               const uint8_t *preceding_kinds);
 
 /* The packet's stream is its command buffer's latest of every kind. */
 void hk_pack_finish_sync(struct hk_cmd_buffer *packet, struct hk_cs *cs);

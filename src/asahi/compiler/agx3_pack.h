@@ -201,6 +201,8 @@ enum agx3_barrier_scope {
    /* AGX3B only: a workgroup barrier over the compute imageblock, between a
     * workgroup's imageblock stores and its block store. */
    AGX3_BARRIER_SCOPE_IMAGEBLOCK,
+   /* AGX3C only: M5 RT SCS publish/ordering barrier (17 09 00 06 00 00). */
+   AGX3_BARRIER_SCOPE_SCS_PUBLISH,
 };
 
 struct agx3_encoded_scoped_barrier {

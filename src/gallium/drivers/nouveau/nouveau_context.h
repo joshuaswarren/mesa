@@ -20,6 +20,9 @@ struct nouveau_context {
    /** Returns false on error */
    MUST_CHECK bool (*kick_notify)(struct nouveau_context *);
    struct util_debug_callback debug;
+   struct pipe_device_reset_callback device_reset_callback;
+   enum pipe_reset_status reset_status;
+   bool reset_notified;
 
    bool vbo_dirty;
 

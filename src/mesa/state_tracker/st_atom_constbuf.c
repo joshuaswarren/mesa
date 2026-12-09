@@ -42,6 +42,7 @@
 #include "cso_cache/cso_context.h"
 
 #include "main/bufferobj.h"
+#include "main/errors.h"
 #include "st_debug.h"
 #include "st_context.h"
 #include "st_atom.h"
@@ -135,6 +136,18 @@ st_upload_constants(struct st_context *st, struct gl_program *prog, mesa_shader_
           */
          u_upload_alloc(pipe->const_uploader, 0, paramBytes + 12,
             alignment, &cb.buffer_offset, &cb.buffer, &releasebuf, (void**)&ptr);
+
+         /* Out of memory: bind no constants rather than write through NULL.
+          * A user buffer is no fallback, a threaded context refuses one here.
+          */
+         if (!ptr) {
+            _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "uploading constants");
+            st_unbind_unused_cb0(st, stage);
+            /* Upload again at the next draw. */
+            ST_SET_STATES(st->ctx->NewDriverState,
+                          st->ctx->DriverFlags.NewShaderConstants[stage]);
+            return;
+         }
 
          int uniform_bytes = params->UniformBytes;
          if (uniform_bytes)

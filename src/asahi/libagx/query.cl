@@ -10,28 +10,21 @@
 #include "query.h"
 #include "query_copy.h"
 
-static inline global uint64_t *
-query_report(global uint64_t *results, global uint16_t *oq_index,
-             uint reports_per_query, uint query)
-{
-   /* For occlusion queries, results[] points to the device global heap. We
-    * need to remap indices according to the query pool's allocation.
-    */
-   uint result_index = oq_index ? oq_index[query] : query;
-   if (oq_index && result_index == LIBAGX_QUERY_INDEX_UNUSED)
-      return 0;
-
-   return results + (result_index * reports_per_query);
-}
-
 KERNEL(32)
 libagx_copy_query(global uint32_t *availability, global uint64_t *results,
                   global uint16_t *oq_index, uint64_t dst_addr,
                   uint64_t dst_stride, uint32_t first_query,
                   VkQueryResultFlagBits flags, uint16_t reports_per_query,
-                  uint16_t availability_shift)
+                  uint16_t availability_shift, uint layout__5)
 {
    uint i = cl_global_id.x;
+   if (layout__5 != LIBAGX_QUERY_LAYOUT_GENERAL) {
+      libagx_copy_single_query(availability, results, oq_index, dst_addr,
+                               dst_stride, first_query, flags, i, false,
+                               layout__5);
+      return;
+   }
+
    uint64_t dst = dst_addr + (((uint64_t)i) * dst_stride);
    uint32_t query = first_query + i;
 
@@ -43,7 +36,7 @@ libagx_copy_query(global uint32_t *availability, global uint64_t *results,
       available = (results[query] != LIBAGX_QUERY_UNAVAILABLE);
 
    global uint64_t *report =
-      query_report(results, oq_index, reports_per_query, query);
+      libagx_query_report(results, oq_index, reports_per_query, query);
 
    if (available || (flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
       for (unsigned i = 0; i < reports_per_query; ++i) {
@@ -56,15 +49,22 @@ libagx_copy_query(global uint32_t *availability, global uint64_t *results,
    }
 }
 
-/* G17P uses a single range dispatch, including WAIT polling. Keep the AGX2
- * entry point above unchanged: no timestamp-copy UAPI is involved here. */
+/* This range dispatch handles WAIT polling after the recorder orders the
+ * producer. The entry point above does not poll. */
 KERNEL(32)
 libagx_copy_query_g17p(global uint32_t *availability, global uint64_t *results,
                        global uint16_t *oq_index, uint64_t dst_addr,
                        uint64_t dst_stride, uint32_t first_query,
                        VkQueryResultFlagBits flags, uint16_t reports_per_query,
-                       uint16_t availability_shift)
+                       uint16_t availability_shift, uint layout__5)
 {
+   if (layout__5 != LIBAGX_QUERY_LAYOUT_GENERAL) {
+      libagx_copy_single_query(availability, results, oq_index, dst_addr,
+                               dst_stride, first_query, flags, cl_global_id.x,
+                               true, layout__5);
+      return;
+   }
+
    libagx_copy_query_g17p_result(availability, results, oq_index, dst_addr,
                                 dst_stride, first_query, flags,
                                 reports_per_query, availability_shift,
@@ -80,28 +80,11 @@ KERNEL(32)
 libagx_reset_query(global uint32_t *availability, global uint64_t *results,
                    global uint16_t *oq_index, uint32_t first_query,
                    uint16_t reports_per_query, int set_available,
-                   uint16_t availability_shift)
+                   uint16_t availability_shift, uint layout__5)
 {
-   uint32_t query = first_query + cl_global_id.x;
-
-   uint64_t value = 0;
-   if (availability) {
-      uint32_t word = query << availability_shift;
-      availability[word] = set_available;
-      if (availability_shift)
-         availability[word + 1] = 0;
-   } else {
-      value = set_available ? 0 : LIBAGX_QUERY_UNAVAILABLE;
-   }
-
-   global uint64_t *report =
-      query_report(results, oq_index, reports_per_query, query);
-
-   /* XXX: is this supposed to happen on the begin? */
-   if (report) {
-      for (unsigned j = 0; j < reports_per_query; ++j)
-         report[j] = value;
-   }
+   libagx_reset_query_result(availability, results, oq_index,
+                            first_query + cl_global_id.x, reports_per_query,
+                            set_available, availability_shift, layout__5);
 }
 
 /* TODO: Share with Gallium... */
@@ -130,7 +113,10 @@ libagx_copy_query_gl(global uint64_t *query, global uint64_t *dest,
       global uint32_t *dest32 = (global uint32_t *)dest;
       bool u32 = (value_type == PIPE_QUERY_TYPE_U32);
 
-      *dest32 = u32 ? convert_uint_sat(value) : convert_int_sat((int64_t)value);
+      *dest32 =
+         (uint32_t)min(value, u32 ? (uint64_t)UINT32_MAX : (uint64_t)INT32_MAX);
+   } else if (value_type == PIPE_QUERY_TYPE_I64) {
+      *dest = min(value, (uint64_t)INT64_MAX);
    } else {
       *dest = value;
    }
@@ -142,6 +128,19 @@ libagx_copy_xfb_counters(constant struct libagx_xfb_counter_copy *push)
    unsigned i = cl_local_id.x;
 
    *(push->dest[i]) = push->src[i] ? *(push->src[i]) : 0;
+}
+
+/* Add segment counters to the queries they cover, then clear them for the next
+ * submission of this command buffer. A merge is destination | source << 16. */
+KERNEL(1)
+libagx_merge_occlusion(global uint64_t *results, constant uint32_t *merges,
+                       uint32_t count)
+{
+   for (uint i = 0; i < count; ++i)
+      results[merges[i] & 0xffff] += results[merges[i] >> 16];
+
+   for (uint i = 0; i < count; ++i)
+      results[merges[i] >> 16] = 0;
 }
 
 KERNEL(1)
@@ -184,9 +183,12 @@ libagx_apply_imm_write(constant struct libagx_imm_write *entry)
    if (entry->kind == LIBAGX_IMM_WRITE_HEAP_RESET) {
       global struct poly_heap *heap = (global struct poly_heap *)address;
       if (heap->bottom > heap->size / POLY_HEAP_UNIT_B) {
+         /* Report the size of the slot that overflowed, in MiB (at least 1),
+          * so the driver can grow the slots past it
+          * (hk_device_grow_geometry_heap()). */
          volatile global atomic_uint *status =
             (volatile global atomic_uint *)((global uchar *)address + entry->value);
-         atomic_store(status, 1u);
+         atomic_fetch_max(status, max(heap->size >> 20, 1u));
       }
       heap->bottom = 0;
       heap->large_demand = 0;

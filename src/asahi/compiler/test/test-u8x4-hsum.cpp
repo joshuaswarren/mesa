@@ -531,11 +531,134 @@ TEST(U8x4Hsum, CmatInt8PackUsesPack324x8)
    nir_def *elem = nir_cmat_extract(&b, 32, &dc->def, nir_imm_int(&b, 0));
    nir_store_agx(&b, elem, out, nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
 
-   ASSERT_TRUE(agx_nir_lower_cmat(b.shader, false, false));
+   ASSERT_TRUE(agx_nir_lower_cmat(b.shader, false, false, false));
    nir_validate_shader(b.shader, "after agx_nir_lower_cmat int8");
    EXPECT_EQ(count_alu(b.shader, nir_op_pack_32_4x8), 4u);
    ralloc_free(b.shader);
    glsl_type_singleton_decref();
+}
+
+static void
+emit_u8x4_hsum_body(nir_builder *b, nir_def *base, nir_def *out, nir_def *idx,
+                    nir_def *acc)
+{
+   nir_def *v =
+      nir_load_agx(b, 4, 8, base, idx, .format = PIPE_FORMAT_R8_UINT);
+   acc = nir_iadd(b, acc, nir_u2u32(b, nir_channel(b, v, 0)));
+   acc = nir_iadd(b, acc, nir_u2u32(b, nir_channel(b, v, 1)));
+   acc = nir_iadd(b, acc, nir_u2u32(b, nir_channel(b, v, 2)));
+   acc = nir_iadd(b, acc, nir_u2u32(b, nir_channel(b, v, 3)));
+   nir_store_agx(b, acc, out, idx, .format = PIPE_FORMAT_R32_UINT);
+}
+
+TEST(U8x4Hsum, JumpTerminatedPreheaderReturnDoesNotCrash)
+{
+   nir_builder b = make_compute_shader("u8x4_hsum_jump_preheader_return");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *acc = nir_load_preamble(&b, 1, 32, .base = 10);
+
+   nir_jump(&b, nir_jump_return);
+
+   nir_loop *loop = nir_push_loop(&b);
+   emit_u8x4_hsum_body(&b, base, out, idx, acc);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before u8x4 hsum");
+   EXPECT_TRUE(agx_nir_opt_u8x4_hsum(b.shader));
+   nir_validate_shader(b.shader, "after u8x4 hsum");
+   EXPECT_EQ(count_alu(b.shader, nir_op_pack_32_4x8), 1u);
+   ralloc_free(b.shader);
+}
+
+TEST(U8x4Hsum, NestedLoopJumpTerminatedOuterPreheaderWithPhi)
+{
+   nir_builder b = make_compute_shader("u8x4_hsum_nested_jump_preheader");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *init = nir_load_preamble(&b, 1, 32, .base = 10);
+
+   nir_jump(&b, nir_jump_return);
+
+   nir_loop *outer = nir_push_loop(&b);
+   nir_loop *inner = nir_push_loop(&b);
+   nir_block *inner_pre = nir_loop_predecessor_block(inner);
+   nir_block *hdr = nir_loop_first_block(inner);
+   nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&phi->instr, &phi->def, 1, 32);
+
+   emit_u8x4_hsum_body(&b, base, out, idx, &phi->def);
+   nir_def *next = nir_iadd_imm(&b, &phi->def, 1);
+   nir_phi_instr_add_src(phi, inner_pre, init);
+   nir_phi_instr_add_src(phi, hdr, next);
+   nir_instr_insert(nir_before_block(hdr), &phi->instr);
+   nir_pop_loop(&b, inner);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, outer);
+
+   nir_validate_shader(b.shader, "before nested u8x4 hsum");
+   EXPECT_TRUE(agx_nir_opt_u8x4_hsum(b.shader));
+   nir_validate_shader(b.shader, "after nested u8x4 hsum");
+   EXPECT_EQ(count_alu(b.shader, nir_op_pack_32_4x8), 1u);
+   ralloc_free(b.shader);
+}
+
+TEST(U8x4Hsum, ConditionalBranchJumpBeforeLoopPreheaderDoesNotCrash)
+{
+   nir_builder b = make_compute_shader("u8x4_hsum_if_jump_before_loop");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *acc = nir_load_preamble(&b, 1, 32, .base = 10);
+   nir_def *cond = nir_ine_imm(&b, idx, 0);
+
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_jump(&b, nir_jump_return);
+   nir_loop *loop = nir_push_loop(&b);
+   emit_u8x4_hsum_body(&b, base, out, idx, acc);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+   nir_pop_if(&b, nif);
+
+   nir_validate_shader(b.shader, "before if-branch jump u8x4 hsum");
+   EXPECT_TRUE(agx_nir_opt_u8x4_hsum(b.shader));
+   nir_validate_shader(b.shader, "after if-branch jump u8x4 hsum");
+   EXPECT_EQ(count_alu(b.shader, nir_op_pack_32_4x8), 1u);
+   ralloc_free(b.shader);
+}
+
+TEST(U8x4Hsum, NormalLoopHoistsMaskToPreheader)
+{
+   nir_builder b = make_compute_shader("u8x4_hsum_hoist_mask");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *idx = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *acc = nir_load_preamble(&b, 1, 32, .base = 10);
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+
+   nir_loop *loop = nir_push_loop(&b);
+   emit_u8x4_hsum_body(&b, base, out, idx, acc);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before normal loop u8x4 hsum");
+   EXPECT_TRUE(agx_nir_opt_u8x4_hsum(b.shader));
+   nir_validate_shader(b.shader, "after normal loop u8x4 hsum");
+
+   bool mask_in_pre = false;
+   nir_foreach_instr(instr, pre) {
+      if (instr->type == nir_instr_type_load_const) {
+         nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+         if (lc->def.bit_size == 32 && lc->def.num_components == 1 &&
+             lc->value[0].u32 == 0x00ff00ffu)
+            mask_in_pre = true;
+      }
+   }
+   EXPECT_TRUE(mask_in_pre);
+   ralloc_free(b.shader);
 }
 
 } // namespace

@@ -23,11 +23,17 @@
 
 /** VK_EXT_headless_surface */
 
+#include "util/cnd_monotonic.h"
 #include "util/macros.h"
+#include "util/os_time.h"
+#include "util/stack_array.h"
 #include "util/timespec.h"
+#include "util/u_atomic.h"
+#include "vk_device.h"
 #include "vk_util.h"
 #include "vk_instance.h"
 #include "vk_physical_device.h"
+#include "vk_queue.h"
 #include "wsi_common_entrypoints.h"
 #include "wsi_common_private.h"
 
@@ -339,6 +345,11 @@ wsi_headless_surface_get_present_rectangles(VkIcdSurfaceBase *surface,
    return vk_outarray_status(&out);
 }
 
+struct wsi_headless_retirement {
+   unsigned refcount;
+   VkFence fence;
+};
+
 struct wsi_headless_image {
    struct wsi_image base;
 
@@ -353,10 +364,22 @@ struct wsi_headless_image {
     * in a loop.
     */
    bool busy_on_device;
+
+   struct wsi_headless_retirement *retirement;
+   bool pending;
+   uint64_t present_id;
+   uint64_t previous_id;
 };
 
 struct wsi_headless_swapchain {
    struct wsi_swapchain base;
+
+   /* WaitForPresent may run concurrently with acquire and present. */
+   mtx_t present_lock;
+   struct u_cnd_monotonic present_cond;
+   uint64_t last_present_id;
+   uint32_t next_image;
+
    struct wsi_headless_image images[0];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_headless_swapchain, base.base, VkSwapchainKHR,
@@ -371,6 +394,146 @@ wsi_headless_swapchain_get_wsi_image(struct wsi_swapchain *wsi_chain,
    return &chain->images[image_index].base;
 }
 
+static void
+wsi_headless_retirement_unref(const struct wsi_swapchain *chain,
+                              struct wsi_headless_retirement *retirement)
+{
+   if (!retirement || !p_atomic_dec_zero(&retirement->refcount))
+      return;
+
+   chain->wsi->DestroyFence(chain->device, retirement->fence, &chain->alloc);
+   vk_free(&chain->alloc, retirement);
+}
+
+static VkResult
+wsi_headless_prepare_retirement(const struct wsi_swapchain *chain,
+                                 struct wsi_headless_image *image)
+{
+   const struct wsi_device *wsi = chain->wsi;
+   const struct wsi_headless_retirement *old = image->retirement;
+
+   /* The image is acquired, so no new waiter can take a reference. */
+   assert(!image->pending);
+   if (old && p_atomic_read(&old->refcount) == 1)
+      return wsi->ResetFences(chain->device, 1, &old->fence);
+
+   struct wsi_headless_retirement *retirement =
+      vk_alloc(&chain->alloc, sizeof(*retirement), 8,
+               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!retirement)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   const VkFenceCreateInfo fence_info = {
+      .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+   };
+   VkResult result = wsi->CreateFence(chain->device, &fence_info,
+                                      &chain->alloc, &retirement->fence);
+   if (result != VK_SUCCESS) {
+      vk_free(&chain->alloc, retirement);
+      return result;
+   }
+
+   retirement->refcount = 1;
+   wsi_headless_retirement_unref(chain, image->retirement);
+   image->retirement = retirement;
+   return VK_SUCCESS;
+}
+
+/* Periodically recheck device status even if loss prevents signaling. */
+static uint64_t
+wsi_headless_wait_slice(uint64_t deadline)
+{
+   uint64_t now = os_time_get_nano();
+   return deadline > now ? MIN2(deadline - now, 100000000) : 0;
+}
+
+static VkResult
+wsi_headless_wait_fences(const struct wsi_swapchain *chain, uint32_t count,
+                         const VkFence *fences, VkBool32 all, uint64_t deadline)
+{
+   VkResult result;
+   do {
+      result = chain->wsi->WaitForFences(chain->device, count, fences, all,
+                                         wsi_headless_wait_slice(deadline));
+   } while (result == VK_TIMEOUT && wsi_headless_wait_slice(deadline));
+   return result;
+}
+
+static VkResult
+wsi_headless_acquire_ready_image(struct wsi_headless_swapchain *chain,
+                                 uint64_t timeout, uint32_t *image_index)
+{
+   struct wsi_swapchain *wsi_chain = &chain->base;
+   const struct wsi_device *wsi = wsi_chain->wsi;
+   VK_FROM_HANDLE(vk_device, device, wsi_chain->device);
+   const uint64_t deadline = os_time_get_absolute_timeout(timeout);
+   STACK_ARRAY(VkFence, pending, wsi_chain->image_count);
+   if (!pending)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   VkResult result;
+   for (;;) {
+      if (vk_device_is_lost(device)) {
+         result = VK_ERROR_DEVICE_LOST;
+         break;
+      }
+
+      uint32_t pending_count = 0;
+      for (uint32_t n = 0; n < wsi_chain->image_count; n++) {
+         const uint32_t i = (chain->next_image + n) % wsi_chain->image_count;
+         struct wsi_headless_image *image = &chain->images[i];
+         if (image->busy_on_host)
+            continue;
+
+         if (image->pending) {
+            VkFence fence = image->retirement->fence;
+            result = wsi->GetFenceStatus(wsi_chain->device, fence);
+            if (result == VK_NOT_READY) {
+               pending[pending_count++] = fence;
+               continue;
+            }
+            if (result != VK_SUCCESS)
+               goto out;
+         }
+
+         /* Common acquire may use already-signaled payloads. Only return
+          * images whose own GPU work has retired, irrespective of ID order. */
+         mtx_lock(&chain->present_lock);
+         image->pending = false;
+         mtx_unlock(&chain->present_lock);
+         image->busy_on_host = true;
+         chain->next_image = (i + 1) % wsi_chain->image_count;
+         *image_index = i;
+         result = VK_SUCCESS;
+         goto out;
+      }
+
+      const uint64_t slice = wsi_headless_wait_slice(deadline);
+      if (!slice) {
+         result = timeout ? VK_TIMEOUT : VK_NOT_READY;
+         break;
+      }
+
+      if (pending_count) {
+         result = wsi->WaitForFences(wsi_chain->device, pending_count, pending,
+                                     VK_FALSE, slice);
+         if (result != VK_SUCCESS && result != VK_TIMEOUT)
+            break;
+         if (result == VK_TIMEOUT && !wsi_headless_wait_slice(deadline))
+            break;
+      } else {
+         result = vk_device_check_status(device);
+         if (result != VK_SUCCESS)
+            break;
+         os_time_nanosleep_until(os_time_get_absolute_timeout(slice));
+      }
+   }
+
+out:
+   STACK_ARRAY_FINISH(pending);
+   return result;
+}
+
 static VkResult
 wsi_headless_swapchain_release_images(struct wsi_swapchain *wsi_chain,
                                       uint32_t count, const uint32_t *indices)
@@ -381,11 +544,19 @@ wsi_headless_swapchain_release_images(struct wsi_swapchain *wsi_chain,
    for (uint32_t i = 0; i < count; i++) {
       uint32_t index = indices[i];
       assert(index < chain->base.image_count);
+      assert(!chain->images[index].pending);
       chain->images[index].busy_on_device = false;
       chain->images[index].busy_on_host = false;
    }
 
    return VK_SUCCESS;
+}
+
+static bool
+wsi_headless_swapchain_is_async(const struct wsi_swapchain *chain)
+{
+   VK_FROM_HANDLE(vk_device, device, chain->device);
+   return wsi_headless_async_enabled(chain->wsi, device);
 }
 
 static VkResult
@@ -395,6 +566,9 @@ wsi_headless_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
 {
    struct wsi_headless_swapchain *chain =
       (struct wsi_headless_swapchain *)wsi_chain;
+   if (wsi_headless_swapchain_is_async(wsi_chain))
+      return wsi_headless_acquire_ready_image(chain, info->timeout, image_index);
+
    struct timespec start_time, end_time;
    struct timespec rel_timeout;
 
@@ -445,13 +619,238 @@ wsi_headless_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    return VK_SUCCESS;
 }
 
+static void
+wsi_headless_publish_present(struct wsi_headless_swapchain *chain,
+                             uint32_t index, uint64_t present_id)
+{
+   struct wsi_headless_image *image = &chain->images[index];
+
+   assert(image->base.acquired && image->busy_on_host && !image->pending);
+   image->base.acquired = false;
+   image->base.present_serial = ++chain->base.present_serial;
+   image->busy_on_host = false;
+
+   if (chain->base.wsi->set_memory_ownership)
+      chain->base.wsi->set_memory_ownership(chain->base.device,
+                                            image->base.memory, false);
+
+   mtx_lock(&chain->present_lock);
+   image->pending = true;
+   image->present_id = present_id;
+   image->previous_id = chain->last_present_id;
+   if (present_id) {
+      assert(present_id > chain->last_present_id);
+      chain->last_present_id = present_id;
+      u_cnd_monotonic_broadcast(&chain->present_cond);
+   }
+   mtx_unlock(&chain->present_lock);
+}
+
+VkResult
+wsi_headless_queue_present_async(struct vk_queue *queue,
+                                 const VkPresentInfoKHR *info)
+{
+   struct vk_device *device = queue->base.device;
+   const struct wsi_device *wsi = device->physical->wsi_device;
+   const VkQueue queue_handle = vk_queue_to_handle(queue);
+   const VkPresentIdKHR *ids = vk_find_struct_const(info->pNext, PRESENT_ID_KHR);
+   const VkPresentId2KHR *ids2 = vk_find_struct_const(info->pNext, PRESENT_ID_2_KHR);
+   const VkSwapchainPresentFenceInfoKHR *present_fences =
+      vk_find_struct_const(info->pNext, SWAPCHAIN_PRESENT_FENCE_INFO_KHR);
+
+   STACK_ARRAY(VkSemaphoreSubmitInfo, waits, info->waitSemaphoreCount);
+   VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (!waits)
+      goto out;
+
+   /* Only private state can change before the application's waits are moved. */
+   for (uint32_t i = 0; i < info->swapchainCount; i++) {
+      VK_FROM_HANDLE(wsi_headless_swapchain, chain, info->pSwapchains[i]);
+      result = wsi_headless_prepare_retirement(
+         &chain->base, &chain->images[info->pImageIndices[i]]);
+      if (result != VK_SUCCESS)
+         goto out;
+   }
+
+   for (uint32_t i = 0; i < info->waitSemaphoreCount; i++) {
+      waits[i] = (VkSemaphoreSubmitInfo) {
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+         .semaphore = info->pWaitSemaphores[i],
+         .stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      };
+   }
+
+   VkSubmitInfo2 submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+      .waitSemaphoreInfoCount = info->waitSemaphoreCount,
+      .pWaitSemaphoreInfos = waits,
+   };
+
+   /* The only waits submitted to the application queue are its own. A
+    * retirement fence covers this queue's work, never an earlier present
+    * from another queue. Submit additional fences without any waits. */
+   for (uint32_t i = 0; i < info->swapchainCount; i++) {
+      VK_FROM_HANDLE(wsi_headless_swapchain, chain, info->pSwapchains[i]);
+      struct wsi_headless_image *image = &chain->images[info->pImageIndices[i]];
+      result = wsi->QueueSubmit2(queue_handle, 1, &submit,
+                                 image->retirement->fence);
+      if (result != VK_SUCCESS) {
+         if (i || info->waitSemaphoreCount ||
+             (result != VK_ERROR_OUT_OF_HOST_MEMORY &&
+              result != VK_ERROR_OUT_OF_DEVICE_MEMORY))
+            goto submit_failed;
+         goto out;
+      }
+      submit.waitSemaphoreInfoCount = 0;
+      submit.pWaitSemaphoreInfos = NULL;
+   }
+
+   /* The ordered queue path supplies the required ordering of presentation
+    * fences for the same swapchain on this queue. It also supplies the
+    * usual fence payload for external export and reset. Across queues
+    * Vulkan permits these fences to complete independently. */
+   if (present_fences && present_fences->pFences) {
+      for (uint32_t i = 0; i < info->swapchainCount; i++) {
+         VkFence fence = present_fences->pFences[i];
+         if (fence == VK_NULL_HANDLE)
+            continue;
+         result = wsi->QueueSubmit2(queue_handle, 1, &submit, fence);
+         if (result != VK_SUCCESS)
+            goto submit_failed;
+      }
+   }
+
+   for (uint32_t i = 0; i < info->swapchainCount; i++) {
+      VK_FROM_HANDLE(wsi_headless_swapchain, chain, info->pSwapchains[i]);
+      uint64_t present_id = 0;
+      if (ids && ids->pPresentIds)
+         present_id = ids->pPresentIds[i];
+      /* Both extension structs share the same ID namespace. A zero
+       * entry in one must not erase the ID supplied in the other. */
+      if (ids2 && ids2->pPresentIds)
+         present_id = MAX2(present_id, ids2->pPresentIds[i]);
+      wsi_headless_publish_present(chain, info->pImageIndices[i], present_id);
+   }
+   result = VK_SUCCESS;
+   goto out;
+
+submit_failed:
+   /* Wait payloads may have moved, or some signal work may be accepted.
+    * The native driver's lost-device teardown drains host submissions. */
+   result = vk_device_set_lost(device, "Headless present submission failed");
+out:
+   if (info->pResults) {
+      for (uint32_t i = 0; i < info->swapchainCount; i++)
+         info->pResults[i] = result;
+   }
+   STACK_ARRAY_FINISH(waits);
+   return result;
+}
+
+static VkResult
+wsi_headless_wait_for_id(struct wsi_headless_swapchain *chain,
+                         uint64_t wait_id, uint64_t timeout)
+{
+   const struct wsi_swapchain *wsi_chain = &chain->base;
+   VK_FROM_HANDLE(vk_device, device, wsi_chain->device);
+   const uint64_t deadline = os_time_get_absolute_timeout(timeout);
+   STACK_ARRAY(VkFence, fences, wsi_chain->image_count);
+   STACK_ARRAY(struct wsi_headless_retirement *, refs, wsi_chain->image_count);
+   uint32_t count = 0;
+   VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (!fences || !refs)
+      goto out;
+
+   for (;;) {
+      result = vk_device_check_status(device);
+      if (result != VK_SUCCESS)
+         goto out;
+
+      mtx_lock(&chain->present_lock);
+      if (wait_id <= chain->last_present_id)
+         break;
+
+      const uint64_t slice = wsi_headless_wait_slice(deadline);
+      if (!slice) {
+         mtx_unlock(&chain->present_lock);
+         result = VK_TIMEOUT;
+         goto out;
+      }
+
+      const uint64_t wake = os_time_get_absolute_timeout(slice);
+      struct timespec abs_time;
+      timespec_from_nsec(&abs_time, wake);
+      int ret = u_cnd_monotonic_timedwait(&chain->present_cond,
+                                         &chain->present_lock, &abs_time);
+      mtx_unlock(&chain->present_lock);
+      if (ret != thrd_success && ret != thrd_timedout) {
+         result = VK_ERROR_UNKNOWN;
+         goto out;
+      }
+   }
+
+   /* The first submitted ID >= wait_id ends the required prefix. An image
+    * whose predecessor ID is below wait_id belongs to that prefix. Earlier
+    * presentations which were reacquired are already complete. This also
+    * handles skipped IDs and repeated reuse ahead of an unfinished image. */
+   for (uint32_t i = 0; wait_id && i < wsi_chain->image_count; i++) {
+      struct wsi_headless_image *image = &chain->images[i];
+      if (!image->pending || !image->present_id || image->previous_id >= wait_id)
+         continue;
+
+      struct wsi_headless_retirement *retirement = image->retirement;
+      p_atomic_inc(&retirement->refcount);
+      refs[count] = retirement;
+      fences[count++] = retirement->fence;
+   }
+   mtx_unlock(&chain->present_lock);
+
+   if (count)
+      result = wsi_headless_wait_fences(wsi_chain, count, fences, VK_TRUE, deadline);
+out:
+   for (uint32_t i = 0; i < count; i++)
+      wsi_headless_retirement_unref(wsi_chain, refs[i]);
+   STACK_ARRAY_FINISH(refs);
+   STACK_ARRAY_FINISH(fences);
+   return result;
+}
+
 static VkResult
 wsi_headless_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
                                         uint64_t waitValue,
                                         uint64_t timeout)
 {
+   if (wsi_headless_swapchain_is_async(wsi_chain))
+      return wsi_headless_wait_for_id((struct wsi_headless_swapchain *)wsi_chain,
+                                      waitValue, timeout);
+
    return wsi_swapchain_wait_for_present_semaphore(
       wsi_chain, waitValue, timeout);
+}
+
+static void
+wsi_headless_finish_retirements(struct wsi_headless_swapchain *chain)
+{
+   struct wsi_swapchain *wsi_chain = &chain->base;
+   VK_FROM_HANDLE(vk_device, device, wsi_chain->device);
+
+   for (uint32_t i = 0; i < wsi_chain->image_count; i++) {
+      struct wsi_headless_image *image = &chain->images[i];
+      if (!image->pending)
+         continue;
+
+      VkResult result = wsi_headless_wait_fences(
+         wsi_chain, 1, &image->retirement->fence, VK_TRUE, UINT64_MAX);
+      if (result != VK_SUCCESS) {
+         vk_device_set_lost(device, "Failed to drain headless present work");
+         break;
+      }
+   }
+
+   for (uint32_t i = 0; i < wsi_chain->image_count; i++)
+      wsi_headless_retirement_unref(wsi_chain, chain->images[i].retirement);
+   u_cnd_monotonic_destroy(&chain->present_cond);
+   mtx_destroy(&chain->present_lock);
 }
 
 static VkResult
@@ -460,6 +859,9 @@ wsi_headless_swapchain_destroy(struct wsi_swapchain *wsi_chain,
 {
    struct wsi_headless_swapchain *chain =
       (struct wsi_headless_swapchain *)wsi_chain;
+
+   if (wsi_headless_swapchain_is_async(wsi_chain))
+      wsi_headless_finish_retirements(chain);
 
    for (uint32_t i = 0; i < chain->base.image_count; i++) {
       if (chain->images[i].base.image != VK_NULL_HANDLE)
@@ -525,6 +927,7 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    if (wsi_device->sw) {
       cpu_params = (struct wsi_cpu_image_params) {
          .base.image_type = WSI_IMAGE_TYPE_CPU,
+         .no_readback = true,
       };
       image_params = &cpu_params.base;
    } else {
@@ -557,6 +960,22 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
    chain->base.image_count = num_images;
 
+   const bool async_headless = wsi_headless_swapchain_is_async(&chain->base);
+   if (async_headless) {
+      assert(chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT &&
+             !chain->base.image_info.explicit_sync &&
+             chain->base.dma_buf_semaphore == VK_NULL_HANDLE);
+      if (mtx_init(&chain->present_lock, mtx_plain) != thrd_success) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail_finish_chain;
+      }
+      if (u_cnd_monotonic_init(&chain->present_cond) != thrd_success) {
+         mtx_destroy(&chain->present_lock);
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail_finish_chain;
+      }
+   }
+
    uint32_t image = 0;
    for (; image < chain->base.image_count; image++) {
       result = wsi_create_image(&chain->base, &chain->base.image_info,
@@ -575,6 +994,9 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
 fail_destroy_images:
    for (uint32_t i = 0; i < image; i++)
       wsi_destroy_image(&chain->base, &chain->images[i].base);
+   if (async_headless)
+      wsi_headless_finish_retirements(chain);
+fail_finish_chain:
    wsi_swapchain_finish(&chain->base);
 fail_free_chain:
    vk_free(pAllocator, chain);

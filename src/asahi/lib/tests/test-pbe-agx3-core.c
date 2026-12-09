@@ -909,9 +909,236 @@ check_gen10_compressed_layered(void)
    return 0;
 }
 
-int
-main(void)
+static bool
+descriptor_is_zero(const struct agx_pbe_agx3_descriptor *d)
 {
+   static const struct agx_pbe_agx3_descriptor zero = {0};
+   return memcmp(d, &zero, sizeof(zero)) == 0;
+}
+
+static int
+check_gen9_interchange_rejects_layered(void)
+{
+   const struct agx_pbe_agx3_2d_fields uncomp = {
+      .layout = 3,
+      .channels = 0x28,
+      .swizzle_r = 0,
+      .swizzle_g = 1,
+      .swizzle_b = 2,
+      .swizzle_a = 3,
+      .width = 256,
+      .height = 128,
+      .buffer = UINT64_C(0x4000100000),
+      .stride_B = 4096,
+      .page_aligned_layers = true,
+   };
+   struct agx_pbe_agx3_2d_fields comp = uncomp;
+   comp.compressed = true;
+   comp.acceleration_buffer = UINT64_C(0x4000120000);
+
+   const struct agx_pbe_agx3_2d_fields cases[2] = {uncomp, comp};
+   for (size_t i = 0; i < 2; ++i) {
+      struct agx_pbe_agx3_descriptor packed;
+
+      memset(&packed, 0xa5, sizeof(packed));
+      CHECK(!agx_pbe_agx3_2d_array_pack(AGX_PBE_AGX3_GENERATION_9, &cases[i], 4,
+                                        &packed));
+      CHECK(descriptor_is_zero(&packed));
+
+      memset(&packed, 0xa5, sizeof(packed));
+      CHECK(!agx_pbe_agx3_3d_pack(AGX_PBE_AGX3_GENERATION_9, &cases[i], 4,
+                                  &packed));
+      CHECK(descriptor_is_zero(&packed));
+
+      memset(&packed, 0xa5, sizeof(packed));
+      CHECK(!agx_pbe_agx3_2d_array_mip_pack(AGX_PBE_AGX3_GENERATION_9,
+                                            &cases[i], 4, 1, 4, &packed));
+      CHECK(descriptor_is_zero(&packed));
+
+      memset(&packed, 0xa5, sizeof(packed));
+      CHECK(!agx_pbe_agx3_3d_mip_pack(AGX_PBE_AGX3_GENERATION_9, &cases[i], 4,
+                                      1, 4, &packed));
+      CHECK(descriptor_is_zero(&packed));
+
+      memset(&packed, 0xa5, sizeof(packed));
+      CHECK(!agx_pbe_agx3_2d_array_multisample_pack(AGX_PBE_AGX3_GENERATION_9,
+                                                    &cases[i], 4, 4, &packed));
+      CHECK(descriptor_is_zero(&packed));
+   }
+   return 0;
+}
+
+static int
+check_gen9_interchange_rejects_multisample(void)
+{
+   const struct agx_pbe_agx3_2d_fields uncomp = {
+      .layout = 3,
+      .channels = 0x28,
+      .swizzle_r = 0,
+      .swizzle_g = 1,
+      .swizzle_b = 2,
+      .swizzle_a = 3,
+      .width = 256,
+      .height = 128,
+      .buffer = UINT64_C(0x4000100000),
+      .stride_B = 1024,
+   };
+   struct agx_pbe_agx3_2d_fields comp = uncomp;
+   comp.compressed = true;
+   comp.acceleration_buffer = UINT64_C(0x4000120000);
+
+   static const uint32_t sample_counts[2] = {2, 4};
+   const struct agx_pbe_agx3_2d_fields cases[2] = {uncomp, comp};
+   for (size_t i = 0; i < 2; ++i) {
+      for (size_t s = 0; s < 2; ++s) {
+         struct agx_pbe_agx3_descriptor packed;
+         memset(&packed, 0xa5, sizeof(packed));
+         CHECK(!agx_pbe_agx3_2d_multisample_pack(AGX_PBE_AGX3_GENERATION_9,
+                                                 &cases[i], sample_counts[s],
+                                                 &packed));
+         CHECK(descriptor_is_zero(&packed));
+      }
+   }
+   return 0;
+}
+
+static int
+check_gen9_interchange_rejects_mip_chain(void)
+{
+   const struct agx_pbe_agx3_2d_fields comp = {
+      .layout = 3,
+      .channels = 0x28,
+      .swizzle_r = 2,
+      .swizzle_g = 1,
+      .swizzle_b = 0,
+      .swizzle_a = 3,
+      .width = 256,
+      .height = 128,
+      .buffer = UINT64_C(0x4000100000),
+      .acceleration_buffer = UINT64_C(0x4000120000),
+      .compressed = true,
+      .stride_B = 16 * 16,
+   };
+   struct agx_pbe_agx3_2d_fields uncomp = comp;
+   uncomp.compressed = false;
+   uncomp.acceleration_buffer = 0;
+
+   const struct agx_pbe_agx3_2d_fields cases[2] = {comp, uncomp};
+   for (size_t i = 0; i < 2; ++i) {
+      struct agx_pbe_agx3_descriptor base, single, multi;
+      CHECK(agx_pbe_agx3_2d_pack(AGX_PBE_AGX3_GENERATION_9, &cases[i], &base));
+      CHECK(agx_pbe_agx3_2d_mip_pack(AGX_PBE_AGX3_GENERATION_9, &cases[i], 0, 1,
+                                     &single));
+      CHECK(memcmp(&base, &single, sizeof(base)) == 0);
+
+      memset(&multi, 0xa5, sizeof(multi));
+      CHECK(!agx_pbe_agx3_2d_mip_pack(AGX_PBE_AGX3_GENERATION_9, &cases[i], 0,
+                                      2, &multi));
+      CHECK(descriptor_is_zero(&multi));
+
+      memset(&multi, 0xa5, sizeof(multi));
+      CHECK(!agx_pbe_agx3_2d_mip_pack(AGX_PBE_AGX3_GENERATION_9, &cases[i], 1,
+                                      4, &multi));
+      CHECK(descriptor_is_zero(&multi));
+   }
+   return 0;
+}
+
+static int
+check_compressed_unpack_requires_ext_bit(void)
+{
+   const struct {
+      uint32_t generation;
+      struct agx_pbe_agx3_2d_fields fields;
+   } cases[3] = {
+      {
+         AGX_PBE_AGX3_GENERATION_9,
+         {
+            .layout = 2,
+            .channels = 0x28,
+            .swizzle_r = 0,
+            .swizzle_g = 1,
+            .swizzle_b = 2,
+            .swizzle_a = 3,
+            .width = 256,
+            .height = 128,
+            .buffer = UINT64_C(0x4000100000),
+            .acceleration_buffer = UINT64_C(0x4000120000),
+            .compressed = true,
+         },
+      },
+      {
+         AGX_PBE_AGX3_GENERATION_9,
+         {
+            .layout = 3,
+            .channels = 0x28,
+            .swizzle_r = 2,
+            .swizzle_g = 1,
+            .swizzle_b = 0,
+            .swizzle_a = 3,
+            .width = 256,
+            .height = 128,
+            .buffer = UINT64_C(0x4000100000),
+            .acceleration_buffer = UINT64_C(0x4000120000),
+            .compressed = true,
+            .stride_B = 16 * 16,
+         },
+      },
+      {
+         AGX_PBE_AGX3_GENERATION_10,
+         {
+            .layout = 2,
+            .channels = 0x28,
+            .swizzle_r = 0,
+            .swizzle_g = 1,
+            .swizzle_b = 2,
+            .swizzle_a = 3,
+            .width = 256,
+            .height = 128,
+            .buffer = UINT64_C(0x4000100000),
+            .acceleration_buffer = UINT64_C(0x4000120000),
+            .compressed = true,
+         },
+      },
+   };
+
+   for (size_t i = 0; i < 3; ++i) {
+      struct agx_pbe_agx3_descriptor packed;
+      CHECK(agx_pbe_agx3_2d_pack(cases[i].generation, &cases[i].fields,
+                                 &packed));
+
+      /* Clearing word1[63] drops the extended-descriptor bit required for
+       * word2 compression metadata; unpack must fail closed and zero output. */
+      uint64_t w[4];
+      memcpy(w, packed.bytes, sizeof(w));
+      CHECK((w[1] & (UINT64_C(1) << 63)) != 0);
+      w[1] &= ~(UINT64_C(1) << 63);
+      memcpy(packed.bytes, w, sizeof(w));
+
+      struct agx_pbe_agx3_2d_fields decoded;
+      memset(&decoded, 0xa5, sizeof(decoded));
+      CHECK(!agx_pbe_agx3_2d_unpack(cases[i].generation, packed.bytes,
+                                    packed.length, &decoded));
+      static const struct agx_pbe_agx3_2d_fields zero = {0};
+      CHECK(memcmp(&decoded, &zero, sizeof(zero)) == 0);
+   }
+   return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc == 2) {
+      if (strcmp(argv[1], "--check-interchange-layered") == 0)
+         return check_gen9_interchange_rejects_layered();
+      if (strcmp(argv[1], "--check-interchange-msaa") == 0)
+         return check_gen9_interchange_rejects_multisample();
+      if (strcmp(argv[1], "--check-interchange-mip") == 0)
+         return check_gen9_interchange_rejects_mip_chain();
+      if (strcmp(argv[1], "--check-compressed-ext-bit") == 0)
+         return check_compressed_unpack_requires_ext_bit();
+   }
+
    if (check_exact_generation_vectors() || check_exact_gen9_array_vector() ||
        check_exact_gen9_linear_vector() ||
        check_gen10_linear() ||
@@ -924,7 +1151,11 @@ main(void)
        check_gen9_multisample_vector() ||
        check_gen9_array_multisample_vector() ||
        check_gen9_interchange_compressed() ||
-       check_gen10_compressed_layered())
+       check_gen10_compressed_layered() ||
+       check_gen9_interchange_rejects_layered() ||
+       check_gen9_interchange_rejects_multisample() ||
+       check_gen9_interchange_rejects_mip_chain() ||
+       check_compressed_unpack_requires_ext_bit())
       return 1;
 
    printf("agx_pbe_agx3_core: %u checks passed\n", checks);

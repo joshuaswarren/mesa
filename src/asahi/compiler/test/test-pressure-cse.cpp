@@ -500,3 +500,238 @@ TEST(PressureCSE, NormfltDistinguishesFormatAndChannels)
    EXPECT_EQ(normflt_count, 3u);
    ralloc_free(mem);
 }
+
+TEST(PressureCSE, BoundedCapHandlesMemoryOpsAndDemandCeiling)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_index s = agx_preload(b, agx_register(0, AGX_SIZE_32));
+
+   /* Two distinct spill stores of the same GPR must never CSE. */
+   agx_index m0 = agx_temp(b->shader, AGX_SIZE_32);
+   m0.memory = true;
+   agx_index m1 = agx_temp(b->shader, AGX_SIZE_32);
+   m1.memory = true;
+   agx_mov_to(b, m0, s);
+   agx_mov_to(b, m1, s);
+
+   /* Two identical fills in a low-pressure region merge when below cap (6h). */
+   agx_index f0 = agx_mov(b, m0);
+   agx_unit_test(b, f0);
+   agx_index mid = agx_mov_imm(b, 32, 0x11111111u);
+   agx_unit_test(b, mid);
+   agx_index f1 = agx_mov(b, m0);
+   agx_unit_test(b, f1);
+
+   /* Two identical constants separated by a 6h peak must not merge under cap=6. */
+   agx_index k0 = agx_mov_imm(b, 32, 0x22222222u);
+   agx_unit_test(b, k0);
+   agx_index p0 = agx_mov_imm(b, 32, 0x33333333u);
+   agx_index p1 = agx_mov_imm(b, 32, 0x44444444u);
+   agx_index p2 = agx_mov_imm(b, 32, 0x55555555u);
+   agx_unit_test(b, p0);
+   agx_unit_test(b, p1);
+   agx_unit_test(b, p2);
+   agx_index k1 = agx_mov_imm(b, 32, 0x22222222u);
+   agx_unit_test(b, k1);
+
+   /* Keep m1 live so DCE does not drop the second store. */
+   agx_unit_test(b, agx_mov(b, m1));
+
+   EXPECT_TRUE(agx_opt_cse_bounded_cap(b->shader, 6));
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 6u);
+
+   unsigned stores = 0, fills_m0 = 0, k22 = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+         stores++;
+      if (I->op == AGX_OPCODE_MOV && I->src[0].memory &&
+          I->src[0].value == m0.value)
+         fills_m0++;
+      if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x22222222u)
+         k22++;
+   }
+   EXPECT_EQ(stores, 2u);
+   EXPECT_EQ(fills_m0, 1u);
+   EXPECT_EQ(k22, 2u);
+   ralloc_free(mem);
+}
+
+TEST(PressureCSE, BoundedCapRespectsUniformWritesTexStagingAndMultiDest)
+{
+   /* 1. uniforms_written blocks CSE of uniform reads, and staged texture-coord
+    *    producers must never CSE. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->uniforms_written = true;
+
+      agx_index u0 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+      agx_index u1 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+      agx_unit_test(b, u0);
+      agx_unit_test(b, u1);
+
+      agx_index c0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *st0 = agx_mov_imm_to(b, c0, 0x3f800000u);
+      st0->agx3_tex_coord_stage = true;
+      agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *st1 = agx_mov_imm_to(b, c1, 0x3f800000u);
+      st1->agx3_tex_coord_stage = true;
+      agx_unit_test(b, c0);
+      agx_unit_test(b, c1);
+
+      EXPECT_FALSE(agx_opt_cse_bounded_cap(b->shader, 16));
+      EXPECT_EQ(count_uniform_copies(b->shader, 8), 2u);
+      ralloc_free(mem);
+   }
+
+   /* 2. Extending both destinations of a 2-dest SPLIT checks their combined
+    *    pressure (4h), not each destination (2h) in isolation. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_index vec = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      vec.channels_m1 = 1;
+
+      agx_instr *sp0 = agx_split(b, 2, vec);
+      sp0->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp0->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_unit_test(b, sp0->dest[0]);
+      agx_unit_test(b, sp0->dest[1]);
+
+      /* vec(4h) + mid(2h) = 6h at mid; extending one 2h dest would fit <= 8h,
+       * but extending both (4h) would reach 10h > 8h. */
+      agx_index mid = agx_mov_imm(b, 32, 0x77777777u);
+      agx_unit_test(b, mid);
+
+      agx_instr *sp1 = agx_split(b, 2, vec);
+      sp1->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp1->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_unit_test(b, sp1->dest[0]);
+      agx_unit_test(b, sp1->dest[1]);
+
+      EXPECT_FALSE(agx_opt_cse_bounded_cap(b->shader, 8));
+      EXPECT_LE(agx_calc_register_demand(b->shader, false), 8u);
+      ralloc_free(mem);
+   }
+}
+
+TEST(PressureCSE, PostSpillRaMergesDuplicateRematerializedConstants)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_shader_info out = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   key.has_scratch = true;
+   key.optional_spills = true;
+   b->shader->key = &key;
+   b->shader->out = &out;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   /* Define a constant used by two repeatable ALU values v0 and v1. */
+   agx_index s0 = agx_rcp(b, agx_uniform(0, AGX_SIZE_32));
+   agx_index s1 = agx_rcp(b, agx_uniform(2, AGX_SIZE_32));
+   agx_index k = agx_mov_imm(b, 32, 0x3f801234u);
+   agx_index v0 = agx_fadd(b, s0, k);
+   agx_index v1 = agx_fadd(b, s1, k);
+
+   /* Exceed AGX3B's 192-half budget (208h > 192h) to trigger spilling:
+    * spike[90] (180h) + s0/s1 (4h) = 184h fit in the spiller's working set,
+    * while v0, v1, k, and cold[10] are evicted. */
+   agx_index spike[90];
+   for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
+      spike[i] = agx_rcp(b, agx_uniform(4 + 2 * (i % 60), AGX_SIZE_32));
+   agx_index cold[10];
+   for (unsigned i = 0; i < ARRAY_SIZE(cold); ++i)
+      cold[i] = agx_rcp(b, agx_uniform(4 + 2 * ((i + 30) % 60), AGX_SIZE_32));
+   for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
+      agx_unit_test(b, spike[i]);
+   agx_unit_test(b, s0);
+   agx_unit_test(b, s1);
+
+   /* In the low-pressure tail, reloading v0 and v1 by repeat each rematerializes
+    * k independently; post-spill bounded CSE collapses the duplicate MOV_IMM. */
+   agx_unit_test(b, v0);
+   agx_unit_test(b, v1);
+   agx_unit_test(b, s0);
+   agx_unit_test(b, s1);
+   for (unsigned i = 0; i < ARRAY_SIZE(cold); ++i)
+      agx_unit_test(b, cold[i]);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned k_defs = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x3f801234u)
+         k_defs++;
+   }
+   EXPECT_EQ(k_defs, 1u);
+   ralloc_free(mem);
+}
+
+TEST(PressureCSE, BoundedCapRespectsReservedRegisterBank)
+{
+   /* Reproduce the AGX3C 16-half reserved cube-scratch bank + coalescing split
+    * case: before k0, a killed coalescing 4x32-bit (8h) split alongside 36
+    * live 32-bit values (72h) has allocator demand 16 + 72 + 8 = 96h, while
+    * unreserved CSE sees 72 + 8 + 8 = 88h (or 96h with 8h vec4 + 80h live).
+    * Between k0 and k1, 40 live 32-bit values (80h) sit at 16 + 80 = 96h;
+    * bounded CSE must account for the 16-half reserve and keep both immediates
+    * so allocator demand stays <= 96h instead of rising to 98h. */
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->agx3_cem_low_scratch = true;
+   b->shader->compute_split_remat = true;
+
+   /* Establish a 96-half peak via a killed coalescing split of an 8h vec4
+    * (16 reserved + 72 live + 8 coalesced = 96h; unreserved CSE counts 88h ->
+    * use two 8h splits or a 16h vec8 split so unreserved peak >= 88h > 82h). */
+   agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_mov_to(b, vec, agx_uniform(0, AGX_SIZE_32));
+   agx_index pre[36];
+   for (unsigned i = 0; i < ARRAY_SIZE(pre); ++i)
+      pre[i] = agx_mov(b, agx_uniform(2 * (i + 1), AGX_SIZE_32));
+   agx_instr *sp = agx_split(b, 4, vec);
+   for (unsigned c = 0; c < 4; ++c)
+      sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+   for (unsigned c = 0; c < 4; ++c)
+      agx_unit_test(b, sp->dest[c]);
+   for (unsigned i = 0; i < ARRAY_SIZE(pre); ++i)
+      agx_unit_test(b, pre[i]);
+
+   agx_index k0 = agx_mov_imm(b, 32, 0x3f801234u);
+   agx_unit_test(b, k0);
+
+   agx_index live[40];
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      live[i] = agx_mov(b, agx_uniform(2 * (i + 40), AGX_SIZE_32));
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      agx_unit_test(b, live[i]);
+
+   agx_index k1 = agx_mov_imm(b, 32, 0x3f801234u);
+   agx_unit_test(b, k1);
+
+   agx_compute_liveness(b->shader);
+   ASSERT_EQ(agx_calc_register_demand(b->shader, false), 96u);
+
+   EXPECT_FALSE(agx_opt_cse_bounded_cap(b->shader, 96));
+   EXPECT_LE(agx_calc_register_demand(b->shader, false), 96u);
+
+   unsigned k_defs = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->imm == 0x3f801234u)
+         k_defs++;
+   }
+   EXPECT_EQ(k_defs, 2u);
+   ralloc_free(mem);
+}

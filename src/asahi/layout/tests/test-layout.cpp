@@ -541,3 +541,208 @@ TEST(M5Layout, CompressedOneByteMipAlignmentArray)
    for (unsigned l = 0; l < m5_r8_3d.levels; ++l)
       EXPECT_EQ(m5_r8_3d.level_offsets_B[l], legacy_3d.level_offsets_B[l]);
 }
+
+TEST(LargeImages, CompressedArrayMetadataOffset64)
+{
+   /* 4096x4096x64 RGBA8 occupies exactly 4 GiB before compression metadata. */
+   struct ail_layout exact_4gib = {
+      .width_px = 4096,
+      .height_px = 4096,
+      .depth_px = 64,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = true,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .renderable = true,
+   };
+   ail_make_miptree(&exact_4gib);
+
+   const uint64_t expected_4gib = UINT64_C(4) * 1024 * 1024 * 1024;
+   EXPECT_EQ(exact_4gib.layer_stride_B, UINT64_C(64) * 1024 * 1024);
+   EXPECT_EQ(exact_4gib.metadata_offset_B, expected_4gib);
+   EXPECT_GT(exact_4gib.compression_layer_stride_B, 0u);
+   EXPECT_EQ(exact_4gib.size_B,
+             exact_4gib.metadata_offset_B +
+                exact_4gib.compression_layer_stride_B * exact_4gib.depth_px);
+
+   /* 8192x8192x68 RGBA8 occupies 17 GiB before compression metadata. */
+   struct ail_layout over_4gib = {
+      .width_px = 8192,
+      .height_px = 8192,
+      .depth_px = 68,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = true,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .renderable = true,
+   };
+   ail_make_miptree(&over_4gib);
+
+   const uint64_t expected_body =
+      over_4gib.layer_stride_B * over_4gib.depth_px;
+   EXPECT_GT(expected_body, expected_4gib);
+   EXPECT_EQ(over_4gib.metadata_offset_B, expected_body);
+   EXPECT_EQ(over_4gib.size_B,
+             over_4gib.metadata_offset_B +
+                over_4gib.compression_layer_stride_B * over_4gib.depth_px);
+}
+
+TEST(LargeImages, GpuTiledLevelOver4GiB)
+{
+   const uint64_t gib4 = UINT64_C(4) * 1024 * 1024 * 1024;
+
+   /* 16384x16384 RGBA32F level 0 is exactly 4 GiB. */
+   struct ail_layout single = {
+      .width_px = 16384,
+      .height_px = 16384,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&single);
+
+   EXPECT_EQ(single.level_offsets_B[0], 0u);
+   EXPECT_EQ(single.level_offsets_B[1], gib4);
+   EXPECT_EQ(ail_get_level_size_B(&single, 0), gib4);
+   EXPECT_EQ(single.layer_stride_B, gib4);
+   EXPECT_EQ(single.size_B, gib4);
+
+   /* Full mip chain keeps 64-bit level offsets and sizes past 4 GiB. */
+   struct ail_layout mipmapped = {
+      .width_px = 16384,
+      .height_px = 16384,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 15,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&mipmapped);
+
+   EXPECT_EQ(mipmapped.level_offsets_B[1], gib4);
+   EXPECT_EQ(ail_get_level_offset_B(&mipmapped, 1), gib4);
+   EXPECT_EQ(ail_get_level_size_B(&mipmapped, 0), gib4);
+   EXPECT_EQ(ail_get_level_size_B(&mipmapped, 1), gib4 / 4);
+   EXPECT_GT(mipmapped.size_B, gib4 + gib4 / 4);
+
+   /* 8192x8192 RGBA32F 4x MSAA is also 4 GiB in level 0. */
+   struct ail_layout msaa4 = {
+      .width_px = 8192,
+      .height_px = 8192,
+      .depth_px = 1,
+      .sample_count_sa = 4,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&msaa4);
+   EXPECT_EQ(msaa4.size_B, gib4);
+   EXPECT_EQ(ail_get_level_size_B(&msaa4, 0), gib4);
+}
+
+TEST(LargeImages, TwiddledLevelOver4GiB)
+{
+   const uint64_t gib4 = UINT64_C(4) * 1024 * 1024 * 1024;
+
+   struct ail_layout twiddled = {
+      .width_px = 16384,
+      .height_px = 16384,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_TWIDDLED,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&twiddled);
+
+   EXPECT_EQ(twiddled.level_offsets_B[1], gib4);
+   EXPECT_EQ(ail_get_level_size_B(&twiddled, 0), gib4);
+   EXPECT_EQ(twiddled.layer_stride_B, gib4);
+   EXPECT_EQ(twiddled.mip_tail_stride, gib4);
+   EXPECT_EQ(twiddled.size_B, gib4);
+}
+
+TEST(LargeImages, ElementAndBlockOffsets64)
+{
+   /* 4096x4096x24 RGBA32F: 256 MiB per layer, layer 20 starts at 5 GiB. */
+   struct ail_layout tiled = {
+      .width_px = 4096,
+      .height_px = 4096,
+      .depth_px = 24,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&tiled);
+
+   const uint64_t layer_base = UINT64_C(20) * tiled.layer_stride_B;
+   EXPECT_GT(layer_base, UINT64_C(4) * 1024 * 1024 * 1024);
+   EXPECT_EQ(ail_get_twiddled_block_B(&tiled, 0, 0, 0, 20), layer_base);
+   EXPECT_EQ(ail_get_tiled_element_B(&tiled, 0, 0, 0, 20), layer_base);
+   EXPECT_EQ(ail_get_twiddled_block_B(&tiled, 0, 32, 32, 20),
+             layer_base + ail_get_twiddled_block_B(&tiled, 0, 32, 32, 0));
+   EXPECT_EQ(ail_get_tiled_element_B(&tiled, 0, 37, 41, 20),
+             layer_base + ail_get_tiled_element_B(&tiled, 0, 37, 41, 0));
+
+   struct ail_layout linear = {
+      .width_px = 4096,
+      .height_px = 4096,
+      .depth_px = 24,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_LINEAR,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&linear);
+
+   const uint64_t linear_layer_base = UINT64_C(20) * linear.layer_stride_B;
+   EXPECT_EQ(ail_get_linear_pixel_B(&linear, 0, 5, 7, 20),
+             linear_layer_base + 7ULL * linear.linear_stride_B + 5ULL * 16);
+}
+
+TEST(LargeImages, SparseTableSize64)
+{
+   /* 16384x16384x2048 RGBA32F: 1024 folios/layer * 2048 layers * 2048 B = 4 GiB. */
+   struct ail_layout sparse = {
+      .width_px = 16384,
+      .height_px = 16384,
+      .depth_px = 2048,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .sparse_residency = true,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+   ail_make_miptree(&sparse);
+
+   EXPECT_EQ(sparse.sparse_folios_per_layer, 1024u);
+   EXPECT_EQ(sparse.sparse_table_size_B,
+             UINT64_C(1024) * 2048 * AIL_FOLIO_SIZE_B);
+
+   /* Beyond 4 GiB of sparse page table (2049 layers of 4 GiB each),
+    * layer 2048 starts at element index 2^30 (byte offset 4 GiB). */
+   struct ail_layout sparse_over4 = sparse;
+   sparse_over4.depth_px = 2049;
+   ail_make_miptree(&sparse_over4);
+   const uint64_t idx_4gib =
+      ail_page_to_sparse_index_el(&sparse_over4, 2048, 0);
+   EXPECT_EQ(idx_4gib, UINT64_C(2048) * 1024 * AIL_FOLIO_SIZE_EL);
+   EXPECT_EQ(idx_4gib * AIL_SPARSE_ELSIZE_B,
+             UINT64_C(4) * 1024 * 1024 * 1024);
+
+   /* Beyond 2^32 sparse elements (8193 layers), the element index itself
+    * exceeds 32 bits. */
+   struct ail_layout sparse_over32_el = sparse;
+   sparse_over32_el.depth_px = 8193;
+   ail_make_miptree(&sparse_over32_el);
+   const uint64_t idx_over32 =
+      ail_page_to_sparse_index_el(&sparse_over32_el, 8192, 0);
+   EXPECT_EQ(idx_over32, UINT64_C(8192) * 1024 * AIL_FOLIO_SIZE_EL);
+   EXPECT_EQ(idx_over32 * AIL_SPARSE_ELSIZE_B,
+             UINT64_C(16) * 1024 * 1024 * 1024);
+}

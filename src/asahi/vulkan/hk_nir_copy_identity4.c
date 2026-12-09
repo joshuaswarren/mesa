@@ -12,17 +12,25 @@ scalar(nir_def *def)
    return nir_get_scalar(def, 0);
 }
 
+static nir_scalar
+chase_movs(nir_scalar s)
+{
+   if (!s.def)
+      return (nir_scalar){0};
+   return nir_scalar_chase_movs(s);
+}
+
 static bool
 imm(nir_scalar s, uint32_t n)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    return s.def && nir_scalar_is_const(s) && nir_scalar_as_uint(s) == n;
 }
 
 static nir_alu_instr *
 alu(nir_scalar s, nir_op op)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    if (!s.def)
       return NULL;
    nir_instr *instr = nir_def_instr(s.def);
@@ -35,31 +43,49 @@ alu(nir_scalar s, nir_op op)
 static nir_scalar
 arg(nir_scalar s, unsigned i)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
+   if (!s.def || !nir_def_is_alu(s.def))
+      return (nir_scalar){0};
    return nir_scalar_chase_alu_src(s, i);
 }
 
 static bool
 same(nir_scalar a, nir_scalar b)
 {
-   a = nir_scalar_chase_movs(a);
-   b = nir_scalar_chase_movs(b);
+   a = chase_movs(a);
+   b = chase_movs(b);
    return a.def && b.def && nir_scalar_equal(a, b);
 }
 
 static nir_scalar
 strip_zero_add(nir_scalar s)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    for (unsigned i = 0; i < 3 && alu(s, nir_op_iadd); ++i) {
       if (imm(arg(s, 0), 0))
-         s = nir_scalar_chase_movs(arg(s, 1));
+         s = chase_movs(arg(s, 1));
       else if (imm(arg(s, 1), 0))
-         s = nir_scalar_chase_movs(arg(s, 0));
+         s = chase_movs(arg(s, 0));
       else
          break;
    }
    return s;
+}
+
+static nir_function_impl *
+get_single_entrypoint_impl(const nir_shader *nir)
+{
+   nir_function_impl *impl = NULL;
+   nir_foreach_function(func, nir) {
+      if (func->is_entrypoint) {
+         if (impl || func->num_params != 0 || !func->impl)
+            return NULL;
+         impl = func->impl;
+      } else if (func->impl) {
+         return NULL;
+      }
+   }
+   return impl;
 }
 
 static nir_intrinsic_instr *
@@ -74,7 +100,7 @@ intr(nir_def *def, nir_intrinsic_op op)
 static nir_phi_instr *
 phi(nir_scalar s)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    return s.def && !s.comp && s.def->num_components == 1 &&
       nir_def_instr(s.def)->type == nir_instr_type_phi ?
       nir_instr_as_phi(nir_def_instr(s.def)) : NULL;
@@ -106,7 +132,7 @@ unary(nir_scalar s, nir_op op, nir_scalar v)
 static bool
 match_div(nir_scalar div, nir_scalar *numerator, nir_scalar *denominator)
 {
-   div = nir_scalar_chase_movs(div);
+   div = chase_movs(div);
    if (alu(div, nir_op_idiv) || alu(div, nir_op_udiv)) {
       *numerator = arg(div, 0);
       *denominator = arg(div, 1);
@@ -145,7 +171,7 @@ match_div_mul(nir_scalar prod, nir_scalar numerator, nir_scalar *denominator)
 static bool
 match_mod(nir_scalar rem, nir_scalar numerator, nir_scalar *denominator)
 {
-   rem = nir_scalar_chase_movs(rem);
+   rem = chase_movs(rem);
    if (alu(rem, nir_op_irem) || alu(rem, nir_op_imod) || alu(rem, nir_op_umod)) {
       if (!same(arg(rem, 0), numerator))
          return false;
@@ -171,23 +197,34 @@ match_mod(nir_scalar rem, nir_scalar numerator, nir_scalar *denominator)
 static bool
 match_push_any(nir_scalar s, uint16_t *off_out, uint16_t *range_out)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    nir_intrinsic_instr *op = intr(s.def, nir_intrinsic_load_push_constant);
    if (!op || s.comp || op->def.bit_size != 32 || op->def.num_components != 1 ||
        nir_intrinsic_access(op) != 0)
       return false;
-   nir_scalar off = scalar(op->src[0].ssa);
-   if (!nir_scalar_is_const(off))
+   const int base = nir_intrinsic_base(op);
+   const int range = nir_intrinsic_range(op);
+   if (base < 0 || range < 0)
       return false;
-   uint64_t byte_off = nir_intrinsic_base(op) + nir_scalar_as_uint(off);
-   if ((byte_off & 3) || byte_off + 4 > HK_COMPUTE_OPT_PUSH_BYTES)
+   nir_def *off_def = op->src[0].ssa;
+   if (!off_def || off_def->bit_size != 32 || off_def->num_components != 1)
+      return false;
+   nir_scalar off = chase_movs(scalar(off_def));
+   if (!off.def || !nir_scalar_is_const(off))
+      return false;
+   const uint64_t off_val = nir_scalar_as_uint(off);
+   if (off_val > HK_COMPUTE_OPT_PUSH_BYTES - 4u ||
+       (uint64_t)base > HK_COMPUTE_OPT_PUSH_BYTES - 4u - off_val)
+      return false;
+   const uint64_t byte_off = (uint64_t)base + off_val;
+   if (byte_off & 3u)
       return false;
    *off_out = (uint16_t)byte_off;
    if (range_out) {
-      uint32_t r = MAX2(nir_intrinsic_base(op) + nir_intrinsic_range(op),
-                        (uint32_t)(byte_off + 4));
+      const uint64_t base_range = (uint64_t)base + (uint64_t)range;
+      uint64_t r = MAX2(base_range, byte_off + 4u);
       if (r > HK_COMPUTE_OPT_PUSH_BYTES)
-         r = (uint32_t)(byte_off + 4);
+         r = byte_off + 4u;
       *range_out = (uint16_t)r;
    }
    return true;
@@ -203,7 +240,7 @@ match_push_eq(nir_scalar s, uint16_t expected_off)
 static bool
 match_mul_push_eq(nir_scalar s, uint16_t expected_off, nir_scalar *other_out)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    if (!alu(s, nir_op_imul))
       return false;
    nir_scalar a = arg(s, 0), b = arg(s, 1);
@@ -296,7 +333,7 @@ bind_im2col_mul(struct im2col_params *p, enum im2col_param_id id,
 static bool
 is_coord_id(nir_scalar s, unsigned axis, unsigned local_size)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    return s.def && s.def->bit_size == 32 && s.comp == axis &&
           (intr(s.def, nir_intrinsic_load_global_invocation_id) ||
            (local_size == 1 && intr(s.def, nir_intrinsic_load_workgroup_id)));
@@ -775,7 +812,10 @@ match_buffer_typed(nir_intrinsic_instr *op, struct copy_buffer *out,
        root->cast.align_mul != 4 ||
        !resource || resource->def.num_components != comps ||
        load->def.num_components != comps || resource->def.bit_size != 32 ||
-       load->def.bit_size != 32 || !imm(scalar(resource->src[0].ssa), 0) ||
+       load->def.bit_size != 32 ||
+       resource->src[0].ssa->bit_size != 32 ||
+       resource->src[0].ssa->num_components != 1 ||
+       !imm(scalar(resource->src[0].ssa), 0) ||
        nir_intrinsic_desc_type(resource) != nir_descriptor_type_storage_buffer ||
        nir_intrinsic_desc_type(load) != nir_descriptor_type_storage_buffer ||
        nir_intrinsic_desc_set(resource) > UINT8_MAX ||
@@ -1033,16 +1073,13 @@ match_im2col(nir_shader *nir, struct copy_buffer *src, struct copy_buffer *dst,
    memset(params, 0, sizeof(*params));
    if (nir->info.stage != MESA_SHADER_COMPUTE || nir->info.workgroup_size_variable ||
        !hk_identity_copy4_supported_local(nir->info.workgroup_size) ||
+       nir->info.shared_size != 0 ||
        nir->info.num_ssbos != 2 ||
        nir->num_uniforms > HK_COMPUTE_OPT_PUSH_BYTES)
       return false;
 
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_foreach_function_impl(other, nir) {
-      if (other != impl)
-         return false;
-   }
-   if (!acyclic(&impl->body, 16))
+   nir_function_impl *impl = get_single_entrypoint_impl(nir);
+   if (!impl || !acyclic(&impl->body, 16))
       return false;
 
    struct access_set ops = {0};
@@ -1225,15 +1262,12 @@ match_linear_1d(nir_shader *nir, enum hk_identity_copy4_kind *kind_out,
        nir->info.workgroup_size[0] == 0 || nir->info.workgroup_size[0] > 1024 ||
        nir->info.workgroup_size[1] != 1 || nir->info.workgroup_size[2] != 1 ||
        nir->info.shared_size != 0 ||
-       (nir->info.num_ssbos != 2 && nir->info.num_ssbos != 3))
+       (nir->info.num_ssbos != 2 && nir->info.num_ssbos != 3) ||
+       nir->num_uniforms > HK_COMPUTE_OPT_PUSH_BYTES)
       return false;
 
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_foreach_function_impl(other, nir) {
-      if (other != impl)
-         return false;
-   }
-   if (!acyclic(&impl->body, 4))
+   nir_function_impl *impl = get_single_entrypoint_impl(nir);
+   if (!impl || !acyclic(&impl->body, 4))
       return false;
 
    nir_intrinsic_instr *store = NULL;
@@ -1406,7 +1440,7 @@ static bool
 match_pad_load(nir_scalar s, struct copy_buffer *pad_buf, bool *have_pad_buf,
                uint32_t *idx_out)
 {
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    nir_intrinsic_instr *op = intr(s.def, nir_intrinsic_load_deref);
    if (!op || s.comp || op->def.bit_size != 32 || op->def.num_components != 1)
       return false;
@@ -1451,7 +1485,7 @@ match_push_factors(nir_scalar s, uint16_t factors[4], unsigned *nfactors,
 {
    if (depth > 4)
       return false;
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    uint16_t off = 0;
    if (match_push_any(s, &off, NULL)) {
       if (*nfactors >= 4)
@@ -1475,7 +1509,7 @@ expand_rm4d(nir_scalar s, struct rm4d_term *terms, unsigned *count,
 {
    if (depth > 12)
       return false;
-   s = nir_scalar_chase_movs(s);
+   s = chase_movs(s);
    if (alu(s, nir_op_iadd)) {
       /* Stop at (coord - pad) leaves so subtractions remain intact. */
       nir_scalar a = arg(s, 0), b = arg(s, 1);
@@ -1627,15 +1661,12 @@ match_pad4d(nir_shader *nir, struct pad4d_match *out)
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE || nir->info.workgroup_size_variable ||
        !hk_identity_copy4_supported_local(nir->info.workgroup_size) ||
+       nir->info.shared_size != 0 ||
        nir->info.num_ssbos != 3 || nir->num_uniforms > HK_COMPUTE_OPT_PUSH_BYTES)
       return false;
 
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_foreach_function_impl(other, nir) {
-      if (other != impl)
-         return false;
-   }
-   if (!acyclic(&impl->body, 16))
+   nir_function_impl *impl = get_single_entrypoint_impl(nir);
+   if (!impl || !acyclic(&impl->body, 16))
       return false;
 
    nir_intrinsic_instr *stores[2] = {NULL, NULL};
@@ -1732,6 +1763,8 @@ match_pad4d(nir_shader *nir, struct pad4d_match *out)
    nir_scalar out_idx0, out_idx1;
    if (!match_buffer(zero_st, &out_b0, &out_idx0) ||
        !match_buffer(copy_st, &out_b1, &out_idx1) ||
+       out_b0.resource != nir_resource_type_read_write_storage_buffer ||
+       out_b1.resource != nir_resource_type_read_write_storage_buffer ||
        !same_binding(out_b0, out_b1) || !same(out_idx0, out_idx1))
       return false;
 
@@ -2106,8 +2139,13 @@ nir_shader *
 hk_nir_im2col_vec4_with_bound(const nir_shader *orig,
                               struct hk_pack_loop_bound *loop_bound_out)
 {
+   if (!orig)
+      return NULL;
+
    struct hk_nir_loop_binding_list lb_list = {0};
    nir_shader *nir = nir_shader_clone(NULL, orig);
+   if (!nir)
+      return NULL;
    nir_opt_constant_folding(nir);
 
    struct copy_buffer src = {0}, dst = {0};
@@ -2118,6 +2156,10 @@ hk_nir_im2col_vec4_with_bound(const nir_shader *orig,
       return NULL;
    }
 
+   if (p.push_bytes > 256u) {
+      ralloc_free(nir);
+      return NULL;
+   }
    const uint32_t im2_off = hk_im2col_push_offset(p.push_bytes);
    const uint32_t total_push_bytes = im2_off + sizeof(struct hk_im2col_push);
    if (total_push_bytes > 256u) {
@@ -2126,7 +2168,11 @@ hk_nir_im2col_vec4_with_bound(const nir_shader *orig,
    }
    nir->num_uniforms = total_push_bytes;
 
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_function_impl *impl = get_single_entrypoint_impl(nir);
+   if (!impl) {
+      ralloc_free(nir);
+      return NULL;
+   }
    nir_cf_list old;
    nir_cf_extract(&old, nir_before_impl(impl), nir_after_impl(impl));
    nir_cf_delete(&old);
@@ -2633,7 +2679,7 @@ hk_nir_copy_identity4_may_match(const nir_shader *orig)
    if (!exec_list_is_singular(&orig->functions))
       return false;
 
-   const nir_function_impl *impl = nir_shader_get_entrypoint(orig);
+   const nir_function_impl *impl = get_single_entrypoint_impl(orig);
    if (!impl || !acyclic(&impl->body, 16))
       return false;
 
@@ -2644,10 +2690,12 @@ static nir_shader *
 hk_nir_copy_identity4_build(const nir_shader *orig,
                             struct hk_identity_copy4 *info, bool dual_copy)
 {
-   if (!hk_nir_copy_identity4_may_match(orig))
+   if (!info || !hk_nir_copy_identity4_may_match(orig))
       return NULL;
 
    nir_shader *nir = nir_shader_clone(NULL, orig);
+   if (!nir)
+      return NULL;
    nir_opt_constant_folding(nir);
 
    const uint16_t orig_local[3] = {
@@ -2685,13 +2733,18 @@ hk_nir_copy_identity4_build(const nir_shader *orig,
 
    if (dual_copy &&
        (kind != HK_IDENTITY_COPY4_LINEAR_FADD ||
+        push_bytes > 256u ||
         hk_dual_write_push_offset(push_bytes) +
-           sizeof(struct hk_dual_copy_push) > UINT16_MAX)) {
+           sizeof(struct hk_dual_copy_push) > 256u)) {
       ralloc_free(nir);
       return NULL;
    }
 
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_function_impl *impl = get_single_entrypoint_impl(nir);
+   if (!impl) {
+      ralloc_free(nir);
+      return NULL;
+   }
    nir_cf_list old;
    nir_cf_extract(&old, nir_before_impl(impl), nir_after_impl(impl));
    nir_cf_delete(&old);
@@ -2731,6 +2784,7 @@ hk_nir_copy_identity4_build(const nir_shader *orig,
       const uint32_t dual_off = hk_dual_write_push_offset(push_bytes);
       const uint16_t dual_end =
          (uint16_t)(dual_off + sizeof(struct hk_dual_copy_push));
+      nir->num_uniforms = MAX2(nir->num_uniforms, dual_end);
       nir_def *lo = push_at(
          &b, (uint16_t)(dual_off + offsetof(struct hk_dual_copy_push, dst2_va_lo)),
          dual_end);

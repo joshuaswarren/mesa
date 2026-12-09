@@ -563,6 +563,524 @@ draws(enum agx_chip chip)
       snprintf(name, sizeof(name), "indirect-draw-%u", i);
       EXPECT(name, draw.bytes, draw.length);
    }
+
+   /* Aliasing and in-place staging across HAL200 draw helpers. */
+   {
+      const struct agx_vdm_hal200_direct_draw_fields direct_in = {
+         .draw_state_context_offset = 0x00c40100,
+         .primitive = 3,
+         .vertex_count = 36,
+         .instance_count = 2,
+         .vertex_start = 7,
+      };
+      struct agx_vdm_hal200_direct_draw_body direct_body_ref;
+      struct agx_vdm_hal200_direct_draw direct_ref;
+      CHECK(agx_vdm_hal200_direct_draw_body_pack(chip, &direct_in,
+                                                 &direct_body_ref));
+      CHECK(agx_vdm_hal200_direct_draw_pack(chip, &direct_in, &direct_ref));
+
+      union {
+         struct agx_vdm_hal200_direct_draw_fields in;
+         struct agx_vdm_hal200_direct_draw_body out;
+      } direct_body_u = {.in = direct_in};
+      CHECK(agx_vdm_hal200_direct_draw_body_pack(chip, &direct_body_u.in,
+                                                 &direct_body_u.out));
+      CHECK(direct_body_u.out.length == direct_body_ref.length &&
+            !memcmp(direct_body_u.out.bytes, direct_body_ref.bytes,
+                    direct_body_ref.length));
+
+      union {
+         struct agx_vdm_hal200_direct_draw_fields in;
+         struct agx_vdm_hal200_direct_draw out;
+      } direct_u = {.in = direct_in};
+      CHECK(agx_vdm_hal200_direct_draw_pack(chip, &direct_u.in, &direct_u.out));
+      CHECK(direct_u.out.length == direct_ref.length &&
+            !memcmp(direct_u.out.bytes, direct_ref.bytes, direct_ref.length));
+
+      const struct agx_vdm_hal200_indexed_draw_fields indexed_in = {
+         .primitive = 3,
+         .index_size_B = 2,
+         .restart_enable = true,
+         .restart_index = 0xffff,
+         .draw_state_context_offset = 0x00c40100,
+         .index_buffer = UINT64_C(0x15000c000),
+         .index_buffer_range_B = 4096,
+         .first_index = 1,
+         .index_count = 35,
+         .instance_count = 2,
+         .base_vertex = -3,
+      };
+      struct agx_vdm_hal200_indexed_draw_body indexed_body_ref;
+      struct agx_vdm_hal200_indexed_draw indexed_ref;
+      CHECK(agx_vdm_hal200_indexed_draw_body_pack(chip, &indexed_in,
+                                                  &indexed_body_ref));
+      CHECK(agx_vdm_hal200_indexed_draw_pack(chip, &indexed_in, &indexed_ref));
+
+      union {
+         struct agx_vdm_hal200_indexed_draw_fields in;
+         struct agx_vdm_hal200_indexed_draw_body out;
+      } indexed_body_u = {.in = indexed_in};
+      CHECK(agx_vdm_hal200_indexed_draw_body_pack(chip, &indexed_body_u.in,
+                                                  &indexed_body_u.out));
+      CHECK(indexed_body_u.out.length == indexed_body_ref.length &&
+            !memcmp(indexed_body_u.out.bytes, indexed_body_ref.bytes,
+                    indexed_body_ref.length));
+
+      union {
+         struct agx_vdm_hal200_indexed_draw_fields in;
+         struct agx_vdm_hal200_indexed_draw out;
+      } indexed_u = {.in = indexed_in};
+      CHECK(agx_vdm_hal200_indexed_draw_pack(chip, &indexed_u.in,
+                                             &indexed_u.out));
+      CHECK(indexed_u.out.length == indexed_ref.length &&
+            !memcmp(indexed_u.out.bytes, indexed_ref.bytes,
+                    indexed_ref.length));
+
+      const struct agx_vdm_hal200_indirect_draw_fields indirect_in = {
+         .draw_state_context_offset = 0x00c40100,
+         .primitive = 3,
+         .indexed = true,
+         .index_size_B = 2,
+         .restart_enable = true,
+         .restart_index = 0xffff,
+         .index_buffer = UINT64_C(0x15000c000),
+         .index_buffer_range_B = 4096,
+         .indirect_buffer = UINT64_C(0x150010040),
+      };
+      struct agx_vdm_hal200_indirect_draw indirect_ref;
+      CHECK(agx_vdm_hal200_indirect_draw_pack(chip, &indirect_in,
+                                              &indirect_ref));
+      union {
+         struct agx_vdm_hal200_indirect_draw_fields in;
+         struct agx_vdm_hal200_indirect_draw out;
+      } indirect_u = {.in = indirect_in};
+      CHECK(agx_vdm_hal200_indirect_draw_pack(chip, &indirect_u.in,
+                                              &indirect_u.out));
+      CHECK(indirect_u.out.length == indirect_ref.length &&
+            !memcmp(indirect_u.out.bytes, indirect_ref.bytes,
+                    indirect_ref.length));
+
+      /* draw_emit in-place prefix stripping (stream == packed) succeeds. */
+      uint8_t inplace[AGX_VDM_HAL200_DIRECT_DRAW_LENGTH];
+      size_t emitted = 0;
+      memcpy(inplace, direct_ref.bytes, direct_ref.length);
+      CHECK(agx_vdm_hal200_draw_emit(chip, inplace, direct_ref.length, false,
+                                     inplace, sizeof(inplace), &emitted));
+      CHECK(emitted == direct_body_ref.length &&
+            !memcmp(inplace, direct_body_ref.bytes, direct_body_ref.length));
+
+      /* draw_emit with emitted_size overlapping packed preserves source bytes. */
+      union {
+         uint8_t bytes[AGX_VDM_HAL200_DIRECT_DRAW_LENGTH];
+         size_t emitted;
+      } emit_src;
+      uint8_t emit_dst[AGX_VDM_HAL200_DIRECT_DRAW_LENGTH] = {0};
+      memcpy(emit_src.bytes, direct_ref.bytes, direct_ref.length);
+      CHECK(agx_vdm_hal200_draw_emit(chip, emit_src.bytes, direct_ref.length,
+                                     true, emit_dst, sizeof(emit_dst),
+                                     &emit_src.emitted));
+      CHECK(emit_src.emitted == direct_ref.length &&
+            !memcmp(emit_dst, direct_ref.bytes, direct_ref.length));
+
+      /* draw_emit with adjacent non-overlapping stream and emitted_size succeeds. */
+      struct {
+         uint8_t stream[AGX_VDM_HAL200_DIRECT_DRAW_BODY_LENGTH];
+         size_t emitted;
+      } adj_dst;
+      memset(&adj_dst, 0x5a, sizeof(adj_dst));
+      CHECK(agx_vdm_hal200_draw_emit(chip, direct_ref.bytes, direct_ref.length,
+                                     false, adj_dst.stream,
+                                     sizeof(adj_dst.stream), &adj_dst.emitted));
+      CHECK(adj_dst.emitted == direct_body_ref.length &&
+            !memcmp(adj_dst.stream, direct_body_ref.bytes,
+                    direct_body_ref.length));
+
+      /* draw_emit with emitted_size overlapping stream fails closed without mutation. */
+      union {
+         uint8_t stream[AGX_VDM_HAL200_DIRECT_DRAW_LENGTH];
+         size_t emitted;
+      } bad_dst;
+      uint8_t sentinel[AGX_VDM_HAL200_DIRECT_DRAW_LENGTH];
+      memset(bad_dst.stream, 0x5a, sizeof(bad_dst.stream));
+      memset(sentinel, 0x5a, sizeof(sentinel));
+      CHECK(!agx_vdm_hal200_draw_emit(chip, direct_ref.bytes, direct_ref.length,
+                                      true, bad_dst.stream,
+                                      sizeof(bad_dst.stream),
+                                      &bad_dst.emitted));
+      CHECK(!memcmp(bad_dst.stream, sentinel, sizeof(sentinel)));
+      CHECK(!agx_vdm_hal200_draw_emit(AGX_CHIP_G13G, direct_ref.bytes,
+                                      direct_ref.length, true, bad_dst.stream,
+                                      sizeof(bad_dst.stream),
+                                      &bad_dst.emitted));
+      CHECK(!memcmp(bad_dst.stream, sentinel, sizeof(sentinel)));
+
+      /* index_range rejects overlapping outputs without mutating them, and
+       * accepts adjacent non-overlapping outputs. */
+      union {
+         uint64_t relocated;
+         uint32_t words[2];
+      } bad_range = {.relocated = UINT64_C(0x1122334455667788)};
+      CHECK(!agx_vdm_hal200_index_range(UINT64_C(0x15000c000), 4096, 1, 35, 2,
+                                        &bad_range.relocated,
+                                        &bad_range.words[0]));
+      CHECK(bad_range.relocated == UINT64_C(0x1122334455667788));
+      CHECK(!agx_vdm_hal200_index_range(UINT64_C(0x15000c000), 4096, 1, 35, 2,
+                                        &bad_range.relocated,
+                                        &bad_range.words[1]));
+      CHECK(bad_range.relocated == UINT64_C(0x1122334455667788));
+
+      struct {
+         uint64_t relocated;
+         uint32_t size_word;
+      } adj_range = {0, 0};
+      CHECK(agx_vdm_hal200_index_range(UINT64_C(0x15000c000), 4096, 1, 35, 2,
+                                       &adj_range.relocated,
+                                       &adj_range.size_word));
+      CHECK(adj_range.relocated == UINT64_C(0x15000c002));
+      CHECK(adj_range.size_word == 1023);
+   }
+}
+
+static bool
+bind_pairs_equal(const struct agx_vdm_hal200_bind_pair a[AGX_VDM_HAL200_BIND_COUNT],
+                 const struct agx_vdm_hal200_bind_pair b[AGX_VDM_HAL200_BIND_COUNT])
+{
+   for (unsigned i = 0; i < AGX_VDM_HAL200_BIND_COUNT; ++i) {
+      if (a[i].context_offset != b[i].context_offset ||
+          a[i].control != b[i].control)
+         return false;
+   }
+   return true;
+}
+
+static bool
+viewport_fields_equal(const struct agx_ppp_viewport_payload_fields *a,
+                      const struct agx_ppp_viewport_payload_fields *b)
+{
+   if (a->viewport_count != b->viewport_count ||
+       a->viewport_control_raw != b->viewport_control_raw)
+      return false;
+   for (unsigned i = 0; i < AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS; ++i) {
+      if (a->region_clip_raw[i] != b->region_clip_raw[i] ||
+          a->viewports[i].translate_x != b->viewports[i].translate_x ||
+          a->viewports[i].scale_x != b->viewports[i].scale_x ||
+          a->viewports[i].translate_y != b->viewports[i].translate_y ||
+          a->viewports[i].scale_y != b->viewports[i].scale_y ||
+          a->viewports[i].translate_z != b->viewports[i].translate_z ||
+          a->viewports[i].scale_z != b->viewports[i].scale_z)
+         return false;
+   }
+   return true;
+}
+
+static void
+hal200_aliasing_and_validation(enum agx_chip chip)
+{
+   /* 1. HAL200 bind tail: zero viewport control (error sentinel 0) must be
+    * rejected by both pack and unpack, overlapping incompatible struct args
+    * must be rejected without mutation, and aliased byte-buffer unpack must
+    * snapshot input bytes before writing pairs. */
+   {
+      const struct agx_vdm_hal200_bind_pair valid_pairs[AGX_VDM_HAL200_BIND_COUNT] = {
+         {0x00812ac0, 0x700}, {0x00812a00, 0x500}, {0x00812a1c, 0x700},
+         {0x00812a30, 0x500}, {0x00812a4c, 0x0a00}, {0x00812a80, 0x300},
+         {0x00812a60, 0x200}, {0x00812a6c, 0x200},
+      };
+      struct agx_vdm_hal200_bind_tail ref_tail;
+      CHECK(agx_vdm_hal200_bind_tail_pack(chip, valid_pairs, &ref_tail));
+
+      struct agx_vdm_hal200_bind_pair zero_vp_pairs[AGX_VDM_HAL200_BIND_COUNT];
+      memcpy(zero_vp_pairs, valid_pairs, sizeof(valid_pairs));
+      zero_vp_pairs[AGX_VDM_HAL200_BIND_VIEWPORT_CONTROL_PAIR].control = 0;
+
+      struct agx_vdm_hal200_bind_tail zero_vp_tail;
+      memset(&zero_vp_tail, 0x5a, sizeof(zero_vp_tail));
+      CHECK(!agx_vdm_hal200_bind_tail_pack(chip, zero_vp_pairs, &zero_vp_tail));
+      CHECK(zero_vp_tail.length == 0);
+
+      uint8_t zero_vp_bytes[AGX_VDM_HAL200_BIND_TAIL_LENGTH];
+      memcpy(zero_vp_bytes, ref_tail.bytes, sizeof(zero_vp_bytes));
+      /* Pair 4 control sits at offset 4 + 8*4 + 4 = 40. */
+      zero_vp_bytes[40] = 0;
+      zero_vp_bytes[41] = 0;
+      zero_vp_bytes[42] = 0;
+      zero_vp_bytes[43] = 0;
+      struct agx_vdm_hal200_bind_pair zero_vp_out[AGX_VDM_HAL200_BIND_COUNT];
+      memset(zero_vp_out, 0x5a, sizeof(zero_vp_out));
+      CHECK(!agx_vdm_hal200_bind_tail_unpack(chip, zero_vp_bytes,
+                                             sizeof(zero_vp_bytes),
+                                             zero_vp_out));
+      CHECK(zero_vp_out[0].context_offset == 0 && zero_vp_out[0].control == 0);
+
+      /* Overlapping pairs/out in bind_tail_pack must fail without mutating. */
+      union {
+         struct agx_vdm_hal200_bind_pair pairs[AGX_VDM_HAL200_BIND_COUNT];
+         struct agx_vdm_hal200_bind_tail out;
+      } overlap_pack;
+      memcpy(overlap_pack.pairs, valid_pairs, sizeof(valid_pairs));
+      CHECK(!agx_vdm_hal200_bind_tail_pack(chip, overlap_pack.pairs,
+                                           &overlap_pack.out));
+      CHECK(bind_pairs_equal(overlap_pack.pairs, valid_pairs));
+
+      /* Adjacent non-overlapping pairs/out positive control. */
+      struct {
+         struct agx_vdm_hal200_bind_pair pairs[AGX_VDM_HAL200_BIND_COUNT];
+         struct agx_vdm_hal200_bind_tail out;
+      } adj_pack;
+      memcpy(adj_pack.pairs, valid_pairs, sizeof(valid_pairs));
+      CHECK(agx_vdm_hal200_bind_tail_pack(chip, adj_pack.pairs, &adj_pack.out));
+      CHECK(adj_pack.out.length == ref_tail.length &&
+            !memcmp(adj_pack.out.bytes, ref_tail.bytes, ref_tail.length));
+
+      /* In-place byte-buffer aliasing in bind_tail_unpack must succeed. */
+      union {
+         uint8_t bytes[AGX_VDM_HAL200_BIND_TAIL_LENGTH];
+         struct agx_vdm_hal200_bind_pair pairs[AGX_VDM_HAL200_BIND_COUNT];
+      } inplace_unpack;
+      memcpy(inplace_unpack.bytes, ref_tail.bytes, sizeof(inplace_unpack.bytes));
+      CHECK(agx_vdm_hal200_bind_tail_unpack(chip, inplace_unpack.bytes,
+                                            sizeof(inplace_unpack.bytes),
+                                            inplace_unpack.pairs));
+      CHECK(bind_pairs_equal(inplace_unpack.pairs, valid_pairs));
+   }
+
+   /* 2. HAL200 inline packers: stale occlusion query offset clearing on mode 0
+    * and overlapping output/input rejection without mutation. */
+   {
+      uint32_t fc = 0x0005c200, qoff = 0xdeadbeef;
+      CHECK(agx_ppp_hal200_occlusion_pack(chip, 0, 0x1234, fc, &fc, &qoff));
+      CHECK(qoff == 0);
+      CHECK(!agx_ppp_hal200_occlusion_pack(chip, 0, 32768, fc, &fc, &qoff));
+
+      uint32_t aliased = 0x11223344;
+      CHECK(!agx_ppp_hal200_occlusion_pack(chip, 2, 7, 0x0005c200, &aliased,
+                                           &aliased));
+      CHECK(aliased == 0x11223344);
+
+      CHECK(!agx_ppp_hal200_rasterizer_discard_pack(chip, true, 0x200, 0x480,
+                                                    &aliased, &aliased));
+      CHECK(aliased == 0x11223344);
+
+      const struct agx_ppp_hal200_fragment_control_fields ctrl = {
+         .linked_control = 0x06200200,
+         .shader_tri_merge_disable = true,
+      };
+      CHECK(!agx_ppp_hal200_fragment_controls_pack(chip, &ctrl, 0x040f0200,
+                                                   0x04000200, &aliased,
+                                                   &aliased));
+      CHECK(aliased == 0x11223344);
+
+      union {
+         struct agx_ppp_hal200_fragment_control_fields fields;
+         uint32_t word;
+      } ctrl_overlap = {.fields = ctrl};
+      uint32_t other = 0x55667788;
+      CHECK(!agx_ppp_hal200_fragment_controls_pack(chip, &ctrl_overlap.fields,
+                                                   0x040f0200, 0x04000200,
+                                                   &ctrl_overlap.word, &other));
+      CHECK(ctrl_overlap.fields.linked_control == ctrl.linked_control &&
+            ctrl_overlap.fields.shader_tri_merge_disable ==
+               ctrl.shader_tri_merge_disable &&
+            other == 0x55667788);
+      CHECK(!agx_ppp_hal200_fragment_controls_pack(chip, &ctrl_overlap.fields,
+                                                   0x040f0200, 0x04000200,
+                                                   &other, &ctrl_overlap.word));
+      CHECK(ctrl_overlap.fields.linked_control == ctrl.linked_control &&
+            other == 0x55667788);
+
+      struct {
+         struct agx_ppp_hal200_fragment_control_fields fields;
+         uint32_t primary;
+         uint32_t secondary;
+      } adj_ctrl = {.fields = ctrl, .primary = 0, .secondary = 0};
+      CHECK(agx_ppp_hal200_fragment_controls_pack(chip, &adj_ctrl.fields,
+                                                  0x040f0200, 0x04000200,
+                                                  &adj_ctrl.primary,
+                                                  &adj_ctrl.secondary));
+   }
+
+   /* 3. HAL200 graphics core pack/unpack & fragment_core_pack. */
+   {
+      const struct agx_ppp_hal200_graphics_fields gfields = {
+         .words = {0x11111111, 0x22222222, 0x33333333, 0x44444444, 0x55555555,
+                   0x66666666},
+      };
+      struct agx_ppp_hal200_graphics_core gref;
+      CHECK(agx_ppp_hal200_graphics_core_pack(chip, AGX_PPP_HAL200_GRAPHICS_FS,
+                                              &gfields, &gref));
+
+      union {
+         struct agx_ppp_hal200_graphics_fields in;
+         struct agx_ppp_hal200_graphics_core out;
+      } g_overlap = {.in = gfields};
+      CHECK(!agx_ppp_hal200_graphics_core_pack(chip, AGX_PPP_HAL200_GRAPHICS_FS,
+                                               &g_overlap.in, &g_overlap.out));
+      for (unsigned i = 0; i < 6; ++i)
+         CHECK(g_overlap.in.words[i] == gfields.words[i]);
+
+      union {
+         uint8_t bytes[AGX_PPP_HAL200_GRAPHICS_MAX_LENGTH];
+         struct agx_ppp_hal200_graphics_fields out;
+      } g_unpack;
+      memcpy(g_unpack.bytes, gref.bytes, gref.length);
+      CHECK(agx_ppp_hal200_graphics_core_unpack(chip, AGX_PPP_HAL200_GRAPHICS_FS,
+                                                g_unpack.bytes, gref.length,
+                                                &g_unpack.out));
+      for (unsigned i = 0; i < 6; ++i)
+         CHECK(g_unpack.out.words[i] == gfields.words[i]);
+
+      const struct agx_ppp_hal200_fragment_fields fs_in = {
+         .resource_counts = 5u << 16,
+         .varying_table = UINT64_C(0x1500ab4c0),
+         .unknown_0c = 0x1234,
+         .stage_program = UINT64_C(0x1007fed6000),
+         .stage_program_template = 0x48,
+         .flags = 0xabcd,
+      };
+      struct agx_ppp_hal200_graphics_core fs_ref;
+      CHECK(agx_ppp_hal200_fragment_core_pack(chip, &fs_in, &fs_ref));
+
+      union {
+         struct agx_ppp_hal200_fragment_fields in;
+         struct agx_ppp_hal200_graphics_core out;
+      } fs_overlap = {.in = fs_in};
+      CHECK(!agx_ppp_hal200_fragment_core_pack(chip, &fs_overlap.in,
+                                               &fs_overlap.out));
+      CHECK(fs_overlap.in.resource_counts == fs_in.resource_counts &&
+            fs_overlap.in.varying_table == fs_in.varying_table &&
+            fs_overlap.in.stage_program == fs_in.stage_program &&
+            fs_overlap.in.flags == fs_in.flags);
+
+      struct {
+         struct agx_ppp_hal200_fragment_fields in;
+         struct agx_ppp_hal200_graphics_core out;
+      } fs_adj = {.in = fs_in};
+      CHECK(agx_ppp_hal200_fragment_core_pack(chip, &fs_adj.in, &fs_adj.out));
+      CHECK(fs_adj.out.length == fs_ref.length &&
+            !memcmp(fs_adj.out.bytes, fs_ref.bytes, fs_ref.length));
+   }
+
+   /* 4. HAL200 raster state build overlap rejection & adjacent positive control. */
+   {
+      const struct agx_ppp_hal200_raster_fields r_in = {
+         .scissor_enable = true,
+         .depth_bias_enable = true,
+         .max_x = 1920,
+         .min_x = 16,
+         .max_y = 1080,
+         .min_y = 8,
+         .min_z_raw = 0x3e800000,
+         .max_z_raw = 0x3f400000,
+         .depth_bias_raw = 0x40a00000,
+         .slope_scale_raw = 0x3fc00000,
+         .clamp_raw = 0x3c23d70a,
+      };
+      struct agx_ppp_hal200_raster_state r_ref;
+      CHECK(agx_ppp_hal200_raster_state_build(chip, &r_in, &r_ref));
+
+      union {
+         struct agx_ppp_hal200_raster_fields in;
+         struct agx_ppp_hal200_raster_state out;
+      } r_overlap = {.in = r_in};
+      CHECK(!agx_ppp_hal200_raster_state_build(chip, &r_overlap.in,
+                                               &r_overlap.out));
+      CHECK(r_overlap.in.scissor_enable == r_in.scissor_enable &&
+            r_overlap.in.depth_bias_enable == r_in.depth_bias_enable &&
+            r_overlap.in.max_x == r_in.max_x &&
+            r_overlap.in.clamp_raw == r_in.clamp_raw);
+
+      struct {
+         struct agx_ppp_hal200_raster_fields in;
+         struct agx_ppp_hal200_raster_state out;
+      } r_adj = {.in = r_in};
+      CHECK(agx_ppp_hal200_raster_state_build(chip, &r_adj.in, &r_adj.out));
+      CHECK(r_adj.out.fragment_control == r_ref.fragment_control &&
+            r_adj.out.draw_state_scissor_flag == r_ref.draw_state_scissor_flag &&
+            !memcmp(r_adj.out.scissor, r_ref.scissor, sizeof(r_ref.scissor)) &&
+            !memcmp(r_adj.out.depth_bias, r_ref.depth_bias,
+                    sizeof(r_ref.depth_bias)));
+   }
+
+   /* 5. Viewport payload pack overlap rejection & in-place byte-buffer unpack. */
+   {
+      struct agx_ppp_viewport_payload_fields vp_in = {
+         .viewport_count = 2,
+         .region_clip_raw = {UINT64_C(0x0001002180000021),
+                             UINT64_C(0x0002000180030004)},
+         .viewport_control_raw = 0x12345678,
+         .viewports = {
+            {0x44700000, 0x44700000, 0x44070000, 0xc4070000, 0x00000000,
+             0x3f800000},
+            {0x42000000, 0x42000000, 0x42800000, 0x42800000, 0x3dcccccd,
+             0x3f4ccccd},
+         },
+      };
+      struct agx_ppp_viewport_payload_core vp_ref;
+      CHECK(agx_ppp_viewport_payload_core_pack(chip, &vp_in, &vp_ref));
+
+      union {
+         struct agx_ppp_viewport_payload_fields in;
+         struct agx_ppp_viewport_payload_core out;
+      } vp_overlap = {.in = vp_in};
+      CHECK(!agx_ppp_viewport_payload_core_pack(chip, &vp_overlap.in,
+                                                &vp_overlap.out));
+      CHECK(viewport_fields_equal(&vp_overlap.in, &vp_in));
+
+      struct {
+         struct agx_ppp_viewport_payload_fields in;
+         struct agx_ppp_viewport_payload_core out;
+      } vp_adj = {.in = vp_in};
+      CHECK(agx_ppp_viewport_payload_core_pack(chip, &vp_adj.in, &vp_adj.out));
+      CHECK(vp_adj.out.length == vp_ref.length &&
+            !memcmp(vp_adj.out.bytes, vp_ref.bytes, vp_ref.length));
+
+      union {
+         uint8_t bytes[AGX_PPP_VIEWPORT_PAYLOAD_MAX_LENGTH];
+         struct agx_ppp_viewport_payload_fields out;
+      } vp_unpack;
+      memcpy(vp_unpack.bytes, vp_ref.bytes, vp_ref.length);
+      CHECK(agx_ppp_viewport_payload_core_unpack(chip, vp_unpack.bytes,
+                                                 vp_ref.length,
+                                                 &vp_unpack.out));
+      CHECK(viewport_fields_equal(&vp_unpack.out, &vp_in));
+   }
+
+   /* 6. W-clamp/Cull-2 pack overlap rejection & in-place byte-buffer unpack. */
+   {
+      const struct agx_ppp_w_clamp_cull2_fields wc_in = {
+         .w_clamp_raw = 0x322bcc77,
+         .cull2_raw = 0x3080,
+      };
+      struct agx_ppp_w_clamp_cull2_core wc_ref;
+      CHECK(agx_ppp_w_clamp_cull2_core_pack(chip, &wc_in, &wc_ref));
+
+      union {
+         struct agx_ppp_w_clamp_cull2_fields in;
+         struct agx_ppp_w_clamp_cull2_core out;
+      } wc_overlap = {.in = wc_in};
+      CHECK(!agx_ppp_w_clamp_cull2_core_pack(chip, &wc_overlap.in,
+                                             &wc_overlap.out));
+      CHECK(wc_overlap.in.w_clamp_raw == wc_in.w_clamp_raw &&
+            wc_overlap.in.cull2_raw == wc_in.cull2_raw);
+
+      struct {
+         struct agx_ppp_w_clamp_cull2_fields in;
+         struct agx_ppp_w_clamp_cull2_core out;
+      } wc_adj = {.in = wc_in};
+      CHECK(agx_ppp_w_clamp_cull2_core_pack(chip, &wc_adj.in, &wc_adj.out));
+      CHECK(wc_adj.out.length == wc_ref.length &&
+            !memcmp(wc_adj.out.bytes, wc_ref.bytes, wc_ref.length));
+
+      union {
+         uint8_t bytes[AGX_PPP_W_CLAMP_CULL2_CORE_LENGTH];
+         struct agx_ppp_w_clamp_cull2_fields out;
+      } wc_unpack;
+      memcpy(wc_unpack.bytes, wc_ref.bytes, wc_ref.length);
+      CHECK(agx_ppp_w_clamp_cull2_core_unpack(chip, wc_unpack.bytes,
+                                              wc_ref.length, &wc_unpack.out));
+      CHECK(wc_unpack.out.w_clamp_raw == wc_in.w_clamp_raw &&
+            wc_unpack.out.cull2_raw == wc_in.cull2_raw);
+   }
 }
 
 static void
@@ -630,6 +1148,7 @@ main(void)
       records(chip);
       bind_tail(chip);
       draws(chip);
+      hal200_aliasing_and_validation(chip);
 #ifdef HAL200_RECORDS_PRINT
       printed = true;
 #endif

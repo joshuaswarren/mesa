@@ -48,6 +48,7 @@ reset(struct agx_device *dev, uint64_t features, uint64_t debug)
    dev->params.features = features;
    dev->debug = debug;
    simple_mtx_init(&dev->vma_lock, mtx_plain);
+   simple_mtx_init(&dev->usc_vma_lock, mtx_plain);
    creates = sent_flags = 0;
    fail_errno = 0;
 }
@@ -83,6 +84,7 @@ main(void)
    async = true;
    id = agx_create_async_command_queue(&dev, DRM_ASAHI_PRIORITY_HIGH, &async);
    CHECK(id == UINT32_MAX && !async && errno == EPERM);
+   simple_mtx_destroy(&dev.usc_vma_lock);
    simple_mtx_destroy(&dev.vma_lock);
 
    /* AGX_DBG_1QUEUE, sync queue first (Vulkan): a later Gallium context
@@ -94,6 +96,7 @@ main(void)
    async = true;
    id = agx_create_async_command_queue(&dev, DRM_ASAHI_PRIORITY_MEDIUM, &async);
    CHECK(id == sync_id && creates == 1 && !async);
+   simple_mtx_destroy(&dev.usc_vma_lock);
    simple_mtx_destroy(&dev.vma_lock);
 
    /* AGX_DBG_1QUEUE, async queue first (Gallium): another async caller shares
@@ -110,6 +113,7 @@ main(void)
    errno = 0;
    id = agx_create_command_queue(&dev, DRM_ASAHI_PRIORITY_MEDIUM);
    CHECK(id == UINT32_MAX && errno == EINVAL && creates == 1);
+   simple_mtx_destroy(&dev.usc_vma_lock);
    simple_mtx_destroy(&dev.vma_lock);
 
    /* AGX_DBG_1QUEUE without the feature: the shared queue is synchronous for
@@ -119,6 +123,7 @@ main(void)
    id = agx_create_async_command_queue(&dev, DRM_ASAHI_PRIORITY_MEDIUM, &async);
    CHECK(id != UINT32_MAX && !async && sent_flags == 0);
    CHECK(agx_create_command_queue(&dev, DRM_ASAHI_PRIORITY_MEDIUM) == id);
+   simple_mtx_destroy(&dev.usc_vma_lock);
    simple_mtx_destroy(&dev.vma_lock);
 
    printf("async_queue: OK\n");

@@ -65,7 +65,8 @@ struct agx_hal200_draw_state {
    uint32_t conservative_depth;
    bool early_fragment_tests;
    bool fragment_writes_memory;
-   /* Driver policy: Gallium never sets thread-invariant resources. */
+   /* Thread-invariant spill and staging storage for a fragment constant
+    * program (shared by Borealis and Gallium). */
    bool fragment_ti_resources;
    uint32_t fragment_ti_spill_bytes;
    uint32_t fragment_ti_largest_ipr_bytes;
@@ -128,6 +129,8 @@ struct agx_hal200_draw_state_packed {
    /* The first raster state's fragment control, which the bind group
     * extends. */
    uint32_t raster_control;
+   /* The payload words of PRIMARY_FACE at AGX_HAL200_PRIMARY_FACE_OFFSET. */
+   uint32_t primary_face[6];
    /* The payload word of the CULL record at AGX_HAL200_CULL_OFFSET. */
    uint32_t cull;
    uint32_t varying_counts_32;
@@ -135,8 +138,9 @@ struct agx_hal200_draw_state_packed {
    uint8_t viewport_count;
 };
 
-/* Offset of the CULL record in the bind group. */
-#define AGX_HAL200_CULL_OFFSET 0x6c
+/* Offsets of standalone-updatable records in the bind group. */
+#define AGX_HAL200_PRIMARY_FACE_OFFSET 0x30
+#define AGX_HAL200_CULL_OFFSET         0x6c
 
 /* The viewport half of the state block: the scissor and depth-bias records,
  * the viewport record and raster_control, from scissor_enable, the depth

@@ -178,8 +178,10 @@ classify_scope(const struct hk_barrier_state *state, VkDependencyFlags flags,
       VK_ACCESS_2_HOST_WRITE_BIT;
    if ((src_access | dst_access) & ~known_access)
       reasons |= REASON(UNKNOWN);
-   if (src_access &
-       (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT))
+   const VkAccessFlags2 external_access =
+      VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+      VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+   if ((src_access | dst_access) & external_access)
       reasons |= REASON(COMPUTE_TRANSFER);
 
    /* Visibility also exposes writes made available by earlier dependencies.
@@ -239,11 +241,24 @@ classify_scope(const struct hk_barrier_state *state, VkDependencyFlags flags,
    return reasons;
 }
 
+static bool
+queue_family_transfers_ownership(uint32_t src_qf, uint32_t dst_qf)
+{
+   return src_qf != dst_qf || src_qf == VK_QUEUE_FAMILY_EXTERNAL ||
+          src_qf == VK_QUEUE_FAMILY_FOREIGN_EXT;
+}
+
 uint32_t
 hk_barrier_classify_ex(const VkDependencyInfo *info,
                        const struct hk_barrier_state *state,
                        bool *used_local_read)
 {
+   if (!info || !state) {
+      if (used_local_read)
+         *used_local_read = false;
+      return REASON(UNKNOWN);
+   }
+
    const VkDependencyFlags known_flags = VK_DEPENDENCY_BY_REGION_BIT |
                                          VK_DEPENDENCY_VIEW_LOCAL_BIT |
                                          VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT;
@@ -252,55 +267,79 @@ hk_barrier_classify_ex(const VkDependencyInfo *info,
                          : 0;
    bool any_local_read = false;
 
-   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
-      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      reasons |= classify_scope(
-         state, info->dependencyFlags, b->srcStageMask, b->srcAccessMask,
-         b->dstStageMask, b->dstAccessMask,
-         state->attachment_count || state->attachments_alias, false, false,
-         &any_local_read);
-      if (b->pNext)
-         reasons |= REASON(UNKNOWN);
-   }
-
-   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
-      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-      reasons |= classify_scope(
-         state, info->dependencyFlags, b->srcStageMask, b->srcAccessMask,
-         b->dstStageMask, b->dstAccessMask, state->attachments_alias, false,
-         true, &any_local_read);
-      if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
-         reasons |= REASON(OWNERSHIP);
-      if (b->pNext)
-         reasons |= REASON(UNKNOWN);
-   }
-
-   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
-      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-      bool attachment = state->attachments_alias;
-      bool ds_attachment =
-         (b->subresourceRange.aspectMask &
-          (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
-      for (uint32_t a = 0; a < state->attachment_count; ++a) {
-         if (b->image == state->attachments[a]) {
-            attachment = true;
-            if (a >= state->color_attachment_count)
-               ds_attachment = true;
-         }
+   if (info->memoryBarrierCount && !info->pMemoryBarriers) {
+      reasons |= REASON(UNKNOWN);
+   } else {
+      for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+         const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+         reasons |= classify_scope(
+            state, info->dependencyFlags, b->srcStageMask, b->srcAccessMask,
+            b->dstStageMask, b->dstAccessMask,
+            state->attachment_count || state->attachments_alias, false, false,
+            &any_local_read);
+         if (b->pNext)
+            reasons |= REASON(UNKNOWN);
       }
-      reasons |= classify_scope(state, info->dependencyFlags, b->srcStageMask,
-                                b->srcAccessMask, b->dstStageMask,
-                                b->dstAccessMask, attachment, ds_attachment,
-                                false, &any_local_read);
-      /* Equal layouts, including UNDEFINED, are not transitions (sync2).
-       * Keep all real transitions conservative; layout-specific data movement
-       * is handled by the existing render continuation path. */
-      if (b->oldLayout != b->newLayout)
-         reasons |= REASON(LAYOUT);
-      if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
-         reasons |= REASON(OWNERSHIP);
-      if (b->pNext)
-         reasons |= REASON(UNKNOWN);
+   }
+
+   if (info->bufferMemoryBarrierCount && !info->pBufferMemoryBarriers) {
+      reasons |= REASON(UNKNOWN);
+   } else {
+      for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+         const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+         reasons |= classify_scope(
+            state, info->dependencyFlags, b->srcStageMask, b->srcAccessMask,
+            b->dstStageMask, b->dstAccessMask, state->attachments_alias, false,
+            true, &any_local_read);
+         if (queue_family_transfers_ownership(b->srcQueueFamilyIndex,
+                                              b->dstQueueFamilyIndex))
+            reasons |= REASON(OWNERSHIP);
+         if (b->pNext)
+            reasons |= REASON(UNKNOWN);
+      }
+   }
+
+   if (info->imageMemoryBarrierCount && !info->pImageMemoryBarriers) {
+      reasons |= REASON(UNKNOWN);
+   } else {
+      for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+         const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+         bool attachment = state->attachments_alias;
+         bool ds_attachment =
+            (b->subresourceRange.aspectMask &
+             (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+         if (b->image == VK_NULL_HANDLE) {
+            reasons |= REASON(UNKNOWN);
+            attachment = true;
+            ds_attachment = true;
+         } else if (state->attachment_count && !state->attachments) {
+            reasons |= REASON(UNKNOWN);
+            attachment = true;
+            ds_attachment = true;
+         } else {
+            for (uint32_t a = 0; a < state->attachment_count; ++a) {
+               if (b->image == state->attachments[a]) {
+                  attachment = true;
+                  if (a >= state->color_attachment_count)
+                     ds_attachment = true;
+               }
+            }
+         }
+         reasons |= classify_scope(state, info->dependencyFlags, b->srcStageMask,
+                                   b->srcAccessMask, b->dstStageMask,
+                                   b->dstAccessMask, attachment, ds_attachment,
+                                   false, &any_local_read);
+         /* Equal layouts, including UNDEFINED, are not transitions (sync2).
+          * Keep all real transitions conservative; layout-specific data movement
+          * is handled by the existing render continuation path. */
+         if (b->oldLayout != b->newLayout)
+            reasons |= REASON(LAYOUT);
+         if (queue_family_transfers_ownership(b->srcQueueFamilyIndex,
+                                              b->dstQueueFamilyIndex))
+            reasons |= REASON(OWNERSHIP);
+         if (b->pNext)
+            reasons |= REASON(UNKNOWN);
+      }
    }
 
    if (used_local_read)
@@ -322,16 +361,23 @@ hk_barrier_split_reason_name(enum hk_barrier_split_reason reason)
       "ownership",
       "unknown",
    };
+   if ((unsigned)reason >= HK_BARRIER_SPLIT_COUNT)
+      return "unknown";
    return names[reason];
 }
 
 bool
 hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep)
 {
-   if (!dep || dep->pNext != NULL || dep->imageMemoryBarrierCount != 0)
+   if (!dep || dep->pNext != NULL || dep->dependencyFlags != 0 ||
+       dep->imageMemoryBarrierCount != 0)
       return false;
 
    if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0)
+      return false;
+
+   if ((dep->memoryBarrierCount && !dep->pMemoryBarriers) ||
+       (dep->bufferMemoryBarrierCount && !dep->pBufferMemoryBarriers))
       return false;
 
    const VkPipelineStageFlags2 required_stage =
@@ -359,6 +405,117 @@ hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep)
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
           b->srcStageMask != required_stage ||
           b->dstStageMask != required_stage ||
+          (b->srcAccessMask & ~allowed_access) != 0 ||
+          (b->dstAccessMask & ~allowed_access) != 0)
+         return false;
+   }
+
+   return true;
+}
+
+bool
+hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
+{
+   if (!dep || dep->pNext != NULL || dep->dependencyFlags != 0 ||
+       dep->imageMemoryBarrierCount != 0)
+      return false;
+
+   if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0)
+      return false;
+
+   if ((dep->memoryBarrierCount && !dep->pMemoryBarriers) ||
+       (dep->bufferMemoryBarrierCount && !dep->pBufferMemoryBarriers))
+      return false;
+
+   const VkPipelineStageFlags2 compute_stage =
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   /* Admitted alongside COMPUTE_SHADER_BIT when no graphics stream, transfer,
+    * or AS build is open (!gfx_open && !as_build && !cdm_stream_has_images &&
+    * !xfer_pending && !copy_pending && !imm_writes). Non-compute stages
+    * (graphics, ray tracing, AS build) cannot execute inside the open
+    * SSBO-only compute stream; any subsequent image/sampler/texel-buffer,
+    * indirect, transfer/meta, or ray-traversal dispatch triggers the deferred
+    * pending_ssbo_image_flush via hk_agx3_prepare_cdm_dispatch_ex(), and
+    * stream end flushes via hk_cdm_end_stream_flush() before any graphics or
+    * AS work runs. */
+   const VkPipelineStageFlags2 allowed_stages =
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+      VK_PIPELINE_STAGE_2_COPY_BIT |
+      VK_PIPELINE_STAGE_2_BLIT_BIT |
+      VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+      VK_PIPELINE_STAGE_2_CLEAR_BIT |
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+   /* Hardware-verified on chips with AGX_CAP_CDM_PURE_SSBO_WEAK (G17P, G16G
+    * including AGX_QUIRK_NATIVE_PREAMBLE, and 2-cluster G15S): same-VA compute
+    * SSBO writes/atomics are coherent with subsequent SSBO reads/atomics and
+    * UBO reads (both main-program and native CProg preamble loads via
+    * agx_dev_native_compute_preamble()) under the weak 0x60000160 CDM ordering
+    * record when no VA alias is live. Broad SHADER_READ/WRITE,
+    * SHADER_SAMPLED_READ,
+    * INDIRECT_COMMAND_READ, TRANSFER_READ/WRITE, graphics attachment/vertex/
+    * index, and AS_READ/WRITE accesses emitted by D3D12->Vulkan layers stay
+    * deferred until an actual image/sampler/texel-buffer, indirect, transfer,
+    * ray-traversal, or stream-end consumer runs. */
+   const VkAccessFlags2 allowed_access =
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+      VK_ACCESS_2_SHADER_READ_BIT |
+      VK_ACCESS_2_SHADER_WRITE_BIT |
+      VK_ACCESS_2_UNIFORM_READ_BIT |
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+      VK_ACCESS_2_INDEX_READ_BIT |
+      VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_TRANSFER_READ_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          !(b->srcStageMask & compute_stage) ||
+          !(b->dstStageMask & compute_stage) ||
+          (b->srcStageMask & ~allowed_stages) != 0 ||
+          (b->dstStageMask & ~allowed_stages) != 0 ||
+          (b->srcAccessMask & ~allowed_access) != 0 ||
+          (b->dstAccessMask & ~allowed_access) != 0)
+         return false;
+   }
+
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &dep->pBufferMemoryBarriers[i];
+      if (b->pNext != NULL ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+          b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+          !(b->srcStageMask & compute_stage) ||
+          !(b->dstStageMask & compute_stage) ||
+          (b->srcStageMask & ~allowed_stages) != 0 ||
+          (b->dstStageMask & ~allowed_stages) != 0 ||
           (b->srcAccessMask & ~allowed_access) != 0 ||
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;

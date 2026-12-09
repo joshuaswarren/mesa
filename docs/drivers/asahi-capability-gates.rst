@@ -92,7 +92,8 @@ G15G with a GPU is a G15G on 27.2 firmware.
        (``agx_dev_g15_spill_launch()``, ``agx_dev_native_compute_preamble()``).
        Compute only: fragment preambles and render constant programs stay on
        ``agx_chip_native_preamble()``.
-     - Kernel linux#3603, Vulkan mesa#1335. Gallium: open.
+     - Kernel linux#3603, Vulkan mesa#1335, Gallium mesa#1378 (compute)
+       and mesa#1929 (fragment preambles, CProg inputs).
    * - Colour compression in GL (private single-sample, single-level,
        single-layer 2D colour, 8 bytes per pixel or less)
      - Chip (``agx_chip_gen9_color_compression()``); see the note on firmware
@@ -112,6 +113,51 @@ Measured on a MacBook Air M3 (J615) on 27.2, with no regressions on G16G
 keep today's paths. If the legacy M3 runtime ever starts by default, the two
 chip-keyed rows need a firmware fact as well.
 
+Capability rows opened in December
+----------------------------------
+
+The per-chip rows in ``agx_chip_caps.h`` now give G15G, G15S and G16G the
+same set as G17P, each enabled after a hardware row on that chip:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Capability
+     - G15G (M3)
+     - G15S (M3 Pro)
+     - G16G (M4)
+   * - ``AGX_CAP_SPARSE_BINDING``, ``AGX_CAP_SPARSE_RESIDENCY_3D``
+     - mesa#1991
+     - mesa#1897
+     - mesa#1928
+   * - ``AGX_CAP_GEN9_2D_COMPRESSION``
+     - mesa#1995
+     - mesa#1885
+     - mesa#1882
+   * - ``AGX_CAP_GEN9_INTERCHANGE`` (compressed scanout)
+     - mesa#1994
+     - mesa#1872
+     - mesa#1592
+   * - ``AGX_CAP_VARYING_OUTPUT_128``
+     - mesa#1989
+     - mesa#1886
+     - mesa#1890
+   * - ``AGX_CAP_PBE_QUEUED_BUFFER_COPY``
+     - mesa#1985
+     - mesa#1981
+     - mesa#1977
+
+Also opened: hardware ray queries on G15 (kernel linux#3756 admits them and
+turns on render SCS for T8122; Mesa's GEN1 runtime is selected by
+``agx_chip_gen1_rt()`` plus the kernel feature bits, and mesa#1439 fixed the
+G15 triangle leaf layout), and GEN1 mesh shaders on G15 (mesa#1877, gated on
+the kernel's ``RENDER_MESH_OUTPUT``).
+
+G15C (M3 Max) keeps only ``AGX_CAPS_NATIVE`` and a 256-invocation mesh
+workgroup cap. That is not a hardware finding: the M3 Max GPU does not run
+on 27.2 firmware in ``main`` yet (linux#4168), so no row can be taken.
+Enable the G15S set on G15C with a J516c row once it does.
+
 Gates kept, with evidence
 -------------------------
 
@@ -121,13 +167,27 @@ Gates kept, with evidence
    * - Gate
      - Chips
      - Evidence
-   * - Sparse binding and residency on G16G
-     - Off on G16G
-     - Enabling it on an M4 Air with an older kernel fails 23
-       ``sparse_resources`` cases (aliased binding and SSBO data
-       mismatches). The SSTT flush record is a HAL200 record, so it is not
-       the blocker; the failure needs a current-kernel row and a look at the
-       g16 runtime's page-table invalidation.
+   * - ``sparseResidencyNonResidentStrict`` on G15G, G15S, G16G
+     - Off (mesa#1928)
+     - These chips back unbound sparse pages with writable fill pages, so a
+       write can be read back. G17P and M5 leave the writable alias unmapped
+       and rely on soft faults (``hk_sparse_buffer_unmapped()``). The g16
+       kernel runtime also advertises ``DRM_ASAHI_FEATURE_SOFT_FAULTS``, so
+       the G17P scheme may apply; see "Still to measure".
+   * - The G17P soft-fault sparse scheme on the g16 kernel runtime
+     - Off on G15G, G15S, G16G
+     - Not a hardware finding. With the scheme forced on for G16G (J713,
+       2026-12-09), the g16 kernel refuses every submission that touches
+       the unmapped writable alias (its span coverage check returns
+       ``ENOENT``), so the GPU never runs the work. The kernel would have to
+       accept unmapped spans when soft faults are on before the hardware
+       question can be asked.
+   * - Queued PBE buffer copies on a G17P with fewer than 8 GPU cores
+     - Off on the 5-core A18 Pro
+     - On the A18 Pro (J700) queued PBE copies serialize: -2.3% at depth 4,
+       -7.1% at depth 8 (mesa#1240). The 20-core M4 Pro gains +6.5% to
+       +8.5% at depth 8 and about +8% at depth 16, so the gate is the active
+       core count, not the chip (mesa#2169).
    * - ``few_primitives``, ``fragment_busy`` on M4 Pro firmware V25G83
      - Off on M4 Pro
      - Firmware hangs or loses memory with them set (see the kernel's g17
@@ -136,8 +196,8 @@ Gates kept, with evidence
      - Gen5 sampler only (M5, G18G)
      - Earlier samplers have no reduction mode.
    * - Strict sparse residency
-     - M5
-     - Needs soft faults, which only M5 has.
+     - G17P, M5
+     - Needs soft faults, which G17P and M5 advertise.
    * - Colour compression of 16-byte formats on G17P
      - Off
      - Tilebuffer spill corrupts them (15 CTS failures).
@@ -149,8 +209,11 @@ Still to measure
   unverified.
 * ``VK_NV_cooperative_matrix2`` on AGX3B: the lowering exists only for AGX3C
   (M5).
-* Gen9 2D (depth) compression on G16G: compute rows show no change, but the
-  depth and render rows need a current kernel (the measured J713 kernel loses
-  the device in those groups on both arms).
-* Hardware ray tracing on G15: the M3 kernel runtime has no ray-query
-  work-item state yet.
+* Strict sparse residency on G15G, G15S and G16G: check on hardware whether
+  an unmapped access on the g16 runtime reads zero and drops stores, as
+  ``DRM_ASAHI_FEATURE_SOFT_FAULTS`` implies. That first needs the kernel to
+  accept submissions whose spans are unmapped when soft faults are on (see
+  the kept gate above). If it does, the G17P path
+  (``agx_chip_g17p_or_m5()`` in ``hk_buffer.c``, ``hk_descriptor_set.c``,
+  ``hk_queue.c``, ``hk_shader.c``) can move to a soft-fault predicate.
+* G15C (M3 Max) capability rows, after linux#4168.

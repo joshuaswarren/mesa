@@ -347,7 +347,9 @@ remap_variant(nir_function *func, unsigned variant, const char *target)
 static bool
 target_supports_program(const char *target, const nir_function *func)
 {
-   if (!strcmp(func->name, "libagx_m5_decompress_rgba16f") ||
+   if (!strcmp(func->name, "libagx_ax03_decode_y") ||
+       !strcmp(func->name, "libagx_ax03_decode_uv") ||
+       !strcmp(func->name, "libagx_m5_decompress_rgba16f") ||
        !strcmp(func->name, "libagx_m5_count_task_invocations"))
       return !strcmp(target, "g17g");
    if (!strcmp(func->name, "libagx_agx3_decompress"))
@@ -436,16 +438,19 @@ target_supports_program(const char *target, const nir_function *func)
            * into the mesh dispatch record and the draw's execute word. */
           (!strcmp(target, "g17g") &&
            !strcmp(func->name, "libagx_m5_task_dispatch")) ||
-          /* G17P software task draws: one invocation of constant loads, a
-           * heap allocation and global stores into the task record. */
-          (!strcmp(target, "g17p") &&
-           !strcmp(func->name, "libagx_task_setup")) ||
+          /* GEN1 native AGX3 software task draws: one invocation of constant
+           * loads, a heap allocation and global stores into the task record. */
+          (target_is_native_agx3(target) &&
+           (!strcmp(func->name, "libagx_task_setup") ||
+            !strcmp(func->name, "libagx_g17p_patch_mesh_skip"))) ||
           (!strcmp(target, "g18g") &&
            (!strcmp(func->name, "libagx_g18_noop") ||
             !strcmp(func->name, "libagx_g18_indirect_launch"))) ||
           !strcmp(func->name, "libagx_draw_robust_index") ||
           !strcmp(func->name, "libagx_draw_robust_index_batch") ||
+          !strcmp(func->name, "libagx_draw_robust_index_jobs") ||
           !strcmp(func->name, "libagx_unroll_restart") ||
+          !strcmp(func->name, "libagx_unroll_restart_patches") ||
           !strcmp(func->name, "libagx_gs_setup_indirect") ||
           !strcmp(func->name, "libagx_prefix_sum_geom") ||
           /* Query batches use the same native pointer loads/global stores as
@@ -468,6 +473,8 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_setup_indirect_dispatch") ||
           !strcmp(func->name, "libagx_copy_timestamps") ||
           !strcmp(func->name, "libagx_increment_statistic") ||
+          /* One invocation of uniform loads, global loads and stores. */
+          !strcmp(func->name, "libagx_merge_occlusion") ||
           /* Software tessellation */
           !strcmp(func->name, "libagx_tess_setup_indirect") ||
           !strcmp(func->name, "libagx_tess_isoline") ||

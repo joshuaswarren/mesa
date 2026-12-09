@@ -21,9 +21,11 @@
 static nir_def *
 strip_mov(nir_def *def)
 {
-   while (def && nir_def_instr(def)->type == nir_instr_type_alu) {
+   while (def && def->num_components == 1 &&
+          nir_def_instr(def)->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
-      if (alu->op == nir_op_mov && alu->src[0].src.ssa->num_components == 1) {
+      if (alu->op == nir_op_mov && alu->src[0].src.ssa->num_components == 1 &&
+          alu->src[0].swizzle[0] == 0) {
          def = alu->src[0].src.ssa;
          continue;
       }
@@ -78,7 +80,7 @@ match_push_const_u32(nir_def *def, uint16_t *offset_out)
       def = alu->src[0].src.ssa;
    }
 
-   if (!def || def->bit_size != 32 ||
+   if (!def || def->bit_size != 32 || comp >= def->num_components ||
        nir_def_instr(def)->type != nir_instr_type_intrinsic)
       return false;
 
@@ -88,9 +90,16 @@ match_push_const_u32(nir_def *def, uint16_t *offset_out)
    if (!nir_src_is_const(intr->src[0]))
       return false;
 
-   uint64_t off = (uint64_t)nir_intrinsic_base(intr) +
-                  nir_src_as_uint(intr->src[0]) + (uint64_t)comp * 4u;
-   if ((off & 3u) != 0 || off + 4u > HK_MAX_PUSH_SIZE)
+   const int base = nir_intrinsic_base(intr);
+   if (base < 0)
+      return false;
+
+   uint64_t off = 0;
+   if (__builtin_add_overflow((uint64_t)base, nir_src_as_uint(intr->src[0]),
+                              &off) ||
+       __builtin_add_overflow(off, (uint64_t)comp * 4u, &off))
+      return false;
+   if ((off & 3u) != 0 || off > HK_MAX_PUSH_SIZE - 4u)
       return false;
 
    *offset_out = (uint16_t)off;
@@ -116,7 +125,9 @@ match_sysval_comp(nir_def *def, nir_intrinsic_op op, unsigned *comp_out)
       nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(def));
       if (alu->op == nir_op_mov) {
          nir_def *src = alu->src[0].src.ssa;
-         if (nir_def_instr(src)->type == nir_instr_type_intrinsic &&
+         if (src && src->bit_size == 32 &&
+             alu->src[0].swizzle[0] < src->num_components &&
+             nir_def_instr(src)->type == nir_instr_type_intrinsic &&
              nir_instr_as_intrinsic(nir_def_instr(src))->intrinsic == op) {
             *comp_out = alu->src[0].swizzle[0];
             return true;
@@ -131,7 +142,7 @@ match_sysval_alu_src(const nir_alu_src *asrc, nir_intrinsic_op op,
                      unsigned *comp_out)
 {
    nir_def *src = asrc->src.ssa;
-   if (!src || src->bit_size != 32)
+   if (!src || src->bit_size != 32 || asrc->swizzle[0] >= src->num_components)
       return false;
    if (nir_def_instr(src)->type == nir_instr_type_intrinsic &&
        nir_instr_as_intrinsic(nir_def_instr(src))->intrinsic == op) {
@@ -357,9 +368,11 @@ struct bool_term {
 };
 
 static bool
-collect_and_terms(nir_def *cond, bool negated, struct bool_term *out,
-                  unsigned *count, unsigned max_terms)
+collect_and_terms_depth(nir_def *cond, bool negated, struct bool_term *out,
+                        unsigned *count, unsigned max_terms, unsigned depth)
 {
+   if (depth > 32)
+      return false;
    cond = strip_mov(cond);
    if (!cond || cond->bit_size != 1 || cond->num_components != 1)
       return false;
@@ -367,20 +380,20 @@ collect_and_terms(nir_def *cond, bool negated, struct bool_term *out,
    if (nir_def_instr(cond)->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
       if (alu->op == nir_op_inot)
-         return collect_and_terms(alu->src[0].src.ssa, !negated, out, count,
-                                  max_terms);
+         return collect_and_terms_depth(alu->src[0].src.ssa, !negated, out,
+                                        count, max_terms, depth + 1);
 
       if (!negated && alu->op == nir_op_iand) {
-         return collect_and_terms(alu->src[0].src.ssa, false, out, count,
-                                  max_terms) &&
-                collect_and_terms(alu->src[1].src.ssa, false, out, count,
-                                  max_terms);
+         return collect_and_terms_depth(alu->src[0].src.ssa, false, out, count,
+                                        max_terms, depth + 1) &&
+                collect_and_terms_depth(alu->src[1].src.ssa, false, out, count,
+                                        max_terms, depth + 1);
       }
       if (negated && alu->op == nir_op_ior) {
-         return collect_and_terms(alu->src[0].src.ssa, true, out, count,
-                                  max_terms) &&
-                collect_and_terms(alu->src[1].src.ssa, true, out, count,
-                                  max_terms);
+         return collect_and_terms_depth(alu->src[0].src.ssa, true, out, count,
+                                        max_terms, depth + 1) &&
+                collect_and_terms_depth(alu->src[1].src.ssa, true, out, count,
+                                        max_terms, depth + 1);
       }
       if (alu->op == nir_op_bcsel) {
          nir_def *c = alu->src[0].src.ssa;
@@ -388,18 +401,26 @@ collect_and_terms(nir_def *cond, bool negated, struct bool_term *out,
          nir_def *e = alu->src[2].src.ssa;
          if (!negated) {
             if (is_const_bool(e, false))
-               return collect_and_terms(c, false, out, count, max_terms) &&
-                      collect_and_terms(t, false, out, count, max_terms);
+               return collect_and_terms_depth(c, false, out, count, max_terms,
+                                              depth + 1) &&
+                      collect_and_terms_depth(t, false, out, count, max_terms,
+                                              depth + 1);
             if (is_const_bool(t, false))
-               return collect_and_terms(c, true, out, count, max_terms) &&
-                      collect_and_terms(e, false, out, count, max_terms);
+               return collect_and_terms_depth(c, true, out, count, max_terms,
+                                              depth + 1) &&
+                      collect_and_terms_depth(e, false, out, count, max_terms,
+                                              depth + 1);
          } else {
             if (is_const_bool(t, true))
-               return collect_and_terms(c, true, out, count, max_terms) &&
-                      collect_and_terms(e, true, out, count, max_terms);
+               return collect_and_terms_depth(c, true, out, count, max_terms,
+                                              depth + 1) &&
+                      collect_and_terms_depth(e, true, out, count, max_terms,
+                                              depth + 1);
             if (is_const_bool(e, true))
-               return collect_and_terms(c, false, out, count, max_terms) &&
-                      collect_and_terms(t, true, out, count, max_terms);
+               return collect_and_terms_depth(c, false, out, count, max_terms,
+                                              depth + 1) &&
+                      collect_and_terms_depth(t, true, out, count, max_terms,
+                                              depth + 1);
          }
       }
    }
@@ -408,6 +429,13 @@ collect_and_terms(nir_def *cond, bool negated, struct bool_term *out,
       return false;
    out[(*count)++] = (struct bool_term){.def = cond, .negated = negated};
    return true;
+}
+
+static bool
+collect_and_terms(nir_def *cond, bool negated, struct bool_term *out,
+                  unsigned *count, unsigned max_terms)
+{
+   return collect_and_terms_depth(cond, negated, out, count, max_terms, 0);
 }
 
 /* Normalize a signed/unsigned integer comparison term to either:
@@ -419,31 +447,29 @@ decompose_cmp_term(struct bool_term t, nir_def **lhs_out, nir_def **rhs_out,
    if (nir_def_instr(t.def)->type != nir_instr_type_alu)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(t.def));
-   nir_def *a = alu->src[0].src.ssa;
-   nir_def *b = alu->src[1].src.ssa;
 
    switch (alu->op) {
    case nir_op_ilt:
-      *lhs_out = a;
-      *rhs_out = b;
+      *lhs_out = alu->src[0].src.ssa;
+      *rhs_out = alu->src[1].src.ssa;
       *is_lt_out = !t.negated;
       *is_unsigned_out = false;
       return true;
    case nir_op_ige:
-      *lhs_out = a;
-      *rhs_out = b;
+      *lhs_out = alu->src[0].src.ssa;
+      *rhs_out = alu->src[1].src.ssa;
       *is_lt_out = t.negated;
       *is_unsigned_out = false;
       return true;
    case nir_op_ult:
-      *lhs_out = a;
-      *rhs_out = b;
+      *lhs_out = alu->src[0].src.ssa;
+      *rhs_out = alu->src[1].src.ssa;
       *is_lt_out = !t.negated;
       *is_unsigned_out = true;
       return true;
    case nir_op_uge:
-      *lhs_out = a;
-      *rhs_out = b;
+      *lhs_out = alu->src[0].src.ssa;
+      *rhs_out = alu->src[1].src.ssa;
       *is_lt_out = t.negated;
       *is_unsigned_out = true;
       return true;
@@ -528,21 +554,24 @@ match_ssbo_deref_access(nir_deref_instr *deref, unsigned expected_bits,
    while (cur) {
       if (cur->deref_type == nir_deref_type_struct) {
          nir_deref_instr *parent = nir_deref_instr_parent(cur);
-         if (!parent || !glsl_type_is_struct_or_ifc(parent->type))
+         if (!parent || !glsl_type_is_struct_or_ifc(parent->type) ||
+             cur->strct.index >= glsl_get_length(parent->type))
             return false;
          if (glsl_get_struct_field_offset(parent->type, cur->strct.index) != 0)
             return false;
          cur = parent;
       } else if (cur->deref_type == nir_deref_type_cast) {
-         if (nir_def_instr(cur->parent.ssa)->type == nir_instr_type_deref) {
+         nir_def *src = cur->parent.ssa;
+         if (!src)
+            return false;
+         if (nir_def_instr(src)->type == nir_instr_type_deref) {
             cur = nir_src_as_deref(cur->parent);
             continue;
          }
          if (cur->cast.ptr_stride != 0 &&
              cur->cast.ptr_stride != expected_bits / 8u)
             return false;
-         nir_def *src = cur->parent.ssa;
-         if (!src || nir_def_instr(src)->type != nir_instr_type_intrinsic)
+         if (nir_def_instr(src)->type != nir_instr_type_intrinsic)
             return false;
          nir_intrinsic_instr *lvd = nir_instr_as_intrinsic(nir_def_instr(src));
          if (lvd->intrinsic != nir_intrinsic_load_vulkan_descriptor)
@@ -589,6 +618,7 @@ match_ssbo_deref_vec_access(nir_deref_instr *deref, unsigned comps,
       if (p && p->deref_type == nir_deref_type_struct) {
          nir_deref_instr *sp = nir_deref_instr_parent(p);
          if (!sp || !glsl_type_is_struct_or_ifc(sp->type) ||
+             p->strct.index >= glsl_get_length(sp->type) ||
              glsl_get_struct_field_offset(sp->type, p->strct.index) != 0)
             return false;
          deref = sp;
@@ -637,20 +667,23 @@ match_ssbo_deref_vec_access(nir_deref_instr *deref, unsigned comps,
    while (cur) {
       if (cur->deref_type == nir_deref_type_struct) {
          nir_deref_instr *parent = nir_deref_instr_parent(cur);
-         if (!parent || !glsl_type_is_struct_or_ifc(parent->type))
+         if (!parent || !glsl_type_is_struct_or_ifc(parent->type) ||
+             cur->strct.index >= glsl_get_length(parent->type))
             return false;
          if (glsl_get_struct_field_offset(parent->type, cur->strct.index) != 0)
             return false;
          cur = parent;
       } else if (cur->deref_type == nir_deref_type_cast) {
-         if (nir_def_instr(cur->parent.ssa)->type == nir_instr_type_deref) {
+         nir_def *src = cur->parent.ssa;
+         if (!src)
+            return false;
+         if (nir_def_instr(src)->type == nir_instr_type_deref) {
             cur = nir_src_as_deref(cur->parent);
             continue;
          }
          if (cur->cast.ptr_stride != 0 && cur->cast.ptr_stride != arr_stride)
             return false;
-         nir_def *src = cur->parent.ssa;
-         if (!src || nir_def_instr(src)->type != nir_instr_type_intrinsic)
+         if (nir_def_instr(src)->type != nir_instr_type_intrinsic)
             return false;
          nir_intrinsic_instr *lvd = nir_instr_as_intrinsic(nir_def_instr(src));
          if (lvd->intrinsic != nir_intrinsic_load_vulkan_descriptor)
@@ -693,7 +726,8 @@ match_ssbo_i32_pair_store_deref(nir_deref_instr *deref, uint32_t *set_out,
    /* Form B1: `deref_struct(field 0/1, offset 0/4)` -> `deref_array(idx)` (stride 8). */
    if (deref->deref_type == nir_deref_type_struct) {
       nir_deref_instr *parent = nir_deref_instr_parent(deref);
-      if (!parent || !glsl_type_is_struct_or_ifc(parent->type))
+      if (!parent || !glsl_type_is_struct_or_ifc(parent->type) ||
+          deref->strct.index >= glsl_get_length(parent->type))
          return false;
       int off = glsl_get_struct_field_offset(parent->type, deref->strct.index);
       if (off != 0 && off != 4)
@@ -712,16 +746,19 @@ match_ssbo_i32_pair_store_deref(nir_deref_instr *deref, uint32_t *set_out,
          if (cur->deref_type == nir_deref_type_struct) {
             nir_deref_instr *p = nir_deref_instr_parent(cur);
             if (!p || !glsl_type_is_struct_or_ifc(p->type) ||
+                cur->strct.index >= glsl_get_length(p->type) ||
                 glsl_get_struct_field_offset(p->type, cur->strct.index) != 0)
                return false;
             cur = p;
          } else if (cur->deref_type == nir_deref_type_cast) {
-            if (nir_def_instr(cur->parent.ssa)->type == nir_instr_type_deref) {
+            nir_def *src = cur->parent.ssa;
+            if (!src)
+               return false;
+            if (nir_def_instr(src)->type == nir_instr_type_deref) {
                cur = nir_src_as_deref(cur->parent);
                continue;
             }
-            nir_def *src = cur->parent.ssa;
-            if (!src || nir_def_instr(src)->type != nir_instr_type_intrinsic)
+            if (nir_def_instr(src)->type != nir_instr_type_intrinsic)
                return false;
             nir_intrinsic_instr *lvd =
                nir_instr_as_intrinsic(nir_def_instr(src));
@@ -813,18 +850,21 @@ match_ssbo_u32_zero_deref(nir_deref_instr *deref, uint32_t *set_out,
    while (cur) {
       if (cur->deref_type == nir_deref_type_struct) {
          nir_deref_instr *parent = nir_deref_instr_parent(cur);
-         if (!parent || !glsl_type_is_struct_or_ifc(parent->type))
+         if (!parent || !glsl_type_is_struct_or_ifc(parent->type) ||
+             cur->strct.index >= glsl_get_length(parent->type))
             return false;
          if (glsl_get_struct_field_offset(parent->type, cur->strct.index) != 0)
             return false;
          cur = parent;
       } else if (cur->deref_type == nir_deref_type_cast) {
-         if (nir_def_instr(cur->parent.ssa)->type == nir_instr_type_deref) {
+         nir_def *src = cur->parent.ssa;
+         if (!src)
+            return false;
+         if (nir_def_instr(src)->type == nir_instr_type_deref) {
             cur = nir_src_as_deref(cur->parent);
             continue;
          }
-         nir_def *src = cur->parent.ssa;
-         if (!src || nir_def_instr(src)->type != nir_instr_type_intrinsic)
+         if (nir_def_instr(src)->type != nir_instr_type_intrinsic)
             return false;
          nir_intrinsic_instr *lvd = nir_instr_as_intrinsic(nir_def_instr(src));
          if (lvd->intrinsic != nir_intrinsic_load_vulkan_descriptor)
@@ -927,6 +967,8 @@ static bool
 hoist_matcher_invariants(nir_shader *s)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   if (!impl)
+      return false;
    nir_block *start = nir_start_block(impl);
    bool progress = false;
 
@@ -958,7 +1000,7 @@ hoist_matcher_invariants(nir_shader *s)
          }
          if (hoist) {
             nir_instr_remove(instr);
-            nir_instr_insert_after_block(start, instr);
+            nir_instr_insert(nir_after_block_before_jump(start), instr);
             progress = true;
          }
       }
@@ -2635,12 +2677,10 @@ match_stereo_sad_u8(nir_shader *s, uint32_t set_layout_count,
       return false;
 
    bool outer_is_y = false;
-   nir_def *y0 = NULL, *y1 = NULL;
    uint16_t ws_pc_y0 = 0, ws_pc_y1 = 0;
    if (match_clamped_window_bound(wo_iv_init, y, h_pc, false, wg, &ws_pc_y0) &&
        ws_pc_y0 == ws_pc_x0) {
       outer_is_y = true;
-      y0 = wo_iv_init;
    } else if (strip_mov(wo_iv_init) == strip_mov(x0)) {
       outer_is_y = false;
    } else {
@@ -2669,7 +2709,6 @@ match_stereo_sad_u8(nir_shader *s, uint32_t set_layout_count,
          if (!match_clamped_window_bound(wo_hi, y, h_pc, true, wg, &ws_pc_y1) ||
              ws_pc_y1 != ws_pc_x0)
             return false;
-         y1 = wo_hi;
       } else {
          if (strip_mov(wo_hi) != strip_mov(x1))
             return false;
@@ -2717,7 +2756,6 @@ match_stereo_sad_u8(nir_shader *s, uint32_t set_layout_count,
       if (!match_clamped_window_bound(wi_iv_init, y, h_pc, false, wg, &ws_pc_y0) ||
           ws_pc_y0 != ws_pc_x0)
          return false;
-      y0 = wi_iv_init;
    }
 
    nir_if *wi_break = NULL;
@@ -2744,7 +2782,6 @@ match_stereo_sad_u8(nir_shader *s, uint32_t set_layout_count,
          if (!match_clamped_window_bound(wi_hi, y, h_pc, true, wg, &ws_pc_y1) ||
              ws_pc_y1 != ws_pc_x0)
             return false;
-         y1 = wi_hi;
       }
       if (!match_inclusive_range_loop_break(win_inner, &wi_iv->def, wi_hi, wg,
                                             &wi_break, &wi_body))
@@ -5970,6 +6007,8 @@ match_fast9_u8(nir_shader *s, uint32_t set_layout_count,
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (intr->intrinsic == nir_intrinsic_deref_atomic) {
          if (cnt_atomic ||
+             (nir_intrinsic_access(intr) &
+              (ACCESS_VOLATILE | ACCESS_NON_TEMPORAL)) ||
              nir_intrinsic_atomic_op(intr) != nir_atomic_op_iadd ||
              !is_const_i32(intr->src[1].ssa, 1) ||
              !match_ssbo_u32_zero_deref(nir_src_as_deref(intr->src[0]),
@@ -6153,7 +6192,7 @@ hk_nir_match_2d_stencil(const nir_shader *orig_nir, uint32_t set_layout_count,
                         struct vk_descriptor_set_layout *const *set_layouts,
                         struct hk_2d_stencil_plan *plan_out)
 {
-   if (!orig_nir || orig_nir->info.stage != MESA_SHADER_COMPUTE ||
+   if (!orig_nir || !plan_out || orig_nir->info.stage != MESA_SHADER_COMPUTE ||
        orig_nir->info.internal || orig_nir->info.shared_size != 0 ||
        orig_nir->info.workgroup_size_variable ||
        orig_nir->info.workgroup_size[0] == 0 ||
@@ -6171,6 +6210,12 @@ hk_nir_match_2d_stencil(const nir_shader *orig_nir, uint32_t set_layout_count,
    }
 
    if (!exec_list_is_singular(&orig_nir->functions))
+      return false;
+
+   const nir_function *entry_fn =
+      exec_node_data(const nir_function,
+                     exec_list_get_head_const(&orig_nir->functions), node);
+   if (!entry_fn->is_entrypoint || !entry_fn->impl)
       return false;
 
    /* Quick SSBO count pre-filter before cloning. */
@@ -6237,7 +6282,7 @@ hk_nir_match_2d_stencil(const nir_shader *orig_nir, uint32_t set_layout_count,
             continue;
          }
          sb.cursor = nir_after_instr(instr);
-         nir_def *ch[4] = {NULL};
+         nir_def *ch[NIR_MAX_VEC_COMPONENTS] = {NULL};
          nir_foreach_use_safe(use, &intr->def) {
             if (nir_src_is_if(use))
                continue;
@@ -6250,8 +6295,11 @@ hk_nir_match_2d_stencil(const nir_shader *orig_nir, uint32_t set_layout_count,
             nir_alu_src *asrc = container_of(use, nir_alu_src, src);
             if (alu->def.num_components != 1)
                continue;
+            unsigned src_idx = (unsigned)(asrc - alu->src);
+            if (nir_ssa_alu_instr_src_components(alu, src_idx) != 1)
+               continue;
             unsigned c = asrc->swizzle[0];
-            if (c >= intr->def.num_components)
+            if (c >= intr->def.num_components || c >= ARRAY_SIZE(ch))
                continue;
             if (!ch[c])
                ch[c] = nir_channel(&sb, &intr->def, c);
@@ -8030,6 +8078,9 @@ hk_nir_build_tiled_2d_stencil(void *mem_ctx, const nir_shader *orig_nir,
                               const struct hk_2d_stencil_plan *plan,
                               nir_address_format ssbo_addr_format)
 {
+   if (!orig_nir || !plan)
+      return NULL;
+
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, orig_nir->options, "%s_tiled_2d",
       orig_nir->info.name ? orig_nir->info.name : "stencil_2d");
@@ -8495,7 +8546,7 @@ hk_nir_build_sobel_nms(void *mem_ctx, const nir_shader *orig_nir,
                        const struct hk_2d_stencil_plan *plan,
                        nir_address_format ssbo_addr_format)
 {
-   if (!hk_2d_stencil_sobel_nms_supported(plan))
+   if (!orig_nir || !hk_2d_stencil_sobel_nms_supported(plan))
       return NULL;
 
    nir_builder b = nir_builder_init_simple_shader(
@@ -8541,16 +8592,21 @@ resolve_ssbo_binding(const struct hk_descriptor_state *desc,
       const struct hk_descriptor_set *ds = desc->sets[b->set];
       if (!ds || !ds->layout || !ds->mapped_ptr)
          return false;
+      if (ds->layout->vk.flags &
+          (VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT))
+         return false;
       if (b->binding >= ds->layout->binding_count)
          return false;
       const struct hk_descriptor_set_binding_layout *bl =
          &ds->layout->binding[b->binding];
       if (bl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
-          bl->offset != b->descriptor_offset_B)
+          bl->array_size != 1 || bl->offset != b->descriptor_offset_B)
          return false;
       if (bl->flags &
           (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
-           VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT))
+           VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+           VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT))
          return false;
       if ((uint64_t)b->descriptor_offset_B + sizeof(*addr_out) > ds->size)
          return false;
@@ -8596,7 +8652,7 @@ hk_2d_stencil_validate_dispatch_core(
    uint32_t base_z, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z,
    uint32_t *out_groups_x, uint32_t *out_groups_y)
 {
-   if (!alias_free || !desc || !plan)
+   if (!alias_free || !desc || !plan || !out_groups_x || !out_groups_y)
       return false;
 
    if (base_x != 0 || base_y != 0 || base_z != 0)

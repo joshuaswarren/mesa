@@ -68,9 +68,11 @@ struct hk_queue;
  * order. Anything else marks it foreign until it is destroyed: a host
  * signal, a signal from another queue or from a submission whose ordinals do
  * not cover it, a value at or below an earlier one, a failed submission, a
- * reset, a move, a payload copy, an import, an export, and the destruction
- * of its queue. A timeline whose entry the table evicted, or that was
- * initialized while the tracker was off, has no entry and is never lowered.
+ * reset, a move, a payload copy, an import, an export, the destruction of
+ * its queue, and a signal whose reservation (hk_gpu_waits_begin_submit())
+ * was evicted before its submission ended. A timeline whose entry the table
+ * evicted, or that was initialized while the tracker was off, has no entry
+ * and is never lowered.
  * Waits never consume a timeline record. CPU waits are unchanged.
  */
 
@@ -141,12 +143,32 @@ struct hk_sync_done_tag {
    struct hk_sync_done_entry hist[HK_SYNC_DONE_HIST];
 };
 
+/* A signal of a submission between hk_gpu_waits_begin_submit() and
+ * hk_gpu_waits_end_submit(). Records and observers ignore it. */
+struct hk_gpu_wait_reservation {
+   /* Holds the payload now: the signal, or the temporary it moved to. NULL
+    * when the slot is free. Only ever compared, never dereferenced. */
+   const struct vk_sync *sync;
+   /* The submission's signal, which end looks the reservation up by. */
+   const struct vk_sync *signal;
+   uint64_t token;
+   /* The signal's type and flags at begin, while the submission still
+    * holds it: end must not read the vk_sync, which the application can
+    * destroy once the payload is installed. */
+   bool wrapped;
+   enum vk_sync_flags flags;
+};
+
+#define HK_GPU_WAIT_RESERVATIONS 64
+
 struct hk_gpu_waits {
    bool enabled;
    bool done_enabled;
    simple_mtx_t lock;
    unsigned next;
    unsigned done_next;
+   unsigned reserve_next;
+   uint64_t reserve_token;
    uint64_t done_seq;
    const struct hk_queue *done_timeline_queue;
    bool done_timeline_multi_queue_seen;
@@ -156,6 +178,7 @@ struct hk_gpu_waits {
    struct hk_sync_done_tag done_tags[HK_SYNC_DONE_TAGS];
    uint64_t timeline_clock;
    struct hk_gpu_wait_timeline timelines[HK_GPU_WAIT_TIMELINES];
+   struct hk_gpu_wait_reservation reserved[HK_GPU_WAIT_RESERVATIONS];
 };
 
 /* Wrap a drm_syncobj sync type's payload-changing operations. The finish
@@ -188,26 +211,51 @@ void hk_gpu_waits_forget_destroyed(struct hk_device *dev,
                                    struct vk_sync *permanent,
                                    struct vk_sync *temporary);
 
-/* A wait of a submission to queue. Binary: if queue signalled it last, raise
- * floor to that submission's ordinals and return true; the wait then needs
- * no input sync. Any record of the sync is consumed. Timeline: if a record
- * of queue's current generation has a value >= wait_value, raise floor to
- * the ordinals of the smallest such and return true; nothing is consumed.
- * queue may be NULL. */
+/* A wait of a submission to queue. Binary: consume the records; no input
+ * sync is needed when the producer's completion has been observed, or when
+ * the waiting queue can express the dependency by raising floor to its own
+ * ordinals. Timeline: if a record of queue's current generation has a value
+ * >= wait_value, raise floor to the ordinals of the smallest such and return
+ * true; nothing is consumed. Pass NULL for queue and floor when only the
+ * completion proof is usable. */
 bool hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
                        const struct vk_sync *sync, uint64_t wait_value,
                        uint64_t floor[HK_SYNC_NUM_SQ]);
 
-/* Hold the tracker lock across fence installation and publication of its
- * tags. This also orders observation, reset, export and destruction with
- * the publication. A zero queue_point records timeline provenance only. */
-void hk_gpu_waits_begin_submit(struct hk_device *dev, uint32_t signal_count);
+/* Around a submission that installs signal payloads: begin drops the
+ * records of its binary signals before the payloads can change and reserves
+ * each signal; end publishes the new records once they are installed (or
+ * forgets them on failure). Each takes the tracker lock briefly; the lock is
+ * not held across the installation, so submissions to other queues and host
+ * waits do not wait for the kernel. Until end, a wait that completes on a
+ * new binary payload finds no record and credits nothing. Timeline records
+ * are kept: a timeline reaches a value only after every earlier point, so a
+ * wait credits only points it has passed. A zero queue_point records
+ * timeline provenance only.
+ *
+ * Without the lock across the installation, ends can run out of payload
+ * order (threaded submit: a later submission on another queue waits on the
+ * new payload, signals the semaphore again and ends first), and the
+ * application can destroy a signalled fence before end. So end publishes a
+ * signal's records only while its reservation is current, and then reads
+ * only what begin saved. Every other change of the payload drops the
+ * reservation, like the records: init, signal, reset, imports, exports,
+ * copies, destruction, a wait taking it, and a later begin of a binary
+ * signal. A move carries it to the destination with the records. begin
+ * returns the submission's token for end; 0 when nothing is tracked.
+ *
+ * The timeline entries (above) keep their value order: one queue's
+ * submissions begin and end in submission order, and a signal from a second
+ * queue makes the timeline foreign whichever submission ends first. */
+uint64_t hk_gpu_waits_begin_submit(struct hk_device *dev,
+                                   uint32_t signal_count,
+                                   const struct vk_sync_signal *signals);
 void hk_gpu_waits_forget_submit_signals(struct hk_device *dev,
                                        uint32_t signal_count,
                                        const struct vk_sync_signal *signals);
 /* ordered: HK_GPU_WAITS_ORDERED_* for the signals queue's ordinals cover. */
 void hk_gpu_waits_end_submit(struct hk_device *dev, struct hk_queue *queue,
-                             uint32_t signal_count,
+                             uint64_t token, uint32_t signal_count,
                              const struct vk_sync_signal *signals,
                              VkResult result, unsigned ordered,
                              uint64_t queue_point);

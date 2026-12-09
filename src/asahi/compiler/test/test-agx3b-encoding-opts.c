@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* NIR lowerings that depend on the instruction set follow the AGX3B encoding,
- * not the G17P part: M3 (G15) and M4 (G16G) compile a 64-bit division with the
- * normalized loop (agx_nir_lower_divmod64) and relax fp32 min/max flushes the
- * way the A18 Pro does, while AGX2 keeps the unrolled division. */
+/* Encoding-independent NIR lowerings run consistently across AGX2 and AGX3B:
+ * G13G, M3 (G15), M4 (G16G), and A18 Pro (G17P) compile a 64-bit division with
+ * the normalized loop (agx_nir_lower_divmod64) and relax fp32 min/max flushes
+ * unless DenormFlushToZero(32) is set. */
 
 #include "agx_compile.h"
 #include "nir_builder.h"
@@ -71,7 +71,7 @@ udiv64(enum agx_isa_encoding encoding, enum agx_chip chip)
 }
 
 static unsigned
-fmin32(enum agx_chip chip, bool ftz)
+fmin32(enum agx_isa_encoding encoding, enum agx_chip chip, bool ftz)
 {
    nir_builder b = compute_shader("fp32 min of loaded values");
    if (ftz) {
@@ -84,7 +84,7 @@ fmin32(enum agx_chip chip, bool ftz)
    nir_def *y =
       nir_load_global(&b, 1, 32, nir_iadd_imm(&b, input, 4), .align_mul = 4);
    nir_store_global(&b, nir_fmin(&b, x, y), output, .align_mul = 4);
-   return compile(b.shader, AGX_ISA_ENCODING_AGX3B, chip);
+   return compile(b.shader, encoding, chip);
 }
 
 int
@@ -103,20 +103,30 @@ main(void)
    CHECK(g16g <= g17p + g17p / 8 && g15g <= g17p + g17p / 8,
          "AGX3B parts lower the division differently: G17P %u, G16G %u, G15G %u",
          g17p, g16g, g15g);
-   /* Negative control: AGX2 keeps nir_lower_int64's unrolled division. */
-   CHECK(agx2 > 2 * g17p, "AGX2 division unexpectedly small: %u vs G17P %u",
-         agx2, g17p);
+   /* AGX2 also uses the normalized loop instead of the 64-step unroll. */
+   CHECK(agx2 <= g17p + g17p / 2,
+         "AGX2 division unexpectedly large: %u vs G17P %u", agx2, g17p);
 
    /* Without a flush-to-zero execution mode a min/max result may stay
     * denormal; with one, the flush stays. */
-   const unsigned relaxed = fmin32(AGX_CHIP_G16G, false);
-   const unsigned flushed = fmin32(AGX_CHIP_G16G, true);
+   const unsigned relaxed = fmin32(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false);
+   const unsigned flushed = fmin32(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, true);
    CHECK(relaxed && flushed, "fmin did not compile: %u %u", relaxed, flushed);
    CHECK(flushed > relaxed,
          "G16G fmin flush not relaxed (%u) or not kept under FTZ (%u)", relaxed,
          flushed);
-   CHECK(fmin32(AGX_CHIP_G17P, false) == relaxed,
+   CHECK(fmin32(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false) == relaxed,
          "G17P and G16G relax the fmin flush differently");
+
+   const unsigned agx2_relaxed =
+      fmin32(AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false);
+   const unsigned agx2_flushed =
+      fmin32(AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, true);
+   CHECK(agx2_relaxed && agx2_flushed, "AGX2 fmin did not compile: %u %u",
+         agx2_relaxed, agx2_flushed);
+   CHECK(agx2_flushed > agx2_relaxed,
+         "AGX2 fmin flush not relaxed (%u) or not kept under FTZ (%u)",
+         agx2_relaxed, agx2_flushed);
 
    printf("RESULT G17P=%u G16G=%u G15G=%u AGX2=%u fmin relaxed=%u ftz=%u "
           "failures=%u\n",

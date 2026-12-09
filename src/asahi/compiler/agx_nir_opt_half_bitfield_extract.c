@@ -73,11 +73,11 @@ all_uses_fold_u16_zext(const nir_def *def)
          if (alu->def.bit_size != 32)
             return false;
          unsigned idx = (use == &alu->src[0].src) ? 0 : 1;
-         nir_src *other = &alu->src[1 - idx].src;
+         nir_alu_src *other = &alu->src[1 - idx];
          /* Small immediate addends (<= 255) are folded into iadd imm forms
           * which agx_lower_agx3_widening_int widens; larger constants become
           * 32-bit registers and keep the native widening register add. */
-         if (nir_src_is_const(*other) && nir_src_as_uint(*other) <= 255)
+         if (nir_src_is_const(other->src) && nir_alu_src_as_uint(*other) <= 255)
             return false;
          break;
       }
@@ -93,7 +93,7 @@ all_uses_fold_u16_zext(const nir_def *def)
          if (use != &alu->src[0].src && use != &alu->src[1].src)
             return false;
          if (!nir_src_is_const(alu->src[3].src) ||
-             nir_src_as_uint(alu->src[3].src) != 0)
+             nir_alu_src_as_uint(alu->src[3]) != 0)
             return false;
          break;
 

@@ -60,15 +60,15 @@ agx3_build_m5_container_lead(void *image, size_t capacity, unsigned clusters)
    };
    uint8_t *bytes = image;
    memset(bytes, 0, size);
-   bytes[0] = size;
-   bytes[1] = size >> 8;
+   for (unsigned i = 0; i < sizeof(uint32_t); ++i)
+      bytes[i] = (uint8_t)(size >> (8 * i));
    for (size_t i = 0x40; i < size; i += 2)
       bytes[i] = 0x06;
    /* One helper table per cluster for each of the two stage groups, from
     * the first group's offset (agx3_m5_container_group_offset()). */
    const uint32_t first = agx3_m5_container_group_offset(clusters, false);
    for (unsigned table = 0; table < 2 * clusters; ++table) {
-      uint8_t *base = bytes + first + table * 0x100;
+      uint8_t *base = bytes + first + (size_t)table * 0x100u;
       for (unsigned i = 0; i < sizeof(helpers) / sizeof(helpers[0]); ++i) {
          uint8_t *record = base + i * 16;
          memset(record, 0, 10);
@@ -101,18 +101,35 @@ agx3_build_code_block(void *image, size_t capacity, const void *main,
        capacity < block_size)
       return false;
 
+   _Static_assert(AGX3_CODE_BLOCK_HEADER_SIZE >= sizeof(uint32_t),
+                  "CODE block header must hold 32-bit size word");
+   _Static_assert(AGX3_CODE_BLOCK_HEADER_SIZE +
+                     AGX3_CONTAINER_CONSTANT_PROGRAM_SIZE ==
+                  AGX3_CODE_BLOCK_ENTRY_OFFSET,
+                  "CODE block constant program must end at main entry");
+
+   /* Stage constant_program before moving main or writing header/padding so
+    * arbitrary overlaps between image, main, and constant_program succeed
+    * without clobbering inputs. */
+   uint8_t staged_const[AGX3_CONTAINER_CONSTANT_PROGRAM_SIZE];
+   if (constant_program)
+      memcpy(staged_const, constant_program, sizeof(staged_const));
+   else
+      agx3_build_container_constant_program(staged_const, fragment, false);
+
    uint8_t *bytes = image;
-   memset(bytes, 0, block_size);
+   memmove(bytes + AGX3_CODE_BLOCK_ENTRY_OFFSET, main, main_size);
+
    for (unsigned i = 0; i < sizeof(uint32_t); ++i)
       bytes[i] = (uint8_t)(block_size >> (8 * i));
+   memset(bytes + sizeof(uint32_t), 0,
+          AGX3_CODE_BLOCK_HEADER_SIZE - sizeof(uint32_t));
+   memcpy(bytes + AGX3_CODE_BLOCK_HEADER_SIZE, staged_const,
+          sizeof(staged_const));
 
-   uint8_t *constant = bytes + AGX3_CODE_BLOCK_HEADER_SIZE;
-   if (constant_program)
-      memcpy(constant, constant_program, AGX3_CONTAINER_CONSTANT_PROGRAM_SIZE);
-   else
-      agx3_build_container_constant_program(constant, fragment, false);
-
-   memcpy(bytes + AGX3_CODE_BLOCK_ENTRY_OFFSET, main, main_size);
+   const size_t main_end = AGX3_CODE_BLOCK_ENTRY_OFFSET + main_size;
+   if (block_size > main_end)
+      memset(bytes + main_end, 0, block_size - main_end);
    return true;
 }
 
@@ -121,6 +138,8 @@ agx3_build_container_constant_program(
    uint8_t image[AGX3_CONTAINER_CONSTANT_PROGRAM_SIZE], bool fragment,
    bool sampled_fragment)
 {
+   if (!image)
+      return;
    static const uint8_t fragment_stop[] = {
       0x0e, 0x00, 0x00, 0x00,
    };
@@ -154,6 +173,8 @@ void
 agx3_build_container_stop_program_agx3d(
    uint8_t image[AGX3_CONTAINER_CONSTANT_PROGRAM_SIZE])
 {
+   if (!image)
+      return;
    /* G18G (agx3d): `end` is 08 04 and `nop` 08 00. Every applegpu_g18g
     * fragment witness without a constant program of its own
     * (test/native/g18g oracle.*.fragment.g18g.bin) carries exactly this:

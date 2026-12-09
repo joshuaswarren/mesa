@@ -7,6 +7,8 @@
 #ifndef HK_AGX3_NODE_H
 #define HK_AGX3_NODE_H
 
+TYPE(uvec3, 4);
+
 bool
 finite(float x)
 {
@@ -76,6 +78,12 @@ store_word64(uint64_t address, uint64_t value)
 }
 
 void
+store96(uint64_t address, uvec3 value)
+{
+   DEREF(REF(uvec3)(address)) = value;
+}
+
+void
 store128(uint64_t address, uvec4 value)
 {
    DEREF(REF(uvec4)(address)) = value;
@@ -101,50 +109,53 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
    bool leaf = kind == HK_AGX3_NODE_LEAF, instances = kind == HK_AGX3_NODE_INSTANCES;
    bool aabbs = kind == HK_AGX3_NODE_AABBS;
    uint capacity = max(min(count, 4u), 1u);
-   uint64_t word = uint64_t(0);
+   uint word = 0u;
+   uint high = 0u;
    if (t == 0)
-      word = uint64_t((instances ? 0xe1u : 0xa0u) |
-                      (leaf ? capacity << 1 : 0u) | (exponent.x << 8));
+      word = (instances ? 0xe1u : 0xa0u) |
+             (leaf ? capacity << 1 : 0u) | (exponent.x << 8);
    else if (t <= 3)
-      word = uint64_t(floatBitsToUint(base[t - 1u]) >> 16);
+      word = floatBitsToUint(base[t - 1u]) >> 16;
    else if (t == 4)
-      word = uint64_t((exponent.y << 8) | exponent.z);
+      word = (exponent.y << 8) | exponent.z;
    else if (t == 5)
-      word = uint64_t((child_slot + slot_bias) >> 16);
+      word = (child_slot + slot_bias) >> 16;
    else if (t == 6)
-      word = uint64_t((child_slot + slot_bias) & 65535u);
+      word = (child_slot + slot_bias) & 65535u;
    else
-      word = instances ? uint64_t(0x1a00u | (count == 8u ? 0x3fu : count << 3))
-             : aabbs ? uint64_t(0x18c0u | (count == 8u ? 0x3fu : count << 3))
-             : leaf ? uint64_t(0x40c0u | (triangle_type0 << 8) |
-                                       (count == 8u ? 0x3fu : count << 3))
-                    : uint64_t(0x1f00u | (count == 8u ? 0u : count));
+      word = instances ? (0x1a00u | (count == 8u ? 0x3fu : count << 3))
+             : aabbs ? (0x18c0u | (count == 8u ? 0x3fu : count << 3))
+             : leaf ? (0x40c0u | (triangle_type0 << 8) |
+                                 (count == 8u ? 0x3fu : count << 3))
+                    : (0x1f00u | (count == 8u ? 0u : count));
    if (t < count) {
-      const uint shifts[6] = uint[6](57, 50, 43, 36, 29, 22);
       if (leaf || instances || aabbs)
-         word |= uint64_t((t << 16) | (1u << 20));
+         word |= (t << 16) | (1u << 20);
+      uvec3 qlo, qhi;
       for (uint a = 0; a < 3; ++a) {
          float s = step(exponent[a]);
          float inv_s = inv_step(exponent[a]);
-         uint qlo = uint(clamp(floor((lo[a] - base[a]) * inv_s), 0.0, 127.0));
-         uint qhi = uint(clamp(ceil((hi[a] - base[a]) * inv_s), 0.0, 127.0));
-         precise float rlo = base[a] + float(qlo) * s;
-         precise float rhi = base[a] + float(qhi) * s;
-         while (rlo > lo[a] && qlo > 0u) {
-            --qlo;
-            rlo = base[a] + float(qlo) * s;
+         uint lo_q = uint(clamp(floor((lo[a] - base[a]) * inv_s), 0.0, 127.0));
+         uint hi_q = uint(clamp(ceil((hi[a] - base[a]) * inv_s), 0.0, 127.0));
+         precise float rlo = base[a] + float(lo_q) * s;
+         precise float rhi = base[a] + float(hi_q) * s;
+         while (rlo > lo[a] && lo_q > 0u) {
+            --lo_q;
+            rlo = base[a] + float(lo_q) * s;
          }
-         while (rhi < hi[a] && qhi < 127u) {
-            ++qhi;
-            rhi = base[a] + float(qhi) * s;
+         while (rhi < hi[a] && hi_q < 127u) {
+            ++hi_q;
+            rhi = base[a] + float(hi_q) * s;
          }
          if (rlo > lo[a] || rhi < hi[a])
             ok = false;
-         word |= uint64_t(qlo) << shifts[a];
-         word |= uint64_t(qhi) << shifts[a + 3];
+         qlo[a] = lo_q;
+         qhi[a] = hi_q;
       }
+      word |= HK_AGX3_M5_ROOT_BOUNDS_LO(qhi);
+      high = HK_AGX3_M5_ROOT_BOUNDS_HI(qlo, qhi);
    }
-   return word;
+   return packUint2x32(uvec2(word, high));
 }
 
 #endif /* HK_AGX3_NODE_H */

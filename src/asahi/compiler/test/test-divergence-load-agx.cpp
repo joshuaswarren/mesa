@@ -78,3 +78,18 @@ TEST(DivergenceLoadAgx, ReadFirstLaneOfAUniformLoadFolds)
    EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 0u);
    ralloc_free(b.shader);
 }
+
+/* load_is_first_fan_agx reads a draw-uniform provoking-vertex sysval emitted
+ * when lowering flat fragment interpolation. */
+TEST(DivergenceLoadAgx, LoadIsFirstFanUniform)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "load_is_first_fan_agx");
+   nir_def *fan = nir_load_is_first_fan_agx(&b);
+   nir_export_agx(&b, nir_bcsel(&b, fan, nir_imm_float(&b, 1.0f),
+                                nir_imm_float(&b, 0.0f)));
+
+   nir_divergence_analysis(b.shader);
+   EXPECT_FALSE(fan->divergent);
+   ralloc_free(b.shader);
+}

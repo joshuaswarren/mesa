@@ -93,7 +93,9 @@ get_channel_info(enum pipe_format format, unsigned channel)
    const struct util_format_description *desc = util_format_description(format);
    struct util_format_channel_description chan_desc = desc->channel[channel];
    bool srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB) &&
-               (desc->swizzle[channel] <= PIPE_SWIZZLE_Z);
+               ((unsigned)desc->swizzle[0] == channel ||
+                (unsigned)desc->swizzle[1] == channel ||
+                (unsigned)desc->swizzle[2] == channel);
 
    if (chan_desc.type == UTIL_FORMAT_TYPE_UNSIGNED ||
        chan_desc.type == UTIL_FORMAT_TYPE_SIGNED) {
@@ -165,7 +167,7 @@ agx_pack_border(struct agx_border_packed *out, const uint32_t in[4],
       static_assert(PIPE_SWIZZLE_W == 3, "known ordering");
 
       if (desc->swizzle[i] <= PIPE_SWIZZLE_W)
-         channel_map[i] = desc->swizzle[i];
+         channel_map[desc->swizzle[i]] = i;
    }
 
    agx_pack(out, BORDER, cfg) {

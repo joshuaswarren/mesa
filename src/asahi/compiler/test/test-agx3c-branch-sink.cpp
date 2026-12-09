@@ -575,4 +575,128 @@ TEST(Agx3cBranchSink, GalliumPreprocessPreservesAgx3bAndFlattensAgx2)
    ralloc_free(m5_d3d);
 }
 
+/* nir_dominance_lca() skips unreachable blocks. When a load has an unreachable
+ * use outside the candidate branch alongside a reachable use inside an if,
+ * sinking the load into the if breaks SSA dominance for the unreachable use. */
+TEST(Agx3cBranchSink, SinkConditionalLoadsRefusesUnreachableSiblingUse)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-unreachable-sibling-use");
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in_base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+   nir_def *val =
+      make_load_global(&b, 1, 32, nir_iadd(&b, in_base, off), 4,
+                       (gl_access_qualifier)ACCESS_CAN_REORDER);
+
+   /* First if contains an unreachable merge block that consumes `val`. */
+   nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+   {
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 1));
+      nir_jump(&b, nir_jump_return);
+      nir_push_else(&b, NULL);
+      nir_jump(&b, nir_jump_return);
+      nir_pop_if(&b, NULL);
+
+      /* Unreachable block preceding the second if in CF order. */
+      make_store_global(&b, val, nir_iadd(&b, out_base, off), 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   /* Second if holds the only reachable use of `val`. */
+   nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+   {
+      make_store_global(&b, val, nir_iadd(&b, out_base, off), 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before sink unreachable sibling use");
+   EXPECT_FALSE(agx_nir_opt_sink_conditional_loads(b.shader));
+   nir_validate_shader(b.shader, "after sink unreachable sibling use");
+   EXPECT_FALSE(instr_inside_if(nir_def_instr(val)));
+   ralloc_free(b.shader);
+}
+
+/* A merge phi whose unreachable predecessor edge reads `val` must not be
+ * ignored by nir_dominance_lca(), otherwise sinking `val` into a later
+ * reachable branch moves the def after the phi and fails NIR validation. */
+TEST(Agx3cBranchSink, SinkConditionalLoadsRefusesUnreachablePhiEdgeUse)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-unreachable-phi-edge");
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in_base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+   nir_def *val =
+      make_load_global(&b, 1, 32, nir_iadd(&b, in_base, off), 4,
+                       (gl_access_qualifier)ACCESS_CAN_REORDER);
+
+   nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+   {
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 1));
+      nir_jump(&b, nir_jump_return);
+      nir_push_else(&b, NULL);
+      nir_jump(&b, nir_jump_return);
+      nir_pop_if(&b, NULL);
+      /* Unreachable fallthrough block feeding the merge phi below. */
+   }
+   nir_push_else(&b, NULL);
+   {
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_def *merged = nir_if_phi(&b, val, tid);
+   make_store_global(&b, merged, nir_iadd(&b, out_base, off), 4);
+
+   /* Second if holds the only reachable use of `val`. */
+   nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+   {
+      make_store_global(&b, val, nir_iadd(&b, out_base, off), 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before sink unreachable phi edge");
+   EXPECT_FALSE(agx_nir_opt_sink_conditional_loads(b.shader));
+   nir_validate_shader(b.shader, "after sink unreachable phi edge");
+   EXPECT_FALSE(instr_inside_if(nir_def_instr(val)));
+   ralloc_free(b.shader);
+}
+
+/* An unreachable fallthrough block after an if/else whose arms both return
+ * must also prevent sinking `val` into the reachable branch. */
+TEST(Agx3cBranchSink, SinkConditionalLoadsRefusesUnreachablePostIfUse)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-unreachable-post-if-use");
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in_base = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 4);
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+   nir_def *val =
+      make_load_global(&b, 1, 32, nir_iadd(&b, in_base, off), 4,
+                       (gl_access_qualifier)ACCESS_CAN_REORDER);
+
+   nir_push_if(&b, nir_ine_imm(&b, tid, 0));
+   {
+      make_store_global(&b, val, nir_iadd(&b, out_base, off), 4);
+      nir_jump(&b, nir_jump_return);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_jump(&b, nir_jump_return);
+   }
+   nir_pop_if(&b, NULL);
+
+   /* Unreachable fallthrough block after both arms return. */
+   make_store_global(&b, val, nir_iadd(&b, out_base, off), 4);
+
+   nir_validate_shader(b.shader, "before sink unreachable post-if use");
+   EXPECT_FALSE(agx_nir_opt_sink_conditional_loads(b.shader));
+   nir_validate_shader(b.shader, "after sink unreachable post-if use");
+   EXPECT_FALSE(instr_inside_if(nir_def_instr(val)));
+   ralloc_free(b.shader);
+}
+
 } /* namespace */

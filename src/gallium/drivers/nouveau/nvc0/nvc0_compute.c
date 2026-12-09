@@ -393,6 +393,11 @@ nvc0_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
       goto out;
    }
 
+   if (!PUSH_SPACE(push, 32)) {
+      NOUVEAU_ERR("Failed to launch grid !\n");
+      goto out;
+   }
+
    nvc0_compute_upload_input(nvc0, info);
 
    BEGIN_NVC0(push, NVC0_CP(CP_START_ID), 1);
@@ -423,7 +428,10 @@ nvc0_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
    PUSH_DATA (push, (info->block[1] << 16) | info->block[0]);
    PUSH_DATA (push, info->block[2]);
 
-   PUSH_SPACE_EX(push, 32, 2, 1);
+   if (!PUSH_SPACE_EX(push, 32, 2, 1)) {
+      NOUVEAU_ERR("Failed to launch grid !\n");
+      goto out;
+   }
    PUSH_REF1(push, screen->text, NV_VRAM_DOMAIN(&screen->base) | NOUVEAU_BO_RD);
 
    if (unlikely(info->indirect)) {
@@ -474,7 +482,8 @@ nvc0_compute_update_indirect_invocations(struct nvc0_context *nvc0,
    struct nv04_resource *res = nv04_resource(info->indirect);
    uint32_t offset = res->offset + info->indirect_offset;
 
-   PUSH_SPACE_EX(push, 16, 0, 8);
+   if (!PUSH_SPACE_EX(push, 16, 0, 8))
+      return;
    PUSH_REF1(push, res->bo, NOUVEAU_BO_RD | res->domain);
    BEGIN_1IC0(push, NVC0_3D(MACRO_COMPUTE_COUNTER), 7);
    PUSH_DATA(push, 6);

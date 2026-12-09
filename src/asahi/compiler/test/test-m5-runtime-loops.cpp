@@ -876,6 +876,718 @@ TEST(M5FoldOffsets, ArrayElement)
    ralloc_free(b.shader);
 }
 
+/* Under full_u32_range (AGX3B 4 GiB bindings):
+ * - 32-bit arrays (stride 4) fold both positive and negative offsets.
+ * - 16-bit arrays (stride 2) fold non-negative offsets and sibling groups, but
+ *   refuse negative lone offsets where i + c = 2^31 - 1 would wrap i to 2^31.
+ * - 8-bit arrays (stride 1) and unscaled byte siblings are refused. */
+TEST(M5FoldOffsets, FullU32RangeBounds)
+{
+   /* 1. 32-bit array with negative offset: safe on 4 GiB (0 <= i+c < 2^30). */
+   {
+      nir_builder b = compute_shader("full-u32-arr32-neg");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v = nir_load_global(
+         &b, 1, 32,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, -3), 4)),
+         .align_mul = 4);
+      nir_store_global(&b, v, buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
+      nir_validate_shader(b.shader, "full-u32-arr32-neg");
+      nir_intrinsic_instr *load = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      ASSERT_NE(load, nullptr);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(load) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), -12);
+      EXPECT_TRUE(nir_intrinsic_sign_extend(load));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. 16-bit array with positive offset folds; negative lone offset refused. */
+   {
+      nir_builder b = compute_shader("full-u32-arr16-pos");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v = nir_load_global(
+         &b, 1, 16,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 5), 2)),
+         .align_mul = 2);
+      nir_store_global(&b, nir_u2u32(&b, v), buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
+      nir_validate_shader(b.shader, "full-u32-arr16-pos");
+      nir_intrinsic_instr *load = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      ASSERT_NE(load, nullptr);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(load) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 10);
+      EXPECT_TRUE(nir_intrinsic_sign_extend(load));
+      ralloc_free(b.shader);
+   }
+   {
+      nir_builder b = compute_shader("full-u32-arr16-neg");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v = nir_load_global(
+         &b, 1, 16,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, -1), 2)),
+         .align_mul = 2);
+      nir_store_global(&b, nir_u2u32(&b, v), buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. 16-bit array sibling group with mixed-sign constants folds with
+    * non-negative deltas from cmin (i - 1 -> +0, i + 2 -> +6). */
+   {
+      nir_builder b = compute_shader("full-u32-arr16-siblings");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 16,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, -1), 2)),
+         .align_mul = 2);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 16,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 2), 2)),
+         .align_mul = 2);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
+      nir_validate_shader(b.shader, "full-u32-arr16-siblings");
+      nir_intrinsic_instr *l0 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      nir_intrinsic_instr *l1 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 1);
+      ASSERT_NE(l0, nullptr);
+      ASSERT_NE(l1, nullptr);
+      EXPECT_EQ(l0->src[1].ssa, l1->src[1].ssa);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l0) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 0);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l1) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 6);
+      EXPECT_TRUE(nir_intrinsic_sign_extend(l0));
+      EXPECT_TRUE(nir_intrinsic_sign_extend(l1));
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Stride-16 (shift=2) store and oversized sibling member skipped cleanly. */
+   {
+      nir_builder b = compute_shader("full-u32-arr16B-store-and-skip");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 32,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 16)),
+         .align_mul = 4);
+      /* Delta from cmin is 4096 elements -> 65536 bytes > INT16_MAX, kept as load_global. */
+      nir_def *v1 = nir_load_global(
+         &b, 1, 32,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 4097), 16)),
+         .align_mul = 4);
+      nir_store_global(
+         &b, nir_iadd(&b, v0, v1),
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, -2), 16)),
+         .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
+      nir_validate_shader(b.shader, "full-u32-arr16B-store-and-skip");
+      nir_intrinsic_instr *l0 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      nir_intrinsic_instr *l1_unfolded = first_intrinsic(b.shader, nir_intrinsic_load_global, 0);
+      nir_intrinsic_instr *st = first_intrinsic(b.shader, nir_intrinsic_store_agx, 0);
+      ASSERT_NE(l0, nullptr);
+      ASSERT_NE(l1_unfolded, nullptr);
+      ASSERT_NE(st, nullptr);
+      EXPECT_EQ(nir_intrinsic_base(l0) & 7u, 2u);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l0) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 48);
+      EXPECT_EQ(nir_intrinsic_base(st) & 7u, 2u);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(st) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 0);
+      EXPECT_EQ(l0->src[1].ssa, st->src[2].ssa);
+      EXPECT_TRUE(nir_intrinsic_sign_extend(l0));
+      EXPECT_TRUE(nir_intrinsic_sign_extend(st));
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Explicit amul(idx, 1) (stride 1, lone and sibling) and byte siblings
+    * refused under full_u32_range (use nir_amul, since nir_amul_imm(..., 1)
+    * folds away before the pass). */
+   {
+      nir_builder b = compute_shader("full-u32-arr8-lone");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *off = nir_amul(&b, nir_iadd_imm(&b, i, 3), nir_imm_int(&b, 1));
+      nir_def *v = nir_load_global(&b, 1, 8, buffer_address(&b, off), .align_mul = 1);
+      nir_store_global(&b, nir_u2u32(&b, v), buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, false));
+      ralloc_free(b.shader);
+   }
+   {
+      nir_builder b = compute_shader("full-u32-arr8-siblings");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *off0 = nir_amul(&b, nir_iadd_imm(&b, i, 1), nir_imm_int(&b, 1));
+      nir_def *off1 = nir_amul(&b, nir_iadd_imm(&b, i, 3), nir_imm_int(&b, 1));
+      nir_def *v0 = nir_load_global(&b, 1, 8, buffer_address(&b, off0), .align_mul = 1);
+      nir_def *v1 = nir_load_global(&b, 1, 8, buffer_address(&b, off1), .align_mul = 1);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      /* One descriptor load, so that the two accesses share a base and group. */
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, true, true));
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, false));
+      ralloc_free(b.shader);
+   }
+   {
+      nir_builder b = compute_shader("full-u32-byte-siblings");
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned k = 0; k < 3; ++k) {
+         nir_def *v = nir_load_global(&b, 1, 8, buffer_address(&b, nir_iadd_imm(&b, x, k)),
+                                      .align_mul = 1);
+         sum = nir_iadd(&b, sum, nir_u2u32(&b, v));
+      }
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, true, true));
+      ralloc_free(b.shader);
+   }
+}
+
+/* Under full_u32_range (AGX3B 4 GiB bindings), byte-indexed siblings whose
+ * offsets are non-negative amul(idx, stride >= 2) trees (such as structured
+ * quantized matrix blocks: amul(blk, 144) + 4 + amul(v + {0,2,4}, 2)) fold
+ * using a zero-extended shared index when peeled constants cannot wrap. */
+TEST(M5FoldOffsets, FullU32RangeAmulByteSiblings)
+{
+   /* 1. Structured block (stride 144) + bounded sub-array (stride 2) folds
+    * under both non-speculative and soft-fault speculative accesses with
+    * sign_extend == false and exact byte offsets 0, 4, 8. */
+   for (unsigned spec = 0; spec < 2; ++spec) {
+      nir_builder b = compute_shader(spec ? "full-u32-amul-sib-spec"
+                                          : "full-u32-amul-sib");
+      nir_def *blk = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *raw = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+      nir_def *v_im = nir_ushr_imm(&b, nir_iand_imm(&b, raw, 15), 3);
+      nir_def *blk_off = nir_iadd_imm(&b, nir_amul_imm(&b, blk, 144), 4);
+      nir_def *sum = nir_imm_int(&b, 0);
+      enum gl_access_qualifier acc = spec ? ACCESS_CAN_SPECULATE : (enum gl_access_qualifier)0;
+      for (unsigned k = 0; k < 3; ++k) {
+         nir_def *idx = k == 0 ? v_im : nir_iadd_imm(&b, v_im, 2 * k);
+         nir_def *off = nir_iadd(&b, blk_off, nir_amul_imm(&b, idx, 2));
+         nir_def *v = nir_load_global(&b, 1, 16, buffer_address(&b, off),
+                                      .access = acc, .align_mul = 2);
+         sum = nir_iadd(&b, sum, nir_u2u32(&b, v));
+      }
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, spec != 0, true));
+      nir_validate_shader(b.shader, "full-u32-amul-sib");
+
+      nir_intrinsic_instr *l0 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      nir_intrinsic_instr *l1 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 1);
+      nir_intrinsic_instr *l2 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 2);
+      ASSERT_NE(l0, nullptr);
+      ASSERT_NE(l1, nullptr);
+      ASSERT_NE(l2, nullptr);
+      EXPECT_EQ(l0->src[1].ssa, l1->src[1].ssa);
+      EXPECT_EQ(l0->src[1].ssa, l2->src[1].ssa);
+      EXPECT_FALSE(nir_intrinsic_sign_extend(l0));
+      EXPECT_FALSE(nir_intrinsic_sign_extend(l1));
+      EXPECT_FALSE(nir_intrinsic_sign_extend(l2));
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l0) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 0);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l1) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 4);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l2) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 8);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Speculative sibling with unbounded sub-index (could wrap at 0xFFFFFFFE
+    * on a discarded lane where only idx + 2 executes) is refused. */
+   {
+      nir_builder b = compute_shader("full-u32-amul-sib-unbounded-spec");
+      nir_def *blk = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v_unbounded = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+      nir_def *blk_off = nir_iadd_imm(&b, nir_amul_imm(&b, blk, 144), 4);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 16, buffer_address(&b, nir_iadd(&b, blk_off, nir_amul_imm(&b, v_unbounded, 2))),
+         .access = ACCESS_CAN_SPECULATE, .align_mul = 2);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 16,
+         buffer_address(&b, nir_iadd(&b, blk_off, nir_amul_imm(&b, nir_iadd_imm(&b, v_unbounded, 2), 2))),
+         .access = ACCESS_CAN_SPECULATE, .align_mul = 2);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, true, true));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative constant inside amul index is refused under full_u32_range. */
+   {
+      nir_builder b = compute_shader("full-u32-amul-sib-neg");
+      nir_def *blk = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *raw = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+      nir_def *v_im = nir_ushr_imm(&b, raw, 3);
+      nir_def *blk_off = nir_iadd_imm(&b, nir_amul_imm(&b, blk, 144), 4);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 16,
+         buffer_address(&b, nir_iadd(&b, blk_off, nir_amul_imm(&b, nir_iadd_imm(&b, v_im, -1), 2))),
+         .align_mul = 2);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 16, buffer_address(&b, nir_iadd(&b, blk_off, nir_amul_imm(&b, v_im, 2))),
+         .align_mul = 2);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Scaled wraparound counterexample: stride=2 with rest <= 0x7fffffff
+    * and +2 wraps (0x7fffffff + 2) * 2 mod 2^32 = 2 while zext(0xfffffffe) + 4
+    * = 0x100000002. Must be refused! */
+   {
+      nir_builder b = compute_shader("full-u32-reject-scaled-wrap");
+      nir_def *blk = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *raw = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+      nir_def *rest = nir_iand_imm(&b, raw, 0x7fffffffu);
+      nir_def *blk_off = nir_amul_imm(&b, blk, 144);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 16, buffer_address(&b, nir_iadd(&b, blk_off, nir_amul_imm(&b, rest, 2))),
+         .access = ACCESS_CAN_SPECULATE, .align_mul = 2);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 16,
+         buffer_address(&b, nir_iadd(&b, blk_off, nir_amul_imm(&b, nir_iadd_imm(&b, rest, 2), 2))),
+         .access = ACCESS_CAN_SPECULATE, .align_mul = 2);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, true, true));
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Top-level wraparound counterexample: unbounded amul(blk, 144) with
+    * span = 16 >= align(144) = 16 wraps at blk*144 = 0xfffffff0. Must be refused! */
+   {
+      nir_builder b = compute_shader("full-u32-reject-span-ge-align");
+      nir_def *blk = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *o0 = nir_amul_imm(&b, blk, 144);
+      nir_def *o1 = nir_iadd_imm(&b, o0, 16);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 32, buffer_address(&b, o0),
+         .access = ACCESS_CAN_SPECULATE, .align_mul = 4);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 32, buffer_address(&b, o1),
+         .access = ACCESS_CAN_SPECULATE, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v0, v1),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, true, true));
+      ralloc_free(b.shader);
+   }
+
+   /* 6. Direct unsigned upper bound: bounded non-pow2 stride + span <= UINT32_MAX
+    * folds cleanly with sign_extend == false. */
+   {
+      nir_builder b = compute_shader("full-u32-direct-ub-siblings");
+      nir_def *raw = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *x = nir_iand_imm(&b, raw, 0xffffu);
+      nir_def *o0 = nir_amul_imm(&b, x, 210);
+      nir_def *o1 = nir_iadd_imm(&b, o0, 64);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 32, buffer_address(&b, o0),
+         .access = ACCESS_CAN_SPECULATE, .align_mul = 4);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 32, buffer_address(&b, o1),
+         .access = ACCESS_CAN_SPECULATE, .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v0, v1),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, true, true));
+      nir_validate_shader(b.shader, "full-u32-direct-ub-siblings");
+      nir_intrinsic_instr *l0 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      nir_intrinsic_instr *l1 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 1);
+      ASSERT_NE(l0, nullptr);
+      ASSERT_NE(l1, nullptr);
+      EXPECT_EQ(l0->src[1].ssa, l1->src[1].ssa);
+      EXPECT_FALSE(nir_intrinsic_sign_extend(l0));
+      EXPECT_FALSE(nir_intrinsic_sign_extend(l1));
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l0) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 0);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l1) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 64);
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Boundary-straddling constants: (blk << 4) + 0xfffffffc and (blk << 4) + 0.
+    * Modular cmin is 0xfffffffc and the emitted displacement to +0 is 4 bytes,
+    * which carries past 2^32 when (blk << 4) == 0. Must NOT fold. */
+   {
+      nir_builder b = compute_shader("full-u32-boundary-straddle");
+      nir_def *blk = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *base_off = nir_ishl_imm(&b, blk, 4);
+      nir_def *o0 = nir_iadd_imm(&b, base_off, 0xfffffffcu);
+      nir_def *o1 = base_off;
+      nir_def *v0 = nir_load_global(&b, 1, 16, buffer_address(&b, o0), .align_mul = 2);
+      nir_def *v1 = nir_load_global(&b, 1, 16, buffer_address(&b, o1), .align_mul = 2);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
+      ralloc_free(b.shader);
+   }
+
+   /* 6. High non-straddling constants: (blk << 4) + 0xfffffff8 and + 0xfffffffc.
+    * Since (blk << 4) is 16-byte aligned, ((blk << 4) + 0xfffffff8) mod 2^32
+    * is congruent to 8 (mod 16), so adding 4 bytes can never wrap past 2^32. */
+   {
+      nir_builder b = compute_shader("full-u32-high-non-straddle");
+      nir_def *blk = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *base_off = nir_ishl_imm(&b, blk, 4);
+      nir_def *o0 = nir_iadd_imm(&b, base_off, 0xfffffff8u);
+      nir_def *o1 = nir_iadd_imm(&b, base_off, 0xfffffffcu);
+      nir_def *v0 = nir_load_global(&b, 1, 16, buffer_address(&b, o0), .align_mul = 2);
+      nir_def *v1 = nir_load_global(&b, 1, 16, buffer_address(&b, o1), .align_mul = 2);
+      nir_store_global(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
+      nir_validate_shader(b.shader, "full-u32-high-non-straddle");
+      nir_intrinsic_instr *l0 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      nir_intrinsic_instr *l1 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 1);
+      ASSERT_NE(l0, nullptr);
+      ASSERT_NE(l1, nullptr);
+      EXPECT_FALSE(nir_intrinsic_sign_extend(l0));
+      EXPECT_FALSE(nir_intrinsic_sign_extend(l1));
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l0) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 0);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l1) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 4);
+      ralloc_free(b.shader);
+   }
+}
+
+/* idx = a[i + 1]; b[idx] + b[idx + 3]: folding a[i + 1] replaces the load that
+ * indexes the b group, which must take its index from the new load. */
+TEST(M5FoldOffsets, GroupIndexedByFoldedLoad)
+{
+   for (unsigned config = 0; config < 3; ++config) {
+      /* Word arrays with and without full_u32_range, and byte siblings. */
+      const bool full_u32_range = config == 1;
+      const bool bytes = config == 2;
+      nir_builder b = compute_shader("group-indexed-by-folded-load");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *idx = nir_load_global(
+         &b, 1, 32,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 4)),
+         .align_mul = 4);
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned k = 0; k < 2; ++k) {
+         nir_def *index = nir_iadd_imm(&b, idx, 3 * k);
+         nir_def *v = nir_load_global(
+            &b, 1, bytes ? 8 : 32,
+            buffer_address(&b, bytes ? index : nir_amul_imm(&b, index, 4)),
+            .align_mul = bytes ? 1u : 4u);
+         sum = nir_iadd(&b, sum, bytes ? nir_u2u32(&b, v) : v);
+      }
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, full_u32_range));
+      nir_validate_shader(b.shader, "group indexed by a folded load");
+
+      nir_intrinsic_instr *a = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      ASSERT_NE(a, nullptr);
+      EXPECT_EQ(nir_intrinsic_base(a) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT, 4u);
+      for (unsigned k = 0; k < 2; ++k) {
+         nir_intrinsic_instr *load =
+            first_intrinsic(b.shader, nir_intrinsic_load_agx, 1 + k);
+         ASSERT_NE(load, nullptr);
+         EXPECT_EQ(load->src[1].ssa, &a->def);
+         EXPECT_EQ(nir_intrinsic_base(load) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT,
+                   k * (bytes ? 3u : 12u));
+      }
+      ralloc_free(b.shader);
+   }
+}
+
+/* Folding an earlier indexed descriptor load (ACCESS_BUFFER_BINDING_AGX) turns
+ * it into load_constant_agx; a later sibling group whose base came from that
+ * descriptor must skip cleanly instead of aborting assert(still_matches). */
+TEST(M5FoldOffsets, FoldedDescriptorLoadDoesNotAbort)
+{
+   nir_builder b = compute_shader("folded-descriptor-base");
+   nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+   nir_def *j = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+
+   nir_def *desc = nir_load_global_constant(
+      &b, 4, 32,
+      buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 16)),
+      .access = ACCESS_BUFFER_BINDING_AGX,
+      .align_mul = 16);
+   nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                          nir_channel(&b, desc, 1));
+   nir_def *v0 = nir_load_global(
+      &b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, nir_amul_imm(&b, j, 4))),
+      .align_mul = 4);
+   nir_def *v1 = nir_load_global(
+      &b, 1, 32,
+      nir_iadd(&b, base,
+               nir_u2u64(&b, nir_amul_imm(&b, nir_iadd_imm(&b, j, 3), 4))),
+      .align_mul = 4);
+   nir_store_global(&b, nir_iadd(&b, v0, v1),
+                    buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+   NIR_PASS(_, b.shader, nir_opt_cse);
+
+   EXPECT_TRUE(agx_nir_fold_m5_offsets(b.shader, false));
+   nir_validate_shader(b.shader, "folded-descriptor-base");
+   ralloc_free(b.shader);
+}
+
+/* store_agx has no write_mask and unconditionally writes every component;
+ * partial-mask store_global instructions must not be folded. */
+TEST(M5FoldOffsets, PartialWriteMaskStoreRefused)
+{
+   for (unsigned sibling = 0; sibling < 2; ++sibling) {
+      nir_builder b = compute_shader("partial-wrmask-store");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *val = nir_imm_ivec4(&b, 1, 2, 3, 4);
+      nir_store_global(
+         &b, val,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 16)),
+         .write_mask = 0x5, .align_mul = 16);
+      if (sibling) {
+         nir_store_global(
+            &b, val,
+            buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 2), 16)),
+            .write_mask = 0x5, .align_mul = 16);
+      }
+      NIR_PASS(_, b.shader, nir_opt_cse);
+
+      EXPECT_FALSE(agx_nir_fold_m5_offsets(b.shader, false))
+         << "sibling=" << sibling;
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_store_agx, 0), nullptr)
+         << "sibling=" << sibling;
+      nir_validate_shader(b.shader, "partial-wrmask-store");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Native load_agx/store_agx only carry 8/16/32-bit formats with 1..4
+ * components; 64-bit and >4-component global accesses must not be folded
+ * (previously format_for(64) silently emitted PIPE_FORMAT_R32_UINT). */
+TEST(M5FoldOffsets, UnsupportedBitSizeAndWidthRefused)
+{
+   /* 64-bit load (lone and sibling). */
+   for (unsigned sibling = 0; sibling < 2; ++sibling) {
+      nir_builder b = compute_shader("fold-u64-load");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 64,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 8)),
+         .align_mul = 8);
+      nir_def *out = v0;
+      if (sibling) {
+         nir_def *v1 = nir_load_global(
+            &b, 1, 64,
+            buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 2), 8)),
+            .align_mul = 8);
+         out = nir_iadd(&b, v0, v1);
+      }
+      nir_store_global(&b, out, buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 8);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+
+      EXPECT_FALSE(agx_nir_fold_m5_offsets(b.shader, false))
+         << "u64 load sibling=" << sibling;
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_load_agx, 0), nullptr);
+      nir_validate_shader(b.shader, "fold-u64-load");
+      ralloc_free(b.shader);
+   }
+
+   /* 64-bit store. */
+   {
+      nir_builder b = compute_shader("fold-u64-store");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_store_global(
+         &b, nir_imm_int64(&b, 0x123456789abcdef0ull),
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 8)),
+         .align_mul = 8);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+
+      EXPECT_FALSE(agx_nir_fold_m5_offsets(b.shader, false));
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_store_agx, 0), nullptr);
+      nir_validate_shader(b.shader, "fold-u64-store");
+      ralloc_free(b.shader);
+   }
+
+   /* 8-component u8 load. */
+   {
+      nir_builder b = compute_shader("fold-u8x8-load");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v = nir_load_global(
+         &b, 8, 8,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 4)),
+         .align_mul = 8);
+      nir_store_global(&b, nir_u2u32(&b, nir_channel(&b, v, 0)),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+
+      EXPECT_FALSE(agx_nir_fold_m5_offsets(b.shader, false));
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_load_agx, 0), nullptr);
+      nir_validate_shader(b.shader, "fold-u8x8-load");
+      ralloc_free(b.shader);
+   }
+}
+
+/* On M5 (2 GiB / INT32_MAX bindings, full_u32_range == false), byte-stride
+ * arrays (s == 1, log_s == 0) have valid indices 0 <= i + c < 2^31. When c < 0,
+ * a valid offset i + c = 2^31 - 1 implies i = 2^31 - 1 - c >= 2^31, which sign-
+ * extends negatively and reads 4 GiB below base. Positive byte-stride offsets
+ * and stride >= 2 negative offsets stay strictly within signed int32_t. */
+TEST(M5FoldOffsets, ByteStrideNegativeOffsetRefusedOnM5)
+{
+   /* Negative lone byte-stride offset: must be refused on M5. */
+   {
+      nir_builder b = compute_shader("m5-arr8-neg");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *off = nir_amul(&b, nir_iadd_imm(&b, i, -1), nir_imm_int(&b, 1));
+      nir_def *v = nir_load_global(&b, 1, 8, buffer_address(&b, off), .align_mul = 1);
+      nir_store_global(&b, nir_u2u32(&b, v), buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets(b.shader, false));
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_load_agx, 0), nullptr);
+      nir_validate_shader(b.shader, "m5-arr8-neg");
+      ralloc_free(b.shader);
+   }
+
+   /* Positive lone byte-stride offset: safe on M5 (i <= 2^31 - 1 - c). */
+   {
+      nir_builder b = compute_shader("m5-arr8-pos");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *off = nir_amul(&b, nir_iadd_imm(&b, i, 3), nir_imm_int(&b, 1));
+      nir_def *v = nir_load_global(&b, 1, 8, buffer_address(&b, off), .align_mul = 1);
+      nir_store_global(&b, nir_u2u32(&b, v), buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets(b.shader, false));
+      nir_validate_shader(b.shader, "m5-arr8-pos");
+      nir_intrinsic_instr *load = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      ASSERT_NE(load, nullptr);
+      EXPECT_EQ(load->src[1].ssa, i);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(load) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 3);
+      EXPECT_TRUE(nir_intrinsic_sign_extend(load));
+      ralloc_free(b.shader);
+   }
+
+   /* Negative stride-2 offset: safe on M5 (0 <= i + c < 2^30). */
+   {
+      nir_builder b = compute_shader("m5-arr16-neg");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *off = nir_amul_imm(&b, nir_iadd_imm(&b, i, -1), 2);
+      nir_def *v = nir_load_global(&b, 1, 16, buffer_address(&b, off), .align_mul = 2);
+      nir_store_global(&b, nir_u2u32(&b, v), buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets(b.shader, false));
+      nir_validate_shader(b.shader, "m5-arr16-neg");
+      nir_intrinsic_instr *load = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      ASSERT_NE(load, nullptr);
+      EXPECT_EQ(load->src[1].ssa, i);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(load) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), -2);
+      EXPECT_TRUE(nir_intrinsic_sign_extend(load));
+      ralloc_free(b.shader);
+   }
+}
+
+/* Array sibling grouping must bound the spread in bytes (not elements) so
+ * distant accesses (> 0x3fff bytes apart) are neither swallowed into an earlier
+ * group nor allowed to pull cmin out of INT16_MAX range for nearby siblings. */
+TEST(M5FoldOffsets, ArraySiblingSpreadMeasuredInBytes)
+{
+   /* 1. Stride-16: i+1 stays lone (folds to base + i*16 + 16), while distant
+    * adjacent siblings i+4097 and i+4098 form their own pair (+0 and +16). */
+   {
+      nir_builder b = compute_shader("arr16B-distant-pair");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 32,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 16)),
+         .align_mul = 4);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 32,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 4097), 16)),
+         .align_mul = 4);
+      nir_def *v2 = nir_load_global(
+         &b, 1, 32,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 4098), 16)),
+         .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v0, nir_iadd(&b, v1, v2)),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets(b.shader, false));
+      nir_validate_shader(b.shader, "arr16B-distant-pair");
+
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_load_global, 0), nullptr);
+      nir_intrinsic_instr *l0 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      nir_intrinsic_instr *l1 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 1);
+      nir_intrinsic_instr *l2 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 2);
+      ASSERT_NE(l0, nullptr);
+      ASSERT_NE(l1, nullptr);
+      ASSERT_NE(l2, nullptr);
+      EXPECT_EQ(l0->src[1].ssa, i);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l0) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 16);
+      EXPECT_EQ(l1->src[1].ssa, l2->src[1].ssa);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l1) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 0);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l2) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 16);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Stride-16: a distant negative access i-4096 (-65536 bytes) must not
+    * join {i+0, i+1} and pull cmin out of INT16_MAX range for i+0 and i+1. */
+   {
+      nir_builder b = compute_shader("arr16B-distant-neg-cmin");
+      nir_def *i = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v0 = nir_load_global(
+         &b, 1, 32,
+         buffer_address(&b, nir_amul_imm(&b, i, 16)),
+         .align_mul = 4);
+      nir_def *v1 = nir_load_global(
+         &b, 1, 32,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, 1), 16)),
+         .align_mul = 4);
+      nir_def *v2 = nir_load_global(
+         &b, 1, 32,
+         buffer_address(&b, nir_amul_imm(&b, nir_iadd_imm(&b, i, -4096), 16)),
+         .align_mul = 4);
+      nir_store_global(&b, nir_iadd(&b, v0, nir_iadd(&b, v1, v2)),
+                       buffer_address(&b, nir_imm_int(&b, 64)), .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets(b.shader, false));
+      nir_validate_shader(b.shader, "arr16B-distant-neg-cmin");
+
+      nir_intrinsic_instr *l0 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      nir_intrinsic_instr *l1 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 1);
+      nir_intrinsic_instr *l2_unfolded = first_intrinsic(b.shader, nir_intrinsic_load_global, 0);
+      ASSERT_NE(l0, nullptr);
+      ASSERT_NE(l1, nullptr);
+      ASSERT_NE(l2_unfolded, nullptr);
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_load_agx, 2), nullptr);
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_load_global, 1), nullptr);
+      EXPECT_EQ(l0->src[1].ssa, l1->src[1].ssa);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l0) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 0);
+      EXPECT_EQ((int16_t)(nir_intrinsic_base(l1) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), 16);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Expressions whose dynamic terms cancel during lin_normalize() (e.g. (x - x) + c)
+ * have n == 0 after normalization and must not be grouped as dynamic siblings. */
+TEST(M5FoldOffsets, CancelledLinearTermsNotGrouped)
+{
+   nir_builder b = compute_shader("cancelled-linear-terms");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+   nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+   nir_def *off0 = nir_iadd_imm(&b, nir_isub(&b, x, x), 4);
+   nir_def *off1 = nir_iadd_imm(&b, nir_isub(&b, y, y), 8);
+   nir_def *v0 = nir_load_global(&b, 1, 32, buffer_address(&b, off0), .align_mul = 4);
+   nir_def *v1 = nir_load_global(&b, 1, 32, buffer_address(&b, off1), .align_mul = 4);
+   nir_store_global(&b, nir_iadd(&b, v0, v1), buffer_address(&b, nir_imm_int(&b, 64)),
+                    .align_mul = 4);
+   NIR_PASS(_, b.shader, nir_opt_cse);
+   EXPECT_FALSE(agx_nir_fold_m5_offsets(b.shader, false));
+   EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_load_agx, 0), nullptr);
+   nir_validate_shader(b.shader, "cancelled-linear-terms");
+   ralloc_free(b.shader);
+}
+
 /* |a - b| of unsigned bytes in 16-bit arithmetic: evaluate the rewritten
  * expression for every operand pair. */
 static uint32_t
@@ -2189,4 +2901,141 @@ TEST(AGX3RuntimeLoops, CooperativeTileLoopRefusals)
       EXPECT_GE(count_loops(s), 1u) << c.bound << " " << c.start;
       ralloc_free(s);
    }
+}
+
+TEST(M5RuntimeLoops, Agx3bUnrollTiePrefersNarrowerPolicy)
+{
+   auto make = [](unsigned ra_ops, unsigned inner_ops, unsigned ra_bytes) {
+      struct agx_shader_info info = {};
+      info.nr_gprs = AGX3B_NUM_REGS;
+      info.ra_spill_ops = ra_ops;
+      info.innermost_loop_ra_spill_ops = inner_ops;
+      info.ra_spill_bytes = ra_bytes;
+      return info;
+   };
+
+   /* Neither spills: keep the wider unroll. */
+   {
+      auto base = make(0, 0, 0), cand = make(0, 0, 0);
+      EXPECT_FALSE(agx_unroll_tie_prefers_narrower(&base, &cand));
+   }
+
+   /* Cold / outer spills only while both compiles still spill (e.g.
+    * libagx_tess_quad_1): keep the spill-free unrolled inner loops. */
+   {
+      auto base = make(19, 0, 20), cand = make(5, 0, 8);
+      EXPECT_FALSE(agx_unroll_tie_prefers_narrower(&base, &cand));
+   }
+
+   /* Eliminating RA spilling completely avoids TPS setup and all stack ops. */
+   {
+      auto base = make(12, 0, 16), cand = make(0, 0, 0);
+      EXPECT_TRUE(agx_unroll_tie_prefers_narrower(&base, &cand));
+   }
+
+   /* Eliminating innermost-loop spills wins even when outer spills remain. */
+   {
+      auto base = make(20, 12, 24), cand = make(6, 0, 12);
+      EXPECT_TRUE(agx_unroll_tie_prefers_narrower(&base, &cand));
+   }
+
+   /* Heavy innermost-loop spilling with a larger spill frame picks narrower. */
+   {
+      auto base = make(80, 64, 96), cand = make(16, 12, 24);
+      EXPECT_TRUE(agx_unroll_tie_prefers_narrower(&base, &cand));
+   }
+
+   /* Merely duplicating an existing loop-body spill across unrolled iterations
+    * without growing the spill frame must not defeat unrolling. */
+   {
+      auto base = make(18, 18, 4), cand = make(2, 2, 4);
+      EXPECT_FALSE(agx_unroll_tie_prefers_narrower(&base, &cand));
+   }
+
+   /* Never accept a candidate that increases spill ops or spill frame size. */
+   {
+      auto base = make(20, 16, 16), cand_more_bytes = make(12, 8, 20);
+      auto cand_more_ops = make(24, 8, 8);
+      EXPECT_FALSE(agx_unroll_tie_prefers_narrower(&base, &cand_more_bytes));
+      EXPECT_FALSE(agx_unroll_tie_prefers_narrower(&base, &cand_more_ops));
+   }
+}
+
+/* End-to-end AGX3B unroll-choice regression test: when outer values live across
+ * a runtime-counted innermost loop force both factor 8 and factor 1 to saturate
+ * AGX3B's 192-half file and spill outside the loop, keeping the spill-free
+ * unrolled inner loop must win over falling back to compact factor 1. */
+TEST(M5RuntimeLoops, Agx3bOuterSpillsKeepUnrolledInnerLoop)
+{
+   nir_builder b = compute_shader("agx3b_outer_spill_unroll");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *in_ptr = nir_load_preamble(&b, 1, 64, .base = 16);
+   nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 20);
+
+   /* Load enough distinct per-thread 32-bit values live across the loop that
+    * both unrolled and compact compiles exceed AGX3B's 192-half file and spill
+    * outer values around the loop while keeping the inner loop spill-free. */
+   constexpr unsigned nr_outer = 104;
+   nir_def *outer[nr_outer];
+   for (unsigned k = 0; k < nr_outer; ++k) {
+      nir_def *off = nir_iadd_imm(&b, nir_ishl_imm(&b, gid, 9), 4 * k);
+      outer[k] = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, in_ptr, nir_u2u64(&b, off)), .align_mul = 4);
+   }
+
+   /* Runtime-counted innermost loop storing computed values (modeling
+    * libagx_tess_quad's inner vertex/index emission loops) so the outer loads
+    * cannot be sunk past it and the loop stays spill-free when unrolled. */
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *acc =
+      nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, acc, nir_u2f32(&b, gid), 1);
+   nir_def *scale = nir_load_preamble(&b, 1, 32, .base = 10);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge(&b, i, n));
+
+      nir_def *a =
+         nir_ffma(&b, nir_u2f32(&b, i), scale, nir_load_var(&b, acc));
+      nir_def *off = nir_ishl_imm(&b, i, 2);
+      nir_store_global(&b, a, nir_iadd(&b, out_ptr, nir_u2u64(&b, off)),
+                       .align_mul = 4);
+      nir_store_var(&b, acc, a, 1);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *sum = nir_f2u32(&b, nir_load_var(&b, acc));
+   for (unsigned k = 0; k < nr_outer; ++k)
+      sum = nir_ixor(&b, sum, outer[k]);
+
+   nir_store_global(&b, sum, out_ptr, .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G17P);
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17P;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.has_scratch = true;
+   key.reserved_preamble = 24;
+   key.no_preamble = true;
+
+   struct agx_shader_part out = {};
+   nir_shader *post_opt = NULL;
+   ASSERT_TRUE(agx_compile_shader_nir_capture_ex(b.shader, &key, &out, NULL,
+                                                 &post_opt));
+   ASSERT_NE(post_opt, nullptr);
+   EXPECT_EQ(out.info.nr_gprs, (unsigned)AGX3B_NUM_REGS);
+   EXPECT_GT(out.info.ra_spill_ops, 0u);
+   EXPECT_EQ(out.info.innermost_loop_ra_spill_ops, 0u);
+   /* Runtime loop unrolling keeps multiple ffma iterations in the loop body;
+    * falling back to compact factor 1 would leave only 1. */
+   EXPECT_GE(count_alu_in_loops(post_opt, nir_op_ffma), 4u);
+   ralloc_free(post_opt);
+   free(out.binary);
+   ralloc_free(b.shader);
 }

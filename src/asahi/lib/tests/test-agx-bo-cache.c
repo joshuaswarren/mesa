@@ -7,6 +7,7 @@
 #undef NDEBUG
 
 #include <assert.h>
+#include <malloc.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,6 +17,7 @@
 #include "util/os_time.h"
 #include "agx_bo.h"
 #include "agx_device.h"
+#include "agx_va_runtime_hole.h"
 #include "pool.h"
 #include "agx_scratch.h"
 
@@ -30,6 +32,7 @@ struct mock_state {
    struct drm_asahi_gem_bind_op last_bind;
    bool bind_fail;
    bool expect_bo_map_locked;
+   bool expect_willneed_unlocked;
    bool madvise_retain;
    unsigned dontneed_calls;
    unsigned willneed_calls;
@@ -152,6 +155,10 @@ mock_bo_madvise(struct agx_device *dev, uint32_t handle, bool dontneed,
       mock.last_dontneed_handle = handle;
       *retained = true;
    } else {
+      if (mock.expect_willneed_unlocked) {
+         simple_mtx_lock(&dev->bo_cache.lock);
+         simple_mtx_unlock(&dev->bo_cache.lock);
+      }
       mock.willneed_calls++;
       mock.last_willneed_handle = handle;
       *retained = mock.madvise_retain;
@@ -171,6 +178,7 @@ init_mock_device(struct agx_device *dev)
    simple_mtx_init(&dev->bo_mmap_lock, mtx_plain);
    simple_mtx_init(&dev->bo_cache.lock, mtx_plain);
    simple_mtx_init(&dev->vma_lock, mtx_plain);
+   simple_mtx_init(&dev->usc_vma_lock, mtx_plain);
 
    list_inithead(&dev->bo_cache.lru);
    for (unsigned i = 0; i < ARRAY_SIZE(dev->bo_cache.buckets); ++i)
@@ -203,6 +211,7 @@ finish_mock_device(struct agx_device *dev)
    simple_mtx_destroy(&dev->bo_cache.lock);
    simple_mtx_destroy(&dev->bo_map_lock);
    simple_mtx_destroy(&dev->bo_mmap_lock);
+   simple_mtx_destroy(&dev->usc_vma_lock);
    simple_mtx_destroy(&dev->vma_lock);
 }
 
@@ -822,9 +831,709 @@ test_scratch_map_failure(void)
    finish_mock_device(&dev);
 }
 
-int
-main(void)
+static void
+test_willneed_runs_outside_bo_cache_lock(void)
 {
+   struct agx_device dev;
+   init_mock_device(&dev);
+   mock.expect_willneed_unlocked = true;
+
+   struct agx_bo *first = agx_bo_create(&dev, 4 * AIL_PAGESIZE, 0, 0, "a");
+   struct agx_bo *second = agx_bo_create(&dev, 4 * AIL_PAGESIZE, 0, 0, "b");
+   assert(first && second);
+
+   agx_bo_unreference(&dev, first);
+   agx_bo_unreference(&dev, second);
+
+   /* Mark both cached entries purgeable so fetch must issue WILLNEED. */
+   first->purgeable = true;
+   second->purgeable = true;
+
+   /* Case 1: retained BO reclaimed outside bo_cache.lock. */
+   mock.madvise_retain = true;
+   struct agx_bo *reused = agx_bo_create(&dev, 4 * AIL_PAGESIZE, 0, 0, "c");
+   assert(reused == second);
+   assert(mock.willneed_calls == 1);
+
+   /* Case 2: purged BO discarded outside bo_cache.lock, falling back to alloc. */
+   mock.madvise_retain = false;
+   mock.expect_bo_map_locked = true;
+   struct agx_bo *fresh = agx_bo_create(&dev, 4 * AIL_PAGESIZE, 0, 0, "d");
+   assert(fresh && fresh != first && fresh != second);
+   assert(mock.willneed_calls == 2);
+   mock.expect_bo_map_locked = false;
+
+   agx_bo_unreference(&dev, reused);
+   agx_bo_unreference(&dev, fresh);
+   finish_mock_device(&dev);
+}
+
+static void
+test_usc_vma_lock_independent_of_main_vma_lock(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   util_vma_heap_init(&dev.usc_heap, UINT64_C(0x100000000), UINT64_C(0x10000000));
+
+   /* Holding main vma_lock must not block AGX_VA_USC allocation or free. */
+   simple_mtx_lock(&dev.vma_lock);
+   struct agx_va *usc_va = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
+                                        AGX_VA_USC, 0);
+   assert(usc_va && usc_va->addr >= UINT64_C(0x100000000));
+   agx_va_free(&dev, usc_va, false);
+   simple_mtx_unlock(&dev.vma_lock);
+
+   /* Holding usc_vma_lock must not block main_heap allocation or free. */
+   simple_mtx_lock(&dev.usc_vma_lock);
+   struct agx_va *main_va = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, 0);
+   assert(main_va && main_va->addr >= UINT64_C(0x2000000000));
+   agx_va_free(&dev, main_va, false);
+   simple_mtx_unlock(&dev.usc_vma_lock);
+
+   util_vma_heap_finish(&dev.usc_heap);
+   finish_mock_device(&dev);
+}
+
+static void
+test_extra_user_heap_spill_and_sparse_isolation(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   util_vma_heap_finish(&dev.main_heap);
+
+   /* Reproduce 96 GiB M2 Max user VA geometry. */
+   const uint64_t raw_start = UINT64_C(0x1200000000);
+   const uint64_t user_limit = UINT64_C(0x77ffff8000);
+   const uint64_t main_start = UINT64_C(0x2000000000);
+   const uint64_t main_size = UINT64_C(0x1000000000); /* 64 GiB */
+   dev.main_heap_base = main_start;
+   dev.main_heap_size = main_size;
+   dev.sparse_ro_offset = main_size;
+   util_vma_heap_init(&dev.main_heap, main_start, main_size);
+   dev.extra_heap_initialized = agx_extra_user_heap_init(
+      AGX_CHIP_G14X, &dev.extra_heap, raw_start, user_limit, main_start,
+      main_size);
+   assert(dev.extra_heap_initialized);
+   dev.extra_heap_size = dev.extra_heap.free_size;
+
+   /* Single process allocates 100 GiB of ordinary non-sparse VAs (past the
+    * 64 GiB main_heap cap): first fills main_heap, then spills cleanly into
+    * extra_heap without ever touching [main_start + main_size, main_start +
+    * 2 * main_size). */
+   const uint64_t chunk = (UINT64_C(1) << 30) - dev.guard_size;
+   struct agx_va *vas[100];
+   unsigned in_main = 0, in_extra = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(vas); ++i) {
+      vas[i] = agx_va_alloc(&dev, chunk, AIL_PAGESIZE, 0, 0);
+      assert(vas[i] != NULL);
+      if (vas[i]->flags & AGX_VA_EXTRA) {
+         assert(vas[i]->addr < main_start ||
+                vas[i]->addr >= main_start + 2 * main_size);
+         in_extra++;
+      } else {
+         assert(vas[i]->addr >= main_start &&
+                vas[i]->addr + vas[i]->size_B <= main_start + main_size);
+         in_main++;
+      }
+   }
+   assert(in_main == 64 && in_extra == 36);
+
+   /* Negative control: with main_heap exhausted, a sparse-alias VA must refuse
+    * rather than spilling into extra_heap where +sparse_ro_offset is invalid. */
+   assert(agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_SPARSE_ALIAS,
+                       0) == NULL);
+
+   /* Free one main_heap VA: sparse-alias allocation succeeds in main_heap and
+    * carries a valid lower-half address (!agx_addr_is_ro). */
+   agx_va_free(&dev, vas[0], false);
+   vas[0] = NULL;
+   struct agx_va *sparse = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
+                                        AGX_VA_SPARSE_ALIAS, 0);
+   assert(sparse != NULL);
+   assert(!(sparse->flags & AGX_VA_EXTRA));
+   assert(!agx_addr_is_ro(&dev, sparse->addr));
+   agx_va_free(&dev, sparse, false);
+
+   for (unsigned i = 1; i < ARRAY_SIZE(vas); ++i)
+      agx_va_free(&dev, vas[i], false);
+   assert(dev.main_heap.free_size == main_size);
+   assert(dev.extra_heap.free_size == dev.extra_heap_size);
+
+   util_vma_heap_finish(&dev.extra_heap);
+   dev.extra_heap_initialized = false;
+   finish_mock_device(&dev);
+}
+
+static uint64_t
+scratch_header_core_blocklist(const void *header, unsigned core_id)
+{
+   /* Matches struct agx_helper_header in src/asahi/libagx/helper.h:
+    * 8-byte header followed by 88-byte per-core records whose first field is
+    * the 64-bit blocklist GPU VA. */
+   uint64_t va = 0;
+   memcpy(&va, (const uint8_t *)header + 8u + (size_t)core_id * 88u, sizeof(va));
+   return va;
+}
+
+static void
+test_scratch_max_log4_block(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   mock.alloc_va = true;
+   mock.real_maps = true;
+   dev.params.num_cores_per_cluster = 1;
+   dev.params.num_clusters_total = 1;
+   dev.params.core_masks[0] = 1;
+
+   /* dwords in [98305, 131072] (3 * 32768 + 1 .. AGX_MAX_SCRATCH_DWORDS) must
+    * stay at AGX_MAX_SCRATCH_BLOCK_LOG4 (6 -> 4 MiB blocks, 4 blocks, mask
+    * 0x7f) instead of incrementing log4 to 7 (16 MiB block, mask 0xff). */
+   const uint32_t cases[] = { 98305u, 131071u, 131072u };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct agx_scratch scratch;
+      agx_scratch_init(&dev, &scratch);
+      assert(agx_scratch_alloc(&scratch, cases[i], 1));
+      assert(scratch.size_dwords == 131072u);
+      assert(scratch.buf != NULL && scratch.buf->va != NULL);
+      if (scratch.buf->align != 4 * MIB) {
+         fprintf(stderr, "FAIL: dwords=%u got align=0x%zx expected 0x%llx\n",
+                 cases[i], scratch.buf->align, (unsigned long long)(4 * MIB));
+         exit(1);
+      }
+
+      const uint64_t bl_va = scratch_header_core_blocklist(scratch.header, 0);
+      assert(bl_va >= scratch.buf->va->addr);
+      const uint64_t bl_off = bl_va - scratch.buf->va->addr;
+      assert(bl_off + 16u <= scratch.buf->size);
+      uint32_t blocks[4];
+      memcpy(blocks, (const uint8_t *)scratch.buf->_map + bl_off,
+             sizeof(blocks));
+      if ((blocks[0] & 0xffu) != 0x7fu || !blocks[1] || !blocks[2] ||
+          !blocks[3]) {
+         fprintf(stderr,
+                 "FAIL: dwords=%u got blocks=[0x%x, 0x%x, 0x%x, 0x%x] "
+                 "(mask=0x%x)\n",
+                 cases[i], blocks[0], blocks[1], blocks[2], blocks[3],
+                 blocks[0] & 0xffu);
+         exit(1);
+      }
+      agx_scratch_fini(&scratch);
+   }
+
+   finish_mock_device(&dev);
+}
+
+static void
+test_scratch_dwords_bounds(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   mock.alloc_va = true;
+   mock.real_maps = true;
+   dev.params.num_cores_per_cluster = 1;
+   dev.params.num_clusters_total = 1;
+   dev.params.core_masks[0] = 1;
+
+   struct agx_scratch scratch;
+   agx_scratch_init(&dev, &scratch);
+   assert(agx_scratch_alloc(&scratch, 8, 1));
+   struct agx_bo *old_buf = scratch.buf;
+   const uint32_t old_size = scratch.size_dwords;
+
+   /* Oversized requests must be rejected cleanly without truncating size,
+    * wrapping DIV_ROUND_UP, or triggering C11 shift UB. */
+   const uint32_t bad_dwords[] = { 131072u + 1u, 1u << 31, UINT32_MAX };
+   for (unsigned i = 0; i < ARRAY_SIZE(bad_dwords); ++i) {
+      if (agx_scratch_alloc(&scratch, bad_dwords[i], 1)) {
+         fprintf(stderr, "FAIL: accepted oversized dwords=%u (size=%u)\n",
+                 bad_dwords[i], scratch.size_dwords);
+         exit(1);
+      }
+      assert(scratch.buf == old_buf && scratch.size_dwords == old_size);
+   }
+
+   /* Bucket calculation must saturate at AGX_SPILL_SIZE_BUCKETS - 1 (15)
+    * instead of wrapping DIV_ROUND_UP. */
+   const uint32_t max_bucket = agx_scratch_get_bucket(UINT32_MAX);
+   if (max_bucket != 15u) {
+      fprintf(stderr, "FAIL: bucket(UINT32_MAX)=%u expected 15\n", max_bucket);
+      exit(1);
+   }
+   assert(agx_scratch_get_bucket(131072u + 1u) == 15u);
+
+   agx_scratch_fini(&scratch);
+   finish_mock_device(&dev);
+}
+
+static void
+test_scratch_core_mask_and_bounds(void)
+{
+   /* Case 1: core index >= 32 in 64-bit core_masks must not trigger 32-bit
+    * BITFIELD_BIT shift UB and must populate hdr->cores[33].blocklist. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      mock.alloc_va = true;
+      mock.real_maps = true;
+      dev.params.num_clusters_total = 1;
+      dev.params.num_cores_per_cluster = 36;
+      dev.params.core_masks[0] = UINT64_C(1) << 33;
+
+      struct agx_scratch scratch;
+      agx_scratch_init(&dev, &scratch);
+      if (scratch.num_cores != 1 || !agx_scratch_alloc(&scratch, 8, 1)) {
+         fprintf(stderr, "FAIL: high core_mask bit 33 failed (num_cores=%u)\n",
+                 scratch.num_cores);
+         exit(1);
+      }
+      assert(scratch_header_core_blocklist(scratch.header, 33) != 0);
+      agx_scratch_fini(&scratch);
+      finish_mock_device(&dev);
+   }
+
+   /* Case 2: num_clusters_total > DRM_ASAHI_MAX_CLUSTERS must clamp to
+    * ARRAY_SIZE(core_masks) rather than reading core_masks out of bounds. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      mock.alloc_va = true;
+      mock.real_maps = true;
+      dev.params.num_clusters_total = DRM_ASAHI_MAX_CLUSTERS + 4;
+      dev.params.num_cores_per_cluster = 1;
+      dev.params.core_masks[0] = 1;
+
+      struct agx_scratch scratch;
+      agx_scratch_init(&dev, &scratch);
+      if (scratch.num_cores != 1 || !agx_scratch_alloc(&scratch, 8, 1)) {
+         fprintf(stderr, "FAIL: oversized num_clusters_total failed (num_cores=%u)\n",
+                 scratch.num_cores);
+         exit(1);
+      }
+      assert(scratch_header_core_blocklist(scratch.header, 0) != 0);
+      agx_scratch_fini(&scratch);
+      finish_mock_device(&dev);
+   }
+
+   /* Case 3: zero active cores must refuse allocation cleanly. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      mock.alloc_va = true;
+      mock.real_maps = true;
+      dev.params.num_clusters_total = 1;
+      dev.params.num_cores_per_cluster = 1;
+      dev.params.core_masks[0] = 0;
+
+      struct agx_scratch scratch;
+      agx_scratch_init(&dev, &scratch);
+      if (agx_scratch_alloc(&scratch, 8, 1)) {
+         fprintf(stderr, "FAIL: allocated scratch with zero active cores\n");
+         exit(1);
+      }
+      agx_scratch_fini(&scratch);
+      finish_mock_device(&dev);
+   }
+}
+
+static void
+test_scratch_va_and_null_guards(void)
+{
+   /* Case 1: NULL pointers must not crash. */
+   assert(!agx_scratch_alloc(NULL, 8, 1));
+   agx_scratch_init(NULL, NULL);
+   agx_scratch_fini(NULL);
+
+   /* Case 2: BO without VA (bo->va == NULL) must fail cleanly instead of
+    * dereferencing NULL. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      mock.alloc_va = false;
+      mock.real_maps = true;
+      dev.params.num_clusters_total = 1;
+      dev.params.num_cores_per_cluster = 1;
+      dev.params.core_masks[0] = 1;
+
+      struct agx_scratch scratch;
+      agx_scratch_init(&dev, &scratch);
+      if (agx_scratch_alloc(&scratch, 8, 1)) {
+         fprintf(stderr, "FAIL: accepted BO without VA\n");
+         exit(1);
+      }
+      assert(scratch.buf == NULL);
+      agx_scratch_fini(&scratch);
+      finish_mock_device(&dev);
+   }
+
+   /* Case 3: GPU VA >= 1 TiB (1ULL << 40) cannot fit in 32-bit >>8 hardware
+    * blocklist fields and must be rejected rather than silently truncated. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      util_vma_heap_finish(&dev.main_heap);
+      util_vma_heap_init(&dev.main_heap, UINT64_C(1) << 40, UINT64_C(1) << 30);
+      mock.alloc_va = true;
+      mock.real_maps = true;
+      dev.params.num_clusters_total = 1;
+      dev.params.num_cores_per_cluster = 1;
+      dev.params.core_masks[0] = 1;
+
+      struct agx_scratch scratch;
+      agx_scratch_init(&dev, &scratch);
+      if (agx_scratch_alloc(&scratch, 8, 1)) {
+         fprintf(stderr, "FAIL: accepted >40-bit VA 0x%llx (truncated)\n",
+                 (unsigned long long)scratch.buf->va->addr);
+         exit(1);
+      }
+      assert(scratch.buf == NULL);
+      agx_scratch_fini(&scratch);
+      finish_mock_device(&dev);
+   }
+}
+
+static void
+test_va_size_overflow_and_zero(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   const uint64_t initial_free = dev.main_heap.free_size;
+
+   /* Positive control: normal allocation includes guard_size and frees cleanly. */
+   struct agx_va *ok = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, 0);
+   assert(ok != NULL);
+   assert(ok->addr >= dev.main_heap_base);
+   assert(ok->size_B == AIL_PAGESIZE + dev.guard_size);
+   agx_va_free(&dev, ok, false);
+   assert(dev.main_heap.free_size == initial_free);
+
+   /* Negative control 1: size_B + dev.guard_size uint64 wraparound must be
+    * rejected rather than allocating a tiny wrapped VA. */
+   const uint64_t wrap_to_page = UINT64_MAX - (dev.guard_size / 2) + 1;
+   struct agx_va *wrapped = agx_va_alloc(&dev, wrap_to_page, AIL_PAGESIZE, 0, 0);
+   if (wrapped != NULL) {
+      fprintf(stderr,
+              "FAIL: accepted wrapping size_B=0x%llx (got addr=0x%llx size_B=0x%llx)\n",
+              (unsigned long long)wrap_to_page,
+              (unsigned long long)wrapped->addr,
+              (unsigned long long)wrapped->size_B);
+      agx_va_free(&dev, wrapped, false);
+      finish_mock_device(&dev);
+      exit(1);
+   }
+   assert(dev.main_heap.free_size == initial_free);
+
+   /* Negative control 2: size_B == 0 must be rejected cleanly both with and
+    * without a guard page. */
+   struct agx_va *zero = agx_va_alloc(&dev, 0, AIL_PAGESIZE, 0, 0);
+   if (zero != NULL) {
+      fprintf(stderr, "FAIL: accepted zero size_B with guard_size=%llu\n",
+              (unsigned long long)dev.guard_size);
+      agx_va_free(&dev, zero, false);
+      finish_mock_device(&dev);
+      exit(1);
+   }
+   const uint64_t saved_guard = dev.guard_size;
+   dev.guard_size = 0;
+   zero = agx_va_alloc(&dev, 0, AIL_PAGESIZE, 0, 0);
+   if (zero != NULL) {
+      fprintf(stderr, "FAIL: accepted zero size_B with guard_size=0\n");
+      agx_va_free(&dev, zero, false);
+      finish_mock_device(&dev);
+      exit(1);
+   }
+   dev.guard_size = saved_guard;
+
+   /* Negative control 3: AGX_VA_FIXED with fixed_va + total_size_B overflow
+    * must be rejected cleanly. */
+   const uint64_t high_fixed = UINT64_MAX - AIL_PAGESIZE + 1;
+   struct agx_va *fixed_ovf =
+      agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_FIXED, high_fixed);
+   if (fixed_ovf != NULL) {
+      fprintf(stderr, "FAIL: accepted overflowing fixed_va=0x%llx\n",
+              (unsigned long long)high_fixed);
+      agx_va_free(&dev, fixed_ovf, false);
+      finish_mock_device(&dev);
+      exit(1);
+   }
+   assert(dev.main_heap.free_size == initial_free);
+
+   finish_mock_device(&dev);
+}
+
+static void
+test_va_align_and_fixed_guards(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   const uint64_t initial_free = dev.main_heap.free_size;
+
+   /* Positive control: aligned AGX_VA_FIXED allocation succeeds at the exact
+    * requested address. */
+   const uint64_t fixed_target = UINT64_C(0x2000100000);
+   struct agx_va *fixed_ok = agx_va_alloc(
+      &dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_FIXED, fixed_target);
+   assert(fixed_ok != NULL && fixed_ok->addr == fixed_target);
+   agx_va_free(&dev, fixed_ok, false);
+   assert(dev.main_heap.free_size == initial_free);
+
+   /* align_B == 0 must return NULL instead of crashing with SIGFPE. */
+   if (agx_va_alloc(&dev, AIL_PAGESIZE, 0, 0, 0) != NULL) {
+      fprintf(stderr, "FAIL: accepted align_B == 0\n");
+      finish_mock_device(&dev);
+      exit(1);
+   }
+
+   /* Non-power-of-two align_B (including >32-bit values whose low 32 bits are
+    * a power of two) must return NULL instead of aborting. */
+   if (agx_va_alloc(&dev, AIL_PAGESIZE, 3, 0, 0) != NULL ||
+       agx_va_alloc(&dev, AIL_PAGESIZE, 4096 + 1, 0, 0) != NULL ||
+       agx_va_alloc(&dev, AIL_PAGESIZE, (UINT64_C(1) << 32) | AIL_PAGESIZE, 0,
+                    0) != NULL) {
+      fprintf(stderr, "FAIL: accepted non-power-of-two align_B\n");
+      finish_mock_device(&dev);
+      exit(1);
+   }
+
+   /* AGX_VA_FIXED requires non-zero, aligned fixed_va; non-fixed requires 0. */
+   if (agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_FIXED, 0) !=
+       NULL) {
+      fprintf(stderr, "FAIL: accepted AGX_VA_FIXED with fixed_va == 0\n");
+      finish_mock_device(&dev);
+      exit(1);
+   }
+   if (agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_FIXED,
+                    fixed_target + 4096) != NULL) {
+      fprintf(stderr, "FAIL: accepted misaligned AGX_VA_FIXED\n");
+      finish_mock_device(&dev);
+      exit(1);
+   }
+   if (agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, fixed_target) !=
+       NULL) {
+      fprintf(stderr, "FAIL: accepted non-fixed alloc with non-zero fixed_va\n");
+      finish_mock_device(&dev);
+      exit(1);
+   }
+
+   assert(dev.main_heap.free_size == initial_free);
+   finish_mock_device(&dev);
+}
+
+static void
+test_va_uninitialized_heap_and_flags(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   const uint64_t initial_free = dev.main_heap.free_size;
+
+   /* NULL device must not crash. */
+   assert(agx_va_alloc(NULL, AIL_PAGESIZE, AIL_PAGESIZE, 0, 0) == NULL);
+
+   /* Positive control: once replay_heap is initialized, AGX_VA_CAPTURE_REPLAY
+    * allocates inside replay_heap and frees cleanly. */
+   const uint64_t replay_base = UINT64_C(0x3000000000);
+   const uint64_t replay_size = UINT64_C(0x10000000);
+   util_vma_heap_init(&dev.replay_heap, replay_base, replay_size);
+   dev.replay_heap_initialized = true;
+   struct agx_va *rep_ok = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
+                                        AGX_VA_CAPTURE_REPLAY, 0);
+   assert(rep_ok != NULL && rep_ok->addr >= replay_base &&
+          rep_ok->addr + rep_ok->size_B <= replay_base + replay_size);
+   agx_va_free(&dev, rep_ok, false);
+   assert(dev.replay_heap.free_size == replay_size);
+   util_vma_heap_finish(&dev.replay_heap);
+   memset(&dev.replay_heap, 0, sizeof(dev.replay_heap));
+   dev.replay_heap_initialized = false;
+
+   /* Uninitialized replay_heap must return NULL rather than abort/SIGSEGV. */
+   if (agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_CAPTURE_REPLAY,
+                    0) != NULL) {
+      fprintf(stderr, "FAIL: accepted AGX_VA_CAPTURE_REPLAY on uninitialized heap\n");
+      finish_mock_device(&dev);
+      exit(1);
+   }
+
+   /* Caller-supplied AGX_VA_EXTRA and conflicting heap flags must return NULL. */
+   if (agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_EXTRA, 0) !=
+       NULL) {
+      fprintf(stderr, "FAIL: accepted caller-supplied AGX_VA_EXTRA\n");
+      finish_mock_device(&dev);
+      exit(1);
+   }
+
+   util_vma_heap_init(&dev.usc_heap, UINT64_C(0x100000000), UINT64_C(0x10000000));
+   util_vma_heap_init(&dev.replay_heap, replay_base, replay_size);
+   dev.replay_heap_initialized = true;
+   if (agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
+                    AGX_VA_USC | AGX_VA_CAPTURE_REPLAY, 0) != NULL) {
+      fprintf(stderr, "FAIL: accepted conflicting AGX_VA_USC | AGX_VA_CAPTURE_REPLAY\n");
+      util_vma_heap_finish(&dev.replay_heap);
+      util_vma_heap_finish(&dev.usc_heap);
+      finish_mock_device(&dev);
+      exit(1);
+   }
+   util_vma_heap_finish(&dev.replay_heap);
+   dev.replay_heap_initialized = false;
+   util_vma_heap_finish(&dev.usc_heap);
+
+   assert(dev.main_heap.free_size == initial_free);
+   finish_mock_device(&dev);
+}
+
+static void
+test_va_free_unbind_leak_and_guards(void)
+{
+   /* NULL dev/va must not crash. */
+   agx_va_free(NULL, NULL, false);
+   agx_va_free(NULL, NULL, true);
+
+   struct agx_device dev;
+   init_mock_device(&dev);
+   util_vma_heap_init(&dev.usc_heap, UINT64_C(0x100000000), UINT64_C(0x10000000));
+   const uint64_t initial_free = dev.main_heap.free_size;
+
+   /* Positive control: normal unbind invokes bo_bind with RW+RO unbind ops and
+    * recycles the VA range. */
+   struct agx_va *ok = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, 0);
+   assert(ok != NULL);
+   const uint64_t ok_addr = ok->addr;
+   mock.bind_calls = 0;
+   mock.bind_fail = false;
+   agx_va_free(&dev, ok, true);
+   assert(mock.bind_calls == 2);
+   assert(mock.last_bind.flags == DRM_ASAHI_BIND_UNBIND);
+   assert(mock.last_bind.range == AIL_PAGESIZE);
+   assert(mock.last_bind.addr == agx_rw_addr_to_ro(&dev, ok_addr));
+   assert(dev.main_heap.free_size == initial_free);
+
+   /* Negative control 1: failed bo_bind must quarantine the VA address (never
+    * recycle it into main_heap) while STILL freeing struct agx_va on the host. */
+   mock.bind_fail = true;
+   const unsigned iters = 2048;
+   const uint64_t free_before_fail = dev.main_heap.free_size;
+   const struct mallinfo2 mi_before = mallinfo2();
+   for (unsigned i = 0; i < iters; ++i) {
+      struct agx_va *va = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, 0);
+      assert(va != NULL);
+      agx_va_free(&dev, va, true);
+   }
+   const struct mallinfo2 mi_after = mallinfo2();
+   mock.bind_fail = false;
+
+   /* Every failed-unbind VA must stay quarantined in main_heap. */
+   assert(dev.main_heap.free_size ==
+          free_before_fail - (uint64_t)iters * (AIL_PAGESIZE + dev.guard_size));
+   /* Host heap must not leak 2048 * sizeof(struct agx_va) (~64 KiB). */
+   const size_t leaked = mi_after.uordblks > mi_before.uordblks
+                            ? mi_after.uordblks - mi_before.uordblks
+                            : 0;
+   if (leaked >= 4096) {
+      fprintf(stderr,
+              "FAIL: failed unbind leaked %zu bytes over %u iterations\n",
+              leaked, iters);
+      util_vma_heap_finish(&dev.usc_heap);
+      finish_mock_device(&dev);
+      exit(1);
+   }
+
+   /* Negative control 2: unbind on AGX_VA_USC must not abort or unbind a bogus
+    * RO shadow address. */
+   struct agx_va *usc_va =
+      agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_USC, 0);
+   assert(usc_va != NULL);
+   mock.bind_calls = 0;
+   agx_va_free(&dev, usc_va, true);
+   if (mock.bind_calls != 0) {
+      fprintf(stderr, "FAIL: unbind on AGX_VA_USC called bo_bind (%u)\n",
+              mock.bind_calls);
+      util_vma_heap_finish(&dev.usc_heap);
+      finish_mock_device(&dev);
+      exit(1);
+   }
+
+   /* Negative control 3: corrupted size_B < guard_size must not underflow
+    * bound_size_B or pass huge range to bo_bind. */
+   struct agx_va *short_va = malloc(sizeof(*short_va));
+   assert(short_va != NULL);
+   *short_va = (struct agx_va){
+      .flags = 0,
+      .size_B = dev.guard_size - 1,
+      .addr = UINT64_C(0x2000000000),
+   };
+   mock.bind_calls = 0;
+   agx_va_free(&dev, short_va, true);
+   if (mock.bind_calls != 0) {
+      fprintf(stderr, "FAIL: size_B < guard_size called bo_bind (%u)\n",
+              mock.bind_calls);
+      util_vma_heap_finish(&dev.usc_heap);
+      finish_mock_device(&dev);
+      exit(1);
+   }
+
+   /* Negative control 4: NULL dev->ops.bo_bind with unbind=true must not
+    * crash with SIGSEGV. */
+   struct agx_va *nobind_va =
+      agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, 0);
+   assert(nobind_va != NULL);
+   dev.ops.bo_bind = NULL;
+   agx_va_free(&dev, nobind_va, true);
+   dev.ops.bo_bind = mock_bo_bind;
+
+   /* Negative control 5: freeing a VA tagged with an uninitialized heap must
+    * not crash with SIGSEGV/SIGABRT. */
+   struct agx_va *orphan_replay = malloc(sizeof(*orphan_replay));
+   assert(orphan_replay != NULL);
+   *orphan_replay = (struct agx_va){
+      .flags = AGX_VA_CAPTURE_REPLAY,
+      .size_B = AIL_PAGESIZE + dev.guard_size,
+      .addr = UINT64_C(0x3000000000),
+   };
+   agx_va_free(&dev, orphan_replay, false);
+
+   util_vma_heap_finish(&dev.usc_heap);
+   finish_mock_device(&dev);
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc == 2) {
+      if (!strcmp(argv[1], "--check-scratch-max-log4-block")) {
+         test_scratch_max_log4_block();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-scratch-dwords-bounds")) {
+         test_scratch_dwords_bounds();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-scratch-core-mask-and-bounds")) {
+         test_scratch_core_mask_and_bounds();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-scratch-va-and-null-guards")) {
+         test_scratch_va_and_null_guards();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-va-size-overflow-and-zero")) {
+         test_va_size_overflow_and_zero();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-va-align-and-fixed-guards")) {
+         test_va_align_and_fixed_guards();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-va-uninitialized-heap-and-flags")) {
+         test_va_uninitialized_heap_and_flags();
+         return 0;
+      }
+      if (!strcmp(argv[1], "--check-va-free-unbind-leak-and-guards")) {
+         test_va_free_unbind_leak_and_guards();
+         return 0;
+      }
+      fprintf(stderr, "unknown option: %s\n", argv[1]);
+      return 2;
+   }
+
    test_lifo_bucket_reuse();
    test_lifo_avoids_purgeable_willneed();
    test_lru_stale_eviction_drops_oldest();
@@ -837,6 +1546,17 @@ main(void)
    test_mmap_offset_cache_propagation();
    test_pool_alloc_failure();
    test_scratch_map_failure();
+   test_scratch_max_log4_block();
+   test_scratch_dwords_bounds();
+   test_scratch_core_mask_and_bounds();
+   test_scratch_va_and_null_guards();
+   test_willneed_runs_outside_bo_cache_lock();
+   test_usc_vma_lock_independent_of_main_vma_lock();
+   test_extra_user_heap_spill_and_sparse_isolation();
+   test_va_size_overflow_and_zero();
+   test_va_align_and_fixed_guards();
+   test_va_uninitialized_heap_and_flags();
+   test_va_free_unbind_leak_and_guards();
 
    printf("agx bo cache: ok\n");
    return 0;

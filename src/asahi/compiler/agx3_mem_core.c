@@ -7,7 +7,64 @@
 
 #include "agx3_binder.h"
 
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
 #define KV(f, v) {(uint16_t)(f), (uint64_t)(v)}
+
+static unsigned
+encoding_slots(enum agx_isa_encoding enc)
+{
+   switch (enc) {
+   case AGX_ISA_ENCODING_AGX3B:
+      return 6u;
+   case AGX_ISA_ENCODING_AGX3C:
+   case AGX_ISA_ENCODING_AGX3D:
+      return 8u;
+   default:
+      return 0u;
+   }
+}
+
+static bool
+spans_overlap(const void *a, size_t a_size, const void *b, size_t b_size)
+{
+   if (!a || !b || a_size == 0 || b_size == 0)
+      return false;
+
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   if (a_size > UINTPTR_MAX - a_start || b_size > UINTPTR_MAX - b_start)
+      return true;
+   return a_start < b_start + b_size && b_start < a_start + a_size;
+}
+
+static bool
+outputs_ok(const uint8_t *out, const uint8_t *len)
+{
+   return out != NULL && len != NULL &&
+          !spans_overlap(out, AGX3_MEM_MAX_LENGTH, len, sizeof(*len));
+}
+
+static bool
+compose_staged(enum agx_isa_encoding enc, enum agx3_mnemonic mnemonic, int ep,
+               const struct agx3_field_kv *baseline, unsigned nbaseline,
+               const struct agx3_field_kv *overrides, unsigned noverrides,
+               uint8_t out[AGX3_MEM_MAX_LENGTH], uint8_t *len)
+{
+   uint8_t staged[2 * AGX3_MAX_WORDS];
+   uint8_t staged_len = 0;
+
+   if (!agx3_bind_compose(enc, mnemonic, ep, baseline, nbaseline, overrides,
+                          noverrides, staged, &staged_len) ||
+       staged_len == 0 || staged_len > AGX3_MEM_MAX_LENGTH)
+      return false;
+
+   memcpy(out, staged, staged_len);
+   *len = staged_len;
+   return true;
+}
 
 /* The register operands name halves 0..191 on AGX3b and the whole 256-half
  * file on AGX3c/AGX3d: metal-nt applegpu_g17g and applegpu_g18g, under
@@ -17,14 +74,20 @@
 static bool
 common_ok(enum agx_isa_encoding enc, const struct agx3_mem_desc *d)
 {
+   const unsigned slots = encoding_slots(enc);
+   if (slots == 0)
+      return false;
+
    const bool wide = agx_encoding_is_g17_class(enc);
    const unsigned base_max = wide ? 252 : 188, idx_max = wide ? 254 : 191;
 
    if (d == NULL || d->data >= 256 || d->mask < 1 || d->mask > 15 ||
-       d->shift > 4)
+       d->shift > 4 || d->wait_mask >= (1u << slots))
       return false;
    if (d->width != AGX3_MEM_W8 && d->width != AGX3_MEM_W16 &&
        d->width != AGX3_MEM_W32)
+      return false;
+   if (d->idx_kind != AGX3_MEM_IDX_IMM && d->idx_kind != AGX3_MEM_IDX_REG)
       return false;
    if (d->base_is_uniform) {
       if ((d->base & 3) != 0 || d->base > 508)
@@ -48,10 +111,11 @@ common_ok(enum agx_isa_encoding enc, const struct agx3_mem_desc *d)
  * `shift_field` and `mask_field` differ between the two. Returns the number of
  * overrides written. */
 static unsigned
-common_overrides(const struct agx3_mem_desc *d, uint16_t off_field,
-                 uint16_t shift_field, uint16_t mask_field,
+common_overrides(enum agx_isa_encoding enc, const struct agx3_mem_desc *d,
+                 uint16_t off_field, uint16_t shift_field, uint16_t mask_field,
                  struct agx3_field_kv *ov)
 {
+   const unsigned slots = encoding_slots(enc);
    unsigned n = 0;
    ov[n++] = (struct agx3_field_kv)KV(2, d->data);
    ov[n++] = (struct agx3_field_kv)KV(10, d->width);
@@ -91,7 +155,7 @@ common_overrides(const struct agx3_mem_desc *d, uint16_t off_field,
    }
 
    /* Wait mask -> f60+i. */
-   for (unsigned i = 0; i < 8; ++i) {
+   for (unsigned i = 0; i < slots; ++i) {
       if (d->wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(60 + i, 1);
    }
@@ -123,8 +187,8 @@ mem_load_fields(enum agx_isa_encoding enc, const struct agx3_mem_desc *d,
                 uint8_t ep, struct agx3_field_kv *base, unsigned *nbase,
                 struct agx3_field_kv *ov, unsigned *n)
 {
-   if (!common_ok(enc, d) || d->slot < 1 ||
-       d->slot > (agx_encoding_is_g17_class(enc) ? 8 : 6) ||
+   const unsigned slots = encoding_slots(enc);
+   if (!common_ok(enc, d) || d->slot < 1 || d->slot > slots ||
        (enc == AGX_ISA_ENCODING_AGX3B ? ep != 0 : ep > 5))
       return false;
 
@@ -134,7 +198,7 @@ mem_load_fields(enum agx_isa_encoding enc, const struct agx3_mem_desc *d,
    if ((d->last_load || d->agx3b_last_load) && enc == AGX_ISA_ENCODING_AGX3B)
       base[(*nbase)++] = (struct agx3_field_kv)KV(79, 2);
 
-   *n = common_overrides(d, /*off*/ 76, /*shift*/ 75, /*mask*/ 73, ov);
+   *n = common_overrides(enc, d, /*off*/ 76, /*shift*/ 75, /*mask*/ 73, ov);
    ov[(*n)++] = (struct agx3_field_kv)KV(12, d->slot);
    /* Only ep2/ep5 carry f82; the other forms fail the compose and the
     * caller's form order lands on ep2 like Apple's emitter. */
@@ -150,7 +214,7 @@ agx3_mem_encode_load_form(enum agx_isa_encoding enc,
                           uint8_t out[AGX3_MEM_MAX_LENGTH], uint8_t *len)
 {
    /* agx3b/agx3c encoding points do not name agx3d forms. */
-   if (enc == AGX_ISA_ENCODING_AGX3D)
+   if (enc == AGX_ISA_ENCODING_AGX3D || !outputs_ok(out, len))
       return false;
 
    struct agx3_field_kv base[7];
@@ -159,7 +223,7 @@ agx3_mem_encode_load_form(enum agx_isa_encoding enc,
    if (!mem_load_fields(enc, d, ep, base, &nbase, ov, &n))
       return false;
 
-   return agx3_bind_compose(enc, AGX3_MN_lddev, ep, base, nbase, ov, n, out, len);
+   return compose_staged(enc, AGX3_MN_lddev, ep, base, nbase, ov, n, out, len);
 }
 
 /*
@@ -181,7 +245,8 @@ static bool
 agx3d_mem_encode_load(const struct agx3_mem_desc *d,
                       uint8_t out[AGX3_MEM_MAX_LENGTH], uint8_t *len)
 {
-   if (d == NULL || d->coherent || (d->wait_mask & (d->wait_mask - 1)))
+   if (d == NULL || !outputs_ok(out, len) || d->coherent ||
+       (d->wait_mask & (d->wait_mask - 1)))
       return false;
 
    struct agx3_field_kv base[7];
@@ -191,18 +256,20 @@ agx3d_mem_encode_load(const struct agx3_mem_desc *d,
       return false;
    ov[n++] = (struct agx3_field_kv)KV(87, 2);
 
-   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3D, AGX3_MN_lddev,
-                            AGX3_BIND_APPLE_ORDER, base, nbase, ov, n, out,
-                            len);
+   return compose_staged(AGX_ISA_ENCODING_AGX3D, AGX3_MN_lddev,
+                         AGX3_BIND_APPLE_ORDER, base, nbase, ov, n, out, len);
 }
 
 bool
 agx3_mem_encode_load(enum agx_isa_encoding enc, const struct agx3_mem_desc *d,
                      uint8_t out[AGX3_MEM_MAX_LENGTH], uint8_t *len)
 {
+   if (!outputs_ok(out, len))
+      return false;
+
    if (enc == AGX_ISA_ENCODING_AGX3C) {
       static const uint8_t forms[] = {0, 1, 3, 4, 2, 5};
-      for (unsigned i = 0; i < sizeof(forms); ++i) {
+      for (unsigned i = 0; i < sizeof(forms) / sizeof(forms[0]); ++i) {
          if (agx3_mem_encode_load_form(enc, d, forms[i], out, len))
             return true;
       }
@@ -217,7 +284,8 @@ bool
 agx3_mem_encode_store(enum agx_isa_encoding enc, const struct agx3_mem_desc *d,
                       uint8_t out[AGX3_MEM_MAX_LENGTH], uint8_t *len)
 {
-   if (!common_ok(enc, d) || d->last_load || d->agx3b_last_load)
+   if (!outputs_ok(out, len) || !common_ok(enc, d) || d->last_load ||
+       d->agx3b_last_load)
       return false;
 
    /* G18G (agx3d) STDEV takes the agx3c field vector: the 248 aligned
@@ -233,18 +301,19 @@ agx3_mem_encode_store(enum agx_isa_encoding enc, const struct agx3_mem_desc *d,
    mem_baseline(enc, false, base, &nbase);
 
    struct agx3_field_kv ov[32];
-   unsigned n = common_overrides(d, /*off*/ 74, /*shift*/ 73, /*mask*/ 71, ov);
+   unsigned n =
+      common_overrides(enc, d, /*off*/ 74, /*shift*/ 73, /*mask*/ 71, ov);
    ov[n++] = (struct agx3_field_kv)KV(75, d->coherent ? 1 : 0);
 
    if (enc == AGX_ISA_ENCODING_AGX3C) {
       static const uint8_t forms[] = {0, 1, 3, 4, 2, 5};
-      for (unsigned i = 0; i < sizeof(forms); ++i) {
-         if (agx3_bind_compose(enc, AGX3_MN_stdev, forms[i], base, nbase,
-                               ov, n, out, len))
+      for (unsigned i = 0; i < sizeof(forms) / sizeof(forms[0]); ++i) {
+         if (compose_staged(enc, AGX3_MN_stdev, forms[i], base, nbase, ov, n,
+                            out, len))
             return true;
       }
       return false;
    }
-   return agx3_bind_compose(enc, AGX3_MN_stdev, agx3_bind_ep(enc, 0), base, nbase,
-                            ov, n, out, len);
+   return compose_staged(enc, AGX3_MN_stdev, agx3_bind_ep(enc, 0), base, nbase,
+                         ov, n, out, len);
 }

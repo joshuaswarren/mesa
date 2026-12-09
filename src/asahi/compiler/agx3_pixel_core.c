@@ -7,10 +7,61 @@
 
 #include "agx3_binder.h"
 
+#include <stddef.h>
 #include <string.h>
 
 #define KV(f, v) {(uint16_t)(f), (uint64_t)(v)}
 #define NELEM(a) (sizeof(a) / sizeof((a)[0]))
+
+static bool
+ranges_overlap(const void *a, size_t a_len, const void *b, size_t b_len)
+{
+   if (a_len == 0 || b_len == 0)
+      return false;
+
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   if (a_start <= b_start)
+      return (b_start - a_start) < a_len;
+   return (a_start - b_start) < b_len;
+}
+
+static bool
+prepare_outputs(uint8_t out[AGX3_PIXEL_MAX_LENGTH], uint8_t *len)
+{
+   if (out == NULL || len == NULL ||
+       ranges_overlap(out, AGX3_PIXEL_MAX_LENGTH, len, sizeof(*len)))
+      return false;
+
+   memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
+   *len = 0;
+   return true;
+}
+
+static bool
+compose_staged(enum agx_isa_encoding enc, enum agx3_mnemonic mnemonic, int ep,
+               const struct agx3_field_kv *baseline, unsigned nbaseline,
+               const struct agx3_field_kv *overrides, unsigned noverrides,
+               bool require_exact_max_len,
+               uint8_t out[AGX3_PIXEL_MAX_LENGTH], uint8_t *len)
+{
+   uint8_t staged[2 * AGX3_MAX_WORDS] = {0};
+   uint8_t staged_len = 0;
+
+   if (!agx3_bind_compose(enc, mnemonic, ep, baseline, nbaseline, overrides,
+                          noverrides, staged, &staged_len) ||
+       staged_len == 0 || staged_len > AGX3_PIXEL_MAX_LENGTH ||
+       (require_exact_max_len && staged_len != AGX3_PIXEL_MAX_LENGTH)) {
+      memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
+      *len = 0;
+      return false;
+   }
+
+   memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
+   memcpy(out, staged, staged_len);
+   *len = staged_len;
+   return true;
+}
 
 static bool
 is_b(enum agx_isa_encoding e)
@@ -73,10 +124,8 @@ bool
 agx3_pixel_colour_entry(enum agx_isa_encoding enc,
                         uint8_t out[AGX3_PIXEL_MAX_LENGTH], uint8_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (!prepare_outputs(out, len))
       return false;
-   memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
-   *len = 0;
 
    /* G17P is AGX3b. The pair below is Apple's normalized composer input for
     * the exact 87 02 54 00 06 00 entry gate. */
@@ -85,16 +134,9 @@ agx3_pixel_colour_entry(enum agx_isa_encoding enc,
 
    const struct agx3_field_kv fields[] = {KV(14, 512), KV(15, 1)};
    const struct agx3_field_kv base_c[] = {KV(16, 3), KV(17, 122)};
-   if (!agx3_bind_compose(enc, AGX3_MN_pixwait, agx3_bind_ep(enc, 0), fields,
-                          NELEM(fields), is_b(enc) ? NULL : base_c,
-                          is_b(enc) ? 0 : NELEM(base_c),
-                          out, len)) {
-      memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
-      *len = 0;
-      return false;
-   }
-
-   return true;
+   return compose_staged(enc, AGX3_MN_pixwait, agx3_bind_ep(enc, 0), fields,
+                         NELEM(fields), is_b(enc) ? NULL : base_c,
+                         is_b(enc) ? 0 : NELEM(base_c), false, out, len);
 }
 
 bool
@@ -102,22 +144,15 @@ agx3_pixel_colour_entry_zs_unreleased(enum agx_isa_encoding enc,
                                       uint8_t out[AGX3_PIXEL_MAX_LENGTH],
                                       uint8_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (!prepare_outputs(out, len))
       return false;
-   memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
-   *len = 0;
    if (enc != AGX_ISA_ENCODING_AGX3C)
       return false;
 
    const struct agx3_field_kv fields[] = {KV(14, 512), KV(15, 1), KV(34, 1)};
    const struct agx3_field_kv base_c[] = {KV(16, 3), KV(17, 122)};
-   if (!agx3_bind_compose(enc, AGX3_MN_pixwait, 0, fields, NELEM(fields), base_c,
-                          NELEM(base_c), out, len)) {
-      memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
-      *len = 0;
-      return false;
-   }
-   return true;
+   return compose_staged(enc, AGX3_MN_pixwait, 0, fields, NELEM(fields), base_c,
+                         NELEM(base_c), false, out, len);
 }
 
 /* Colourless fragment returning atomic: pixwait(class 4, no f34) ->
@@ -126,47 +161,32 @@ bool
 agx3_pixel_atomic_acquire(enum agx_isa_encoding enc,
                           uint8_t out[AGX3_PIXEL_MAX_LENGTH], uint8_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (!prepare_outputs(out, len))
       return false;
-   memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
-   *len = 0;
    if (!enc_ok(enc))
       return false;
 
    const struct agx3_field_kv fields[] = {KV(14, 4), KV(34, 0)};
    const struct agx3_field_kv base_c[] = {KV(16, 3), KV(17, 122)};
-   if (!agx3_bind_compose(enc, AGX3_MN_pixwait, 0,
-                          is_b(enc) ? fields : base_c,
-                          is_b(enc) ? 1 : NELEM(base_c),
-                          is_b(enc) ? NULL : fields,
-                          is_b(enc) ? 0 : NELEM(fields), out, len)) {
-      memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
-      *len = 0;
-      return false;
-   }
-   return true;
+   return compose_staged(enc, AGX3_MN_pixwait, 0,
+                         is_b(enc) ? fields : base_c,
+                         is_b(enc) ? 1 : NELEM(base_c),
+                         is_b(enc) ? NULL : fields,
+                         is_b(enc) ? 0 : NELEM(fields), false, out, len);
 }
 
 bool
 agx3_pixel_atomic_barrier(enum agx_isa_encoding enc,
                           uint8_t out[AGX3_PIXEL_MAX_LENGTH], uint8_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (!prepare_outputs(out, len))
       return false;
-   memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
-   *len = 0;
    if (enc != AGX_ISA_ENCODING_AGX3B)
       return false;
 
    const struct agx3_field_kv fields[] = {KV(24, 1), KV(30, 3), KV(39, 1)};
-   if (!agx3_bind_compose(enc, AGX3_MN_barrier, 0, fields, NELEM(fields), NULL, 0,
-                          out, len) ||
-       *len != AGX3_PIXEL_MAX_LENGTH) {
-      memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
-      *len = 0;
-      return false;
-   }
-   return true;
+   return compose_staged(enc, AGX3_MN_barrier, 0, fields, NELEM(fields), NULL,
+                         0, true, out, len);
 }
 
 bool
@@ -175,8 +195,14 @@ agx3_pixel_colour_partition_classes(unsigned partition,
                                     uint32_t *write_class,
                                     uint32_t *combined_class)
 {
-   if (partition >= 3 || read_class == NULL || write_class == NULL ||
-       combined_class == NULL)
+   if (partition >= AGX3_G17P_MAX_COLOUR_PARTITIONS || read_class == NULL ||
+       write_class == NULL || combined_class == NULL ||
+       ranges_overlap(read_class, sizeof(*read_class), write_class,
+                      sizeof(*write_class)) ||
+       ranges_overlap(read_class, sizeof(*read_class), combined_class,
+                      sizeof(*combined_class)) ||
+       ranges_overlap(write_class, sizeof(*write_class), combined_class,
+                      sizeof(*combined_class)))
       return false;
 
    const uint32_t shift = 2 * partition;
@@ -198,10 +224,8 @@ agx3_pixel_wait(enum agx_isa_encoding enc, uint32_t writeout,
    static const uint32_t witnessed[] = {1,   4,   8,   12, 16, 32, 48,  60, 64,
                                         128, 192, 252, 13, 49, 61, 193, 253};
 
-   if (out == NULL || len == NULL)
+   if (!prepare_outputs(out, len))
       return false;
-   memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
-   *len = 0;
 
    if (!enc_ok(enc) || !wait_mask_ok(enc, wait_mask) ||
        !(in_set(writeout, witnessed, NELEM(witnessed)) ||
@@ -218,15 +242,9 @@ agx3_pixel_wait(enum agx_isa_encoding enc, uint32_t writeout,
    ov[n++] = (struct agx3_field_kv)KV(34, writeout == 1 ? 0 : 1);
    n = wait_overrides(enc, wait_mask, 18, ov, n);
 
-   if (!agx3_bind_compose(enc, AGX3_MN_pixwait, agx3_bind_ep(enc, 0),
-                          is_b(enc) ? NULL : base_c,
-                          is_b(enc) ? 0 : NELEM(base_c), ov, n, out,
-                          len)) {
-      memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
-      *len = 0;
-      return false;
-   }
-   return true;
+   return compose_staged(enc, AGX3_MN_pixwait, agx3_bind_ep(enc, 0),
+                         is_b(enc) ? NULL : base_c,
+                         is_b(enc) ? 0 : NELEM(base_c), ov, n, false, out, len);
 }
 
 bool
@@ -238,10 +256,8 @@ agx3_pixel_release(enum agx_isa_encoding enc, uint32_t writeout, bool last,
     * with an optional 0x200 "final release" bit. */
    static const uint32_t witnessed[] = {0, 1, 12, 48, 60, 192, 252};
 
-   if (out == NULL || len == NULL)
+   if (!prepare_outputs(out, len))
       return false;
-   memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
-   *len = 0;
 
    if (!enc_ok(enc) || !wait_mask_ok(enc, wait_mask) ||
        !(in_set(writeout, witnessed, NELEM(witnessed)) ||
@@ -256,13 +272,7 @@ agx3_pixel_release(enum agx_isa_encoding enc, uint32_t writeout, bool last,
    ov[n++] = (struct agx3_field_kv)KV(14, writeout | (last ? 0x200u : 0u));
    n = wait_overrides(enc, wait_mask, 17, ov, n);
 
-   if (!agx3_bind_compose(enc, AGX3_MN_pixrel, agx3_bind_ep(enc, 0),
-                          is_b(enc) ? NULL : base_c,
-                          is_b(enc) ? 0 : NELEM(base_c), ov, n, out,
-                          len)) {
-      memset(out, 0, AGX3_PIXEL_MAX_LENGTH);
-      *len = 0;
-      return false;
-   }
-   return true;
+   return compose_staged(enc, AGX3_MN_pixrel, agx3_bind_ep(enc, 0),
+                         is_b(enc) ? NULL : base_c,
+                         is_b(enc) ? 0 : NELEM(base_c), ov, n, false, out, len);
 }

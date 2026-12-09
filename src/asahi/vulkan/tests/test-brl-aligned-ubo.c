@@ -208,6 +208,204 @@ main(void)
                            &used_element_path) == 0);
    CHECK(!used_element_path);
 
+   /* Record bounds sharing: sibling loads in a 64-byte (4-element) record or
+    * 32-byte (2-element even-stride) group must share bounds checks/selects
+    * after CSE while keeping exact addresses across bounds and 32-bit wrap. */
+   {
+      enum record_case {
+         CASE_SHIFT3_OR,
+         CASE_WRAP_IOR_IADD,
+         CASE_STRIDE6_PAIR,
+         CASE_NONDISJOINT_IOR,
+      };
+      const struct {
+         enum record_case kind;
+         unsigned num_loads;
+         unsigned expected_checks;
+      } cases[] = {
+         {CASE_SHIFT3_OR, 4, 1},
+         {CASE_WRAP_IOR_IADD, 4, 1},
+         {CASE_STRIDE6_PAIR, 6, 3},
+         {CASE_NONDISJOINT_IOR, 1, 1},
+      };
+
+      const uint32_t test_bounds[] = {0, 1, 64, 65, 128, 4160, 65536, 131072};
+      const uint32_t test_xs[] = {0u, 1u, 2u, 3u, 511u, 512u, 0x1fffffffu,
+                                  0x2aaaaaaau, 0x3fffffffu, 0xffffffffu};
+
+      for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ci++) {
+         static const nir_shader_compiler_options options = {0};
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &options, "aligned-ubo-record-share");
+         nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                             .base = 0, .range = 4);
+         nir_def *loaded_bound = nir_load_push_constant(
+            &b, 1, 32, nir_imm_int(&b, 0), .base = 4, .range = 4);
+         nir_def *desc = nir_vec4(&b, nir_imm_int(&b, (uint32_t)BASE),
+                                  nir_imm_int(&b, (uint32_t)(BASE >> 32)),
+                                  loaded_bound, nir_imm_int(&b, 0));
+         const struct glsl_type *arr = glsl_array_type(
+            glsl_vector_type(GLSL_TYPE_UINT, 4), MAX_RANGE / 16, 16);
+         struct glsl_struct_field field = {.type = arr, .name = "a", .offset = 0};
+         const struct glsl_type *block =
+            glsl_struct_type(&field, 1, "Ubo", false);
+         nir_deref_instr *root =
+            nir_build_deref_cast(&b, desc, nir_var_mem_ubo, block, 0);
+         root->cast.align_mul = RECORD;
+         root->cast.align_offset = 0;
+         nir_deref_instr *member = nir_build_deref_struct(&b, root, 0);
+
+         nir_def *idxs[6] = {NULL};
+         switch (cases[ci].kind) {
+         case CASE_SHIFT3_OR: {
+            nir_def *s = nir_ishl_imm(&b, x, 3);
+            idxs[0] = nir_ior_imm(&b, s, 4);
+            idxs[1] = nir_ior_imm(&b, s, 5);
+            idxs[2] = nir_ior_imm(&b, s, 6);
+            idxs[3] = nir_ior_imm(&b, s, 7);
+            break;
+         }
+         case CASE_WRAP_IOR_IADD: {
+            nir_def *s = nir_ishl_imm(&b, x, 2);
+            idxs[0] = nir_iadd_imm(&b, nir_ior_imm(&b, s, 3), 1);
+            idxs[1] = nir_iadd_imm(&b, nir_ior_imm(&b, s, 1), 4);
+            idxs[2] = nir_iadd_imm(&b, nir_ior_imm(&b, s, 1), 5);
+            idxs[3] = nir_iadd_imm(&b, nir_ior_imm(&b, s, 3), 4);
+            break;
+         }
+         case CASE_STRIDE6_PAIR: {
+            nir_def *s = nir_imul_imm(&b, x, 6);
+            for (unsigned k = 0; k < 6; k++)
+               idxs[k] = nir_iadd_imm(&b, s, 256 + k);
+            break;
+         }
+         case CASE_NONDISJOINT_IOR: {
+            /* tz(x << 2) == 2, so | 5 is NOT disjoint from bit 2 and must not
+             * peel as + 5. */
+            idxs[0] = nir_ior_imm(&b, nir_ishl_imm(&b, x, 2), 5);
+            break;
+         }
+         }
+
+         for (unsigned k = 0; k < cases[ci].num_loads; k++) {
+            nir_deref_instr *d = nir_build_deref_array(&b, member, idxs[k]);
+            nir_def *v = nir_load_deref(&b, d);
+            nir_store_global(&b, v, nir_imm_int64(&b, 0x8000 + k * 16),
+                             .align_mul = 16, .write_mask = 0xf);
+         }
+
+         CHECK(hk_lower_aligned_ubo_nir(b.shader, 0));
+         nir_validate_shader(b.shader, "after record-share hk_lower_aligned_ubo_nir");
+
+         bool cse_progress;
+         do {
+            cse_progress = false;
+            NIR_PASS(cse_progress, b.shader, nir_opt_copy_prop);
+            NIR_PASS(cse_progress, b.shader, nir_opt_cse);
+            NIR_PASS(cse_progress, b.shader, nir_opt_dce);
+         } while (cse_progress);
+
+         unsigned ults = 0, masks = 0;
+         nir_foreach_function_impl(impl, b.shader) {
+            nir_foreach_block(bb, impl) {
+               nir_foreach_instr(instr, bb) {
+                  if (instr->type != nir_instr_type_alu)
+                     continue;
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  if (alu->op == nir_op_ult)
+                     ults++;
+                  if (alu->op == nir_op_iand) {
+                     for (unsigned s = 0; s < 2; s++) {
+                        if (nir_src_is_const(alu->src[s].src) &&
+                            nir_src_as_uint(alu->src[s].src) ==
+                               MAX_RANGE / 16 - 1)
+                           masks++;
+                     }
+                  }
+               }
+            }
+         }
+         CHECK(ults == cases[ci].expected_checks);
+         CHECK(masks == cases[ci].expected_checks);
+
+         for (unsigned bi = 0; bi < ARRAY_SIZE(test_bounds); bi++) {
+            const uint32_t bound = test_bounds[bi];
+            uint32_t elems = ((bound + 63u) / 64u) * 4u;
+            if (elems > MAX_RANGE / 16)
+               elems = MAX_RANGE / 16;
+
+            for (unsigned xi = 0; xi < ARRAY_SIZE(test_xs); xi++) {
+               const uint32_t xv = test_xs[xi];
+               nir_shader *clone = nir_shader_clone(NULL, b.shader);
+               nir_function_impl *cimpl = nir_shader_get_entrypoint(clone);
+               nir_builder cb = nir_builder_at(nir_before_impl(cimpl));
+               nir_foreach_block(bb, cimpl) {
+                  nir_foreach_instr_safe(instr, bb) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if (intr->intrinsic != nir_intrinsic_load_push_constant)
+                        continue;
+                     uint32_t imm = nir_intrinsic_base(intr) == 0 ? xv : bound;
+                     nir_def_rewrite_uses(&intr->def, nir_imm_int(&cb, imm));
+                     nir_instr_remove(instr);
+                  }
+               }
+               bool p;
+               do {
+                  p = false;
+                  NIR_PASS(p, clone, nir_opt_copy_prop);
+                  NIR_PASS(p, clone, nir_opt_constant_folding);
+                  NIR_PASS(p, clone, nir_opt_algebraic);
+                  NIR_PASS(p, clone, nir_opt_dce);
+               } while (p);
+
+               uint32_t expected_idxs[6] = {0};
+               switch (cases[ci].kind) {
+               case CASE_SHIFT3_OR:
+                  for (unsigned k = 0; k < 4; k++)
+                     expected_idxs[k] = (xv << 3) | (4u + k);
+                  break;
+               case CASE_WRAP_IOR_IADD:
+                  expected_idxs[0] = ((xv << 2) | 3u) + 1u;
+                  expected_idxs[1] = ((xv << 2) | 1u) + 4u;
+                  expected_idxs[2] = ((xv << 2) | 1u) + 5u;
+                  expected_idxs[3] = ((xv << 2) | 3u) + 4u;
+                  break;
+               case CASE_STRIDE6_PAIR:
+                  for (unsigned k = 0; k < 6; k++)
+                     expected_idxs[k] = xv * 6u + 256u + k;
+                  break;
+               case CASE_NONDISJOINT_IOR:
+                  expected_idxs[0] = (xv << 2) | 5u;
+                  break;
+               }
+
+               unsigned k = 0;
+               nir_foreach_block(bb, cimpl) {
+                  nir_foreach_instr(instr, bb) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if (intr->intrinsic != nir_intrinsic_load_global_constant)
+                        continue;
+                     CHECK(k < cases[ci].num_loads);
+                     CHECK(nir_src_is_const(intr->src[0]));
+                     const uint32_t idx = expected_idxs[k];
+                     const uint64_t expected_addr =
+                        (idx < elems ? BASE : zero) + ((idx & 4095u) * 16u);
+                     CHECK(nir_src_as_uint(intr->src[0]) == expected_addr);
+                     k++;
+                  }
+               }
+               CHECK(k == cases[ci].num_loads);
+               ralloc_free(clone);
+            }
+         }
+         ralloc_free(b.shader);
+      }
+   }
+
    glsl_type_singleton_decref();
    printf("brl_aligned_ubo: OK\n");
    return 0;

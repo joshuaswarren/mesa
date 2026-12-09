@@ -455,7 +455,7 @@ TEST(HalfBitfieldExtract, VectorComponentsDoNotPairAcrossChannels)
  * keep their offsets within the local load's immediate); the byte unpack must
  * cost the same integer-pipe work either way. */
 static unsigned
-g16g_shared_unpack_ic(unsigned stride_B)
+shared_unpack_ic(enum agx_chip chip, unsigned stride_B)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "rgba8-shared-row");
@@ -493,11 +493,14 @@ g16g_shared_unpack_ic(unsigned stride_B)
                     .align_mul = 4);
 
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G16G;
-   key.dev.encoding = agx_chip_isa_encoding(AGX_CHIP_G16G);
+   key.dev.chip = chip;
+   key.dev.encoding = agx_chip_isa_encoding(chip);
    key.reserved_preamble = 4;
    key.no_preamble = true;
-   agx_preprocess_nir_native(b.shader, AGX_CHIP_G16G);
+   if (agx_chip_native_agx3(chip))
+      agx_preprocess_nir_native(b.shader, chip);
+   else
+      agx_preprocess_nir_for_encoding(b.shader, key.dev.encoding);
    struct agx_shader_part part = {};
    EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
    const unsigned ic = part.info.stats.ic;
@@ -508,8 +511,154 @@ g16g_shared_unpack_ic(unsigned stride_B)
 
 TEST(HalfBitfieldExtract, G16GVectorizedRowMatchesStridedRow)
 {
-   const unsigned vectorized = g16g_shared_unpack_ic(4);
-   const unsigned strided = g16g_shared_unpack_ic(32);
+   const unsigned vectorized = shared_unpack_ic(AGX_CHIP_G16G, 4);
+   const unsigned strided = shared_unpack_ic(AGX_CHIP_G16G, 32);
    EXPECT_GT(strided, 0u);
    EXPECT_EQ(vectorized, strided);
+}
+
+TEST(HalfBitfieldExtract, AGX2VectorizedRowMatchesStridedRow)
+{
+   const unsigned vectorized = shared_unpack_ic(AGX_CHIP_G13G, 4);
+   const unsigned strided = shared_unpack_ic(AGX_CHIP_G13G, 32);
+   EXPECT_GT(strided, 0u);
+   EXPECT_EQ(vectorized, strided);
+   /* Without agx_nir_opt_half_bitfield_extract each tap pays 3 IC ops instead of 1. */
+   EXPECT_LE(vectorized, 160u);
+}
+
+static nir_def *
+build_scalar_iadd_with_vec_const_lane(nir_builder *b, nir_def *x,
+                                      uint32_t lane0, uint32_t lane1,
+                                      unsigned swiz)
+{
+   nir_def *vc = nir_imm_ivec2(b, lane0, lane1);
+   nir_alu_instr *add = nir_alu_instr_create(b->shader, nir_op_iadd);
+   nir_def_init(&add->instr, &add->def, 1, 32);
+   add->src[0].src = nir_src_for_ssa(x);
+   add->src[1].src = nir_src_for_ssa(vc);
+   add->src[1].swizzle[0] = swiz;
+   nir_builder_instr_insert(b, &add->instr);
+   return &add->def;
+}
+
+static nir_def *
+build_scalar_imadshl_with_vec_shift_lane(nir_builder *b, nir_def *a,
+                                         nir_def *m, nir_def *c,
+                                         uint32_t lane0, uint32_t lane1,
+                                         unsigned swiz)
+{
+   nir_def *vc = nir_imm_ivec2(b, lane0, lane1);
+   nir_alu_instr *mad = nir_alu_instr_create(b->shader, nir_op_imadshl_agx);
+   nir_def_init(&mad->instr, &mad->def, 1, 32);
+   mad->src[0].src = nir_src_for_ssa(a);
+   mad->src[1].src = nir_src_for_ssa(m);
+   mad->src[2].src = nir_src_for_ssa(c);
+   mad->src[3].src = nir_src_for_ssa(vc);
+   mad->src[3].swizzle[0] = swiz;
+   nir_builder_instr_insert(b, &mad->instr);
+   return &mad->def;
+}
+
+TEST(HalfBitfieldExtract, VectorConstIaddConsumerDoesNotAbortAndHonorsSwizzle)
+{
+   /* Lane 1 == 10 (<= 255): must not abort and must refuse lowering. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "vec-const-iadd-small");
+      nir_def *p = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_def *hi =
+         nir_ubitfield_extract(&b, p, nir_imm_int(&b, 16), nir_imm_int(&b, 8));
+      nir_def *sum = build_scalar_iadd_with_vec_const_lane(&b, hi, 1000, 10, 1);
+      nir_store_global(&b, sum, nir_imm_int64(&b, 8), .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before vec-const-iadd-small");
+      EXPECT_FALSE(agx_nir_opt_half_bitfield_extract(b.shader));
+      nir_validate_shader(b.shader, "after vec-const-iadd-small");
+      ralloc_free(b.shader);
+   }
+
+   /* Lane 1 == 1000 (> 255): must not abort and must lower via unpack_y. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "vec-const-iadd-large");
+      nir_def *p = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_def *hi =
+         nir_ubitfield_extract(&b, p, nir_imm_int(&b, 16), nir_imm_int(&b, 8));
+      nir_def *sum = build_scalar_iadd_with_vec_const_lane(&b, hi, 10, 1000, 1);
+      nir_store_global(&b, sum, nir_imm_int64(&b, 8), .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before vec-const-iadd-large");
+      EXPECT_TRUE(agx_nir_opt_half_bitfield_extract(b.shader));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_alu(b.shader, nir_op_ubitfield_extract), 0u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_y), 1u);
+      nir_validate_shader(b.shader, "after vec-const-iadd-large");
+      ralloc_free(b.shader);
+   }
+
+   /* Pass 1 paired lo/hi with swizzled vector constant on lo consumer. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "vec-const-iadd-paired");
+      nir_def *p = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_def *lo =
+         nir_ubitfield_extract(&b, p, nir_imm_int(&b, 8), nir_imm_int(&b, 8));
+      nir_def *hi = nir_ushr_imm(&b, p, 24);
+      nir_def *s0 = build_scalar_iadd_with_vec_const_lane(&b, lo, 10, 1000, 1);
+      nir_def *s1 = nir_iadd_imm(&b, hi, 1000);
+      nir_store_global(&b, nir_iadd(&b, s0, s1), nir_imm_int64(&b, 8), .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before vec-const-iadd-paired");
+      EXPECT_TRUE(agx_nir_opt_half_bitfield_extract(b.shader));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_alu(b.shader, nir_op_ubitfield_extract), 0u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_ushr), 1u);
+      nir_validate_shader(b.shader, "after vec-const-iadd-paired");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(HalfBitfieldExtract, VectorConstImadshlShiftDoesNotAbortAndHonorsSwizzle)
+{
+   /* Shift lane 1 == 0: must not abort and must lower via unpack_y. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "vec-const-imadshl-zero");
+      nir_def *p = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_def *m = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 4), .align_mul = 4);
+      nir_def *c = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 8), .align_mul = 4);
+      nir_def *hi =
+         nir_ubitfield_extract(&b, p, nir_imm_int(&b, 16), nir_imm_int(&b, 8));
+      nir_def *res =
+         build_scalar_imadshl_with_vec_shift_lane(&b, hi, m, c, 1, 0, 1);
+      nir_store_global(&b, res, nir_imm_int64(&b, 12), .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before vec-const-imadshl-zero");
+      EXPECT_TRUE(agx_nir_opt_half_bitfield_extract(b.shader));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count_alu(b.shader, nir_op_ubitfield_extract), 0u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_y), 1u);
+      nir_validate_shader(b.shader, "after vec-const-imadshl-zero");
+      ralloc_free(b.shader);
+   }
+
+   /* Shift lane 1 == 1 (!= 0): must not abort and must refuse lowering. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "vec-const-imadshl-nonzero");
+      nir_def *p = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_def *m = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 4), .align_mul = 4);
+      nir_def *c = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 8), .align_mul = 4);
+      nir_def *hi =
+         nir_ubitfield_extract(&b, p, nir_imm_int(&b, 16), nir_imm_int(&b, 8));
+      nir_def *res =
+         build_scalar_imadshl_with_vec_shift_lane(&b, hi, m, c, 0, 1, 1);
+      nir_store_global(&b, res, nir_imm_int64(&b, 12), .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before vec-const-imadshl-nonzero");
+      EXPECT_FALSE(agx_nir_opt_half_bitfield_extract(b.shader));
+      nir_validate_shader(b.shader, "after vec-const-imadshl-nonzero");
+      ralloc_free(b.shader);
+   }
 }

@@ -17,14 +17,13 @@
 #include "util/u_dynarray.h"
 
 static bool
-def_outside_loop(nir_def *def, nir_loop *loop)
+def_dominates_preheader(nir_def *def, nir_loop *loop)
 {
-   for (nir_cf_node *node = nir_def_block(def)->cf_node.parent; node;
-        node = node->parent) {
-      if (node == &loop->cf_node)
-         return false;
-   }
-   return true;
+   nir_block *preheader = nir_loop_predecessor_block(loop);
+   if (nir_block_ends_in_jump(preheader) ||
+       nir_block_is_unreachable(preheader))
+      return false;
+   return nir_block_dominates(nir_def_block(def), preheader);
 }
 
 /* Match `load_root_agx` + optional 64-bit constant offset. */
@@ -74,6 +73,10 @@ is_invariant_uniform_load(nir_scalar s, nir_intrinsic_op *op_out,
 
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(nir_def_instr(s.def));
    if (intr->intrinsic == nir_intrinsic_load_push_constant) {
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+         return false;
       nir_scalar off = nir_scalar_resolved(intr->src[0].ssa, 0);
       if (!nir_scalar_is_const(off))
          return false;
@@ -92,6 +95,10 @@ is_invariant_uniform_load(nir_scalar s, nir_intrinsic_op *op_out,
       return true;
    }
    if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+      enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+      if (!(acc & ACCESS_CAN_SPECULATE) ||
+          (acc & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+         return false;
       uint64_t off = 0;
       if (!match_root_const_addr(nir_scalar_resolved(intr->src[0].ssa, 0),
                                  &off))
@@ -109,7 +116,7 @@ static bool
 scalar_loop_invariant(nir_scalar s, nir_loop *loop, unsigned depth)
 {
    s = nir_scalar_chase_movs(s);
-   if (nir_scalar_is_const(s) || def_outside_loop(s.def, loop) ||
+   if (nir_scalar_is_const(s) || def_dominates_preheader(s.def, loop) ||
        is_invariant_uniform_load(s, NULL, NULL))
       return true;
    if (!depth || !nir_scalar_is_alu(s))
@@ -147,7 +154,7 @@ materialize_divisor_in_preheader(nir_builder *b_pre, nir_scalar div,
                                  nir_loop *loop)
 {
    div = nir_scalar_chase_movs(div);
-   if (def_outside_loop(div.def, loop))
+   if (def_dominates_preheader(div.def, loop))
       return nir_channel(b_pre, div.def, div.comp);
 
    nir_intrinsic_instr *orig = nir_instr_as_intrinsic(nir_def_instr(div.def));
@@ -260,7 +267,13 @@ match_zero_unit_loop(nir_loop *loop, struct unit_iv_loop *out)
    nir_block *preheader = nir_loop_predecessor_block(loop);
    nir_block *header = nir_loop_first_block(loop);
    nir_block *latch = nir_loop_last_block(loop);
-   if (nir_block_num_preds(header) != 2 || nir_block_ends_in_jump(latch))
+   if (nir_block_ends_in_jump(preheader) ||
+       nir_block_is_unreachable(preheader) ||
+       nir_block_ends_in_jump(header) ||
+       nir_block_is_unreachable(header) ||
+       nir_block_ends_in_jump(latch) ||
+       nir_block_is_unreachable(latch) ||
+       nir_block_num_preds(header) != 2)
       return false;
 
    nir_cf_node *top_node = nir_cf_node_next(&header->cf_node);
@@ -285,7 +298,7 @@ match_zero_unit_loop(nir_loop *loop, struct unit_iv_loop *out)
       nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
       bool break_when_true = break_in_then;
       while (nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_inot) {
-         cond = nir_scalar_chase_alu_src(cond, 0);
+         cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
          break_when_true = !break_when_true;
       }
       if (!nir_scalar_is_alu(cond))
@@ -419,7 +432,7 @@ divisor_is_known_nonneg(nir_shader *shader, struct hash_table *range_ht,
       nir_scalar cond = nir_scalar_resolved(nif->condition.ssa, 0);
       bool truth = in_then;
       while (nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_inot) {
-         cond = nir_scalar_chase_alu_src(cond, 0);
+         cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
          truth = !truth;
       }
       if (!nir_scalar_is_alu(cond))
@@ -469,6 +482,7 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
    struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
 
    nir_foreach_function_impl(impl, shader) {
+      nir_metadata_require(impl, nir_metadata_dominance);
       bool progress = false;
       struct util_dynarray loops;
       util_dynarray_init(&loops, NULL);
@@ -490,6 +504,8 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
          struct util_dynarray targets;
          util_dynarray_init(&targets, NULL);
          nir_foreach_block_in_cf_node(block, &ul.loop->cf_node) {
+            if (nir_block_is_unreachable(block))
+               continue;
             nir_foreach_instr(instr, block) {
                if (instr->type != nir_instr_type_alu)
                   continue;
@@ -513,7 +529,7 @@ agx_nir_opt_iv_divmod(nir_shader *shader)
                   continue;
                /* Leave compile-time constant divisors to nir_opt_idiv_const. */
                if (nir_scalar_is_const(div) ||
-                   (!def_outside_loop(div.def, ul.loop) &&
+                   (!def_dominates_preheader(div.def, ul.loop) &&
                     !is_invariant_uniform_load(div, NULL, NULL)))
                   continue;
 

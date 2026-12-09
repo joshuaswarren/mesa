@@ -629,6 +629,17 @@ format_and_modifier_supported(struct pipe_screen *pscreen, enum pipe_format form
    if (!pscreen->is_dmabuf_modifier_supported)
       return true;
 
+#ifdef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+   /* Interchange frames are compressed and can only be sampled: never
+    * import one as a render target when the driver says external-only.
+    */
+   if (modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE) {
+      bool external_only = false;
+      return pscreen->is_dmabuf_modifier_supported(pscreen, modifier, format,
+                                                   &external_only) &&
+             !(external_only && (bind & PIPE_BIND_RENDER_TARGET));
+   }
+#endif
    if (pscreen->is_dmabuf_modifier_supported(pscreen, modifier, format, NULL))
       return true;
    if (modifier == DRM_FORMAT_MOD_INVALID)
@@ -827,6 +838,13 @@ dri_create_image_from_winsys(struct dri_screen *screen,
       templ.next = img->texture;
       templ.width0 = width >> map->planes[i].width_shift;
       templ.height0 = height >> map->planes[i].height_shift;
+#ifdef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+      /* Interchange chroma covers odd edges: round up like the exporter */
+      if (use_lowered && modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE) {
+         templ.width0 = DIV_ROUND_UP(width, 1u << map->planes[i].width_shift);
+         templ.height0 = DIV_ROUND_UP(height, 1u << map->planes[i].height_shift);
+      }
+#endif
       if (use_lowered)
          templ.format = map->planes[i].dri_format;
       else
@@ -857,6 +875,11 @@ dri_create_image_from_winsys(struct dri_screen *screen,
       img->texture = tex;
    }
 
+#ifdef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+   /* The decoded planes hold 10-bit samples in the high bits of 16-bit words. */
+   img->p030_as_p010 = use_lowered && map->pipe_format == PIPE_FORMAT_P030 &&
+                       modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+#endif
    img->level = 0;
    img->layer = 0;
    img->use = 0;
@@ -1370,6 +1393,7 @@ dri2_dup_image(struct dri_image *image, void *loaderPrivate)
    img->layer = image->layer;
    img->dri_format = image->dri_format;
    img->dri_fourcc = image->dri_fourcc;
+   img->p030_as_p010 = image->p030_as_p010;
    img->internal_format = image->internal_format;
    img->use = image->use;
    img->in_fence_fd = (image->in_fence_fd > 0) ?
@@ -1462,8 +1486,10 @@ dri_query_dma_buf_modifiers(struct dri_screen *screen, int fourcc, int max,
                                          external_only, count);
          if (!native_sampling && external_only) {
             /* To support it using YUV lowering, we need it to be samplerExternalOES.
+             * Only entries that were written: *count is the full count when
+             * max is 0.
              */
-            for (int i = 0; i < *count; i++)
+            for (int i = 0; i < MIN2(max, *count); i++)
                external_only[i] = true;
          }
       } else {

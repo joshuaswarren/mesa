@@ -12,8 +12,9 @@
 #define HK_SHARED_ZERO_INIT_MAX_BYTES   (64u * 1024u)
 #define HK_SHARED_ZERO_INIT_MAX_DWORDS  (HK_SHARED_ZERO_INIT_MAX_BYTES / 4u)
 #define HK_SHARED_ZERO_INIT_MAX_THREADS 1024u
-#define HK_SHARED_ZERO_INIT_MAX_ITERS   64u
-#define HK_SHARED_ZERO_INIT_MAX_DEPTH   16u
+#define HK_SHARED_ZERO_INIT_MAX_ITERS      64u
+#define HK_SHARED_ZERO_INIT_MAX_DEPTH      16u
+#define HK_SHARED_ZERO_INIT_MAX_EVAL_NODES 128u
 
 struct count_loop {
    nir_def *iv;
@@ -23,19 +24,46 @@ struct count_loop {
    bool is_unsigned;
 };
 
+static bool
+alu_op_supported(nir_op op, unsigned dst_bits)
+{
+   switch (op) {
+   case nir_op_mov:
+   case nir_op_u2u32:
+   case nir_op_i2i32:
+   case nir_op_u2u16:
+      return true;
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_imul:
+   case nir_op_amul:
+   case nir_op_imad:
+   case nir_op_ishl:
+   case nir_op_ushr:
+   case nir_op_iand:
+   case nir_op_ior:
+      return dst_bits == 32;
+   default:
+      return false;
+   }
+}
+
 /* Evaluate a pure workgroup-local integer expression for thread (x, y, z, idx)
  * and optional counting-loop induction variable iv_val, matching exact 32-bit
  * GPU wrap-around semantics. The result is the value zero-extended from
  * def->bit_size. Arithmetic is only evaluated at 32 bits. Returns false on any
- * non-local or unsupported op. */
+ * non-local or unsupported op, or when the per-evaluation node budget runs out.
+ */
 static bool
-eval_u32(nir_def *def, uint8_t swiz, nir_def *iv, uint32_t x, uint32_t y,
-         uint32_t z, uint32_t idx, uint32_t iv_val, unsigned depth,
-         uint32_t *out)
+eval_u32_rec(nir_def *def, uint8_t swiz, nir_def *iv, uint32_t x, uint32_t y,
+             uint32_t z, uint32_t idx, uint32_t iv_val, unsigned depth,
+             unsigned *budget, uint32_t *out)
 {
    if (!def || swiz >= def->num_components ||
-       depth > HK_SHARED_ZERO_INIT_MAX_DEPTH)
+       depth > HK_SHARED_ZERO_INIT_MAX_DEPTH || !budget || !*budget)
       return false;
+
+   --*budget;
 
    if (iv && def == iv) {
       if (swiz != 0)
@@ -83,9 +111,12 @@ eval_u32(nir_def *def, uint8_t swiz, nir_def *iv, uint32_t x, uint32_t y,
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
           alu->op == nir_op_vec4) {
-         return eval_u32(alu->src[swiz].src.ssa, alu->src[swiz].swizzle[0], iv,
-                         x, y, z, idx, iv_val, depth + 1, out);
+         return eval_u32_rec(alu->src[swiz].src.ssa, alu->src[swiz].swizzle[0],
+                             iv, x, y, z, idx, iv_val, depth + 1, budget, out);
       }
+
+      if (!alu_op_supported(alu->op, alu->def.bit_size))
+         return false;
 
       const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
       if (nsrc == 0 || nsrc > 3)
@@ -93,8 +124,8 @@ eval_u32(nir_def *def, uint8_t swiz, nir_def *iv, uint32_t x, uint32_t y,
 
       uint32_t s[3] = {0, 0, 0};
       for (unsigned i = 0; i < nsrc; ++i) {
-         if (!eval_u32(alu->src[i].src.ssa, alu->src[i].swizzle[swiz], iv, x, y,
-                       z, idx, iv_val, depth + 1, &s[i]))
+         if (!eval_u32_rec(alu->src[i].src.ssa, alu->src[i].swizzle[swiz], iv,
+                           x, y, z, idx, iv_val, depth + 1, budget, &s[i]))
             return false;
       }
 
@@ -120,14 +151,6 @@ eval_u32(nir_def *def, uint8_t swiz, nir_def *iv, uint32_t x, uint32_t y,
             return false;
          *out = s[0] & 0xffffu;
          return true;
-      default:
-         break;
-      }
-
-      if (alu->def.bit_size != 32)
-         return false;
-
-      switch (alu->op) {
       case nir_op_iadd:
          *out = s[0] + s[1];
          return true;
@@ -163,13 +186,28 @@ eval_u32(nir_def *def, uint8_t swiz, nir_def *iv, uint32_t x, uint32_t y,
    }
 }
 
+static bool
+eval_u32(nir_def *def, uint8_t swiz, nir_def *iv, uint32_t x, uint32_t y,
+         uint32_t z, uint32_t idx, uint32_t iv_val, uint32_t *out)
+{
+   unsigned budget = HK_SHARED_ZERO_INIT_MAX_EVAL_NODES;
+   return eval_u32_rec(def, swiz, iv, x, y, z, idx, iv_val, 0, &budget, out);
+}
+
 /* Quick structural check that def depends only on constants, local thread
  * coordinates, and optional iv before running per-thread evaluation. */
 static bool
 expr_is_local(nir_def *def, nir_def *iv)
 {
    uint32_t dummy;
-   return eval_u32(def, 0, iv, 0, 0, 0, 0, 0, 0, &dummy);
+   return eval_u32(def, 0, iv, 0, 0, 0, 0, 0, &dummy);
+}
+
+static bool
+src_deref_may_be_shared(nir_src src)
+{
+   nir_deref_instr *deref = nir_src_as_deref(src);
+   return !deref || nir_deref_mode_may_be(deref, nir_var_mem_shared);
 }
 
 static bool
@@ -184,13 +222,31 @@ instr_blocks_elision(const nir_instr *instr)
    switch (intr->intrinsic) {
    case nir_intrinsic_load_shared:
    case nir_intrinsic_load_shared_ir3:
+   case nir_intrinsic_load_shared2_amd:
+   case nir_intrinsic_load_shared_block_intel:
+   case nir_intrinsic_load_shared_lock_nv:
+   case nir_intrinsic_load_shared_nv:
+   case nir_intrinsic_load_shared_uniform_block_intel:
+   case nir_intrinsic_load_shared_base_ptr:
    case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_nv:
    case nir_intrinsic_shared_atomic_swap:
+   case nir_intrinsic_shared_atomic_swap_nv:
+   case nir_intrinsic_shared_append_amd:
+   case nir_intrinsic_shared_consume_amd:
+   case nir_intrinsic_cmat_load_shared_nv:
    case nir_intrinsic_terminate:
    case nir_intrinsic_terminate_if:
    case nir_intrinsic_demote:
    case nir_intrinsic_demote_if:
       return true;
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+      return src_deref_may_be_shared(intr->src[0]);
+   case nir_intrinsic_copy_deref:
+   case nir_intrinsic_cmat_load:
+      return src_deref_may_be_shared(intr->src[1]);
    default:
       return false;
    }
@@ -232,6 +288,8 @@ chase_mov(nir_scalar s)
 static nir_scalar
 chase_alu_src(const nir_alu_src *src, unsigned comp)
 {
+   if (comp >= NIR_MAX_VEC_COMPONENTS)
+      return (nir_scalar){0};
    return chase_mov(nir_get_scalar(src->src.ssa, src->swizzle[comp]));
 }
 
@@ -255,6 +313,9 @@ static bool
 match_break_cond(nir_def *cond, bool invert, nir_def *iv, int64_t *limit_out,
                  bool *unsigned_out)
 {
+   if (!cond || cond->num_components != 1 || cond->bit_size != 1)
+      return false;
+
    nir_scalar s = chase_mov(nir_get_scalar(cond, 0));
    nir_alu_instr *alu;
    for (unsigned depth = 0; ; ++depth) {
@@ -265,6 +326,8 @@ match_break_cond(nir_def *cond, bool invert, nir_def *iv, int64_t *limit_out,
          return false;
       if (alu->op != nir_op_inot)
          break;
+      if (alu->def.bit_size != 1)
+         return false;
 
       invert = !invert;
       s = chase_alu_src(&alu->src[0], s.comp);
@@ -437,17 +500,21 @@ mark_store_coverage(nir_intrinsic_instr *intr, const struct count_loop *loop,
       return;
 
    const unsigned comps = util_bitcount(wrmask);
-   if (wrmask != BITFIELD_MASK(comps))
+   if (wrmask != BITFIELD_MASK(comps) || comps > intr->src[0].ssa->num_components)
       return;
    const uint32_t store_bytes = (comps * bit_size) / 8u;
    if (store_bytes == 0 || (store_bytes & 3u))
+      return;
+
+   const int raw_base = nir_intrinsic_base(intr);
+   if (raw_base < 0)
       return;
 
    nir_def *off_def = intr->src[1].ssa;
    if (!expr_is_local(off_def, loop ? loop->iv : NULL))
       return;
 
-   const uint32_t base = (uint32_t)nir_intrinsic_base(intr);
+   const uint32_t base = (uint32_t)raw_base;
    const uint32_t shared_dwords = shared_size / 4u;
    const uint32_t store_dwords = store_bytes / 4u;
 
@@ -457,7 +524,7 @@ mark_store_coverage(nir_intrinsic_instr *intr, const struct count_loop *loop,
             const uint32_t idx = (z * wg[1] + y) * wg[0] + x;
             if (!loop) {
                uint32_t rel = 0;
-               if (!eval_u32(off_def, 0, NULL, x, y, z, idx, 0, 0, &rel))
+               if (!eval_u32(off_def, 0, NULL, x, y, z, idx, 0, &rel))
                   return;
                const uint64_t byte_off = (uint64_t)rel + base;
                if ((byte_off & 3u) || byte_off + store_bytes > shared_size)
@@ -468,8 +535,7 @@ mark_store_coverage(nir_intrinsic_instr *intr, const struct count_loop *loop,
                   covered[(dw + d) / 64u] |= BITFIELD64_BIT((dw + d) % 64u);
             } else {
                uint32_t iv_u = 0;
-               if (!eval_u32(loop->init_def, 0, NULL, x, y, z, idx, 0, 0,
-                             &iv_u))
+               if (!eval_u32(loop->init_def, 0, NULL, x, y, z, idx, 0, &iv_u))
                   return;
                int64_t iv = loop->is_unsigned ? (int64_t)iv_u
                                               : (int64_t)(int32_t)iv_u;
@@ -479,7 +545,7 @@ mark_store_coverage(nir_intrinsic_instr *intr, const struct count_loop *loop,
                      break;
                   uint32_t rel = 0;
                   if (!eval_u32(off_def, 0, loop->iv, x, y, z, idx,
-                                (uint32_t)iv, 0, &rel))
+                                (uint32_t)iv, &rel))
                      return;
                   const uint64_t byte_off = (uint64_t)rel + base;
                   if (!(byte_off & 3u) &&
@@ -516,7 +582,7 @@ all_dwords_covered(const uint64_t *covered, uint32_t shared_dwords)
 bool
 hk_nir_shared_memory_fully_initialized(const nir_shader *nir)
 {
-   if (nir->info.stage != MESA_SHADER_COMPUTE ||
+   if (!nir || nir->info.stage != MESA_SHADER_COMPUTE ||
        nir->info.workgroup_size_variable || nir->info.shared_size == 0 ||
        (nir->info.shared_size & 3u) ||
        nir->info.shared_size > HK_SHARED_ZERO_INIT_MAX_BYTES)
@@ -527,11 +593,17 @@ hk_nir_shared_memory_fully_initialized(const nir_shader *nir)
       nir->info.workgroup_size[1],
       nir->info.workgroup_size[2],
    };
-   const uint32_t local_count = (uint32_t)wg[0] * wg[1] * wg[2];
+   const uint64_t local_count = (uint64_t)wg[0] * wg[1] * wg[2];
    if (!local_count || local_count > HK_SHARED_ZERO_INIT_MAX_THREADS)
       return false;
 
-   const nir_function_impl *impl = nir_shader_get_entrypoint((nir_shader *)nir);
+   const nir_function_impl *impl = NULL;
+   nir_foreach_function(fn, nir) {
+      if (fn->is_entrypoint) {
+         impl = fn->impl;
+         break;
+      }
+   }
    if (!impl)
       return false;
 
@@ -567,8 +639,7 @@ hk_nir_shared_memory_fully_initialized(const nir_shader *nir)
                for (uint32_t x = 0; x < wg[0]; ++x) {
                   const uint32_t idx = (z * wg[1] + y) * wg[0] + x;
                   uint32_t iv_u = 0;
-                  if (!eval_u32(cl.init_def, 0, NULL, x, y, z, idx, 0, 0,
-                                &iv_u))
+                  if (!eval_u32(cl.init_def, 0, NULL, x, y, z, idx, 0, &iv_u))
                      return false;
                   const int64_t iv0 = cl.is_unsigned
                                          ? (int64_t)iv_u

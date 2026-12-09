@@ -7,9 +7,10 @@
  * exact address (the texture's tail offset counts only texture coordinates),
  * and a view of a sparse-residency buffer names the buffer's residency map,
  * from which the shader reads non-resident texels as zero. The views lie in
- * a sparse-residency buffer, which needs no memory. On M5 (argument "m5")
- * a storage buffer descriptor of an address in that buffer names the same
- * map in its sparse map page word; elsewhere that word stays zero.
+ * a sparse-residency buffer, which needs no memory. On G17P/M5 with soft-fault
+ * strict sparse residency (argument "strict" or "m5") a storage buffer
+ * descriptor of an address in that buffer names the same map in its sparse map
+ * page word; elsewhere that word stays zero.
  * Nothing executes on the GPU, so the test also runs under the no-op DRM
  * shim.
  */
@@ -85,7 +86,8 @@ texel_descriptor(VkDescriptorType type, VkDeviceAddress address,
 int
 main(int argc, char **argv)
 {
-   const bool m5 = argc > 1 && !strcmp(argv[1], "m5");
+   const bool expect_ssbo_map =
+      argc > 1 && (!strcmp(argv[1], "m5") || !strcmp(argv[1], "strict"));
 
    const VkApplicationInfo app = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -260,7 +262,7 @@ main(int argc, char **argv)
       EXPECT(word64(desc, 0) == ssbo_info.address,
              "storage buffer: address 0x%llx",
              (unsigned long long)word64(desc, 0));
-      const uint32_t expected = m5 ? map_page : 0;
+      const uint32_t expected = expect_ssbo_map ? map_page : 0;
       EXPECT(map_page != 0 && word32(desc, 12) == expected,
              "storage buffer: map page 0x%x, expected 0x%x", word32(desc, 12),
              expected);
@@ -373,9 +375,9 @@ main(int argc, char **argv)
       memset(orig_ssbo, 0xcd, sizeof(orig_ssbo));
       get_descriptor(dev, &cr_ssbo_get, props.robustStorageBufferDescriptorSize,
                      orig_ssbo);
-      EXPECT(word32(orig_ssbo, 12) == (m5 ? orig_map_page : 0),
+      EXPECT(word32(orig_ssbo, 12) == (expect_ssbo_map ? orig_map_page : 0),
              "capture/replay orig ssbo map page 0x%x, expected 0x%x",
-             word32(orig_ssbo, 12), m5 ? orig_map_page : 0);
+             word32(orig_ssbo, 12), expect_ssbo_map ? orig_map_page : 0);
 
       /* Replaying while the original buffer still holds the addresses must
        * fail cleanly with VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS. */

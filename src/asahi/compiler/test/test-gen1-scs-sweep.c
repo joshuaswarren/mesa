@@ -250,22 +250,38 @@ scan_binary(const struct agx_shader_part *part, enum agx_isa_encoding enc,
             found.fence_at[f] = i;
          }
       }
-      if (i + 14 > end)
+      const size_t scs_len = enc == AGX_ISA_ENCODING_AGX3C ? 16 : 14;
+      if (i + scs_len > end)
          continue;
       struct agx3_scs_touch_desc d;
+      struct agx3_scs_epilogue_desc ep;
       struct agx3_scs_desc load;
-      found.loads += agx3_scs_decode_load(enc, code + i, 14, &load);
-      if (!agx3_scs_decode_touch(enc, code + i, 14, &d))
-         continue;
-      CHECK(seen < count);
-      const struct touch *t = &want[seen];
-      CHECK(d.has_index == t->indexed);
-      CHECK(d.byte_offset == t->offset);
-      CHECK(d.component_mask == (1u << t->words) - 1);
-      CHECK(d.address_selector == t->shift);
-      CHECK(!d.index_kill && !d.base_kill);
-      CHECK(!(d.base_register & 1) && (!d.has_index || !(d.index & 1)));
-      CHECK(!d.has_index || d.index != d.base_register);
+      found.loads += agx3_scs_decode_load(enc, code + i, scs_len, &load);
+      if (enc == AGX_ISA_ENCODING_AGX3C) {
+         if (!agx3_scs_decode_epilogue(enc, code + i, scs_len, &ep))
+            continue;
+         CHECK(seen < count);
+         const struct touch *t = &want[seen];
+         CHECK(t->indexed);
+         CHECK(ep.byte_offset == t->offset);
+         CHECK(ep.component_mask == (1u << t->words) - 1);
+         CHECK(ep.address_selector == t->shift);
+         CHECK(!ep.index_kill && !ep.base_kill && !ep.c_load_marker);
+         CHECK(!(ep.base_register & 1) && !(ep.index & 1));
+         CHECK(ep.index != ep.base_register);
+      } else {
+         if (!agx3_scs_decode_touch(enc, code + i, scs_len, &d))
+            continue;
+         CHECK(seen < count);
+         const struct touch *t = &want[seen];
+         CHECK(d.has_index == t->indexed);
+         CHECK(d.byte_offset == t->offset);
+         CHECK(d.component_mask == (1u << t->words) - 1);
+         CHECK(d.address_selector == t->shift);
+         CHECK(!d.index_kill && !d.base_kill);
+         CHECK(!(d.base_register & 1) && (!d.has_index || !(d.index & 1)));
+         CHECK(!d.has_index || d.index != d.base_register);
+      }
       if (seen == 0)
          found.first_at = i;
       found.last_at = i;
@@ -283,15 +299,17 @@ enum fault {
    FAULT_OFFSET,    /* word-aligned offsets only */
    FAULT_WORDS,     /* one, two or four words */
    FAULT_FLAGS,     /* no other load flag combines with a touch */
-   FAULT_ENCODING,  /* G17P only */
+   FAULT_ENCODING,  /* AGX2 has no SCS touch */
 };
 
 static bool
-compile_touches(const struct touch *want, unsigned count, enum fault fault)
+compile_touches_enc(const struct touch *want, unsigned count, enum fault fault,
+                    enum agx_chip chip, enum agx_isa_encoding enc)
 {
-   const bool g17p = fault != FAULT_ENCODING;
-   const enum agx_isa_encoding enc = g17p ? AGX_ISA_ENCODING_AGX3B
-                                          : AGX_ISA_ENCODING_AGX3C;
+   if (fault == FAULT_ENCODING) {
+      chip = AGX_CHIP_G13G;
+      enc = AGX_ISA_ENCODING_AGX2;
+   }
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
       &agx_nir_options, "Gen1 SCS touch");
    b.shader->info.workgroup_size[0] = 64;
@@ -336,12 +354,12 @@ compile_touches(const struct touch *want, unsigned count, enum fault fault)
    }
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {
-      .dev = {.chip = g17p ? AGX_CHIP_G17P : AGX_CHIP_G17S, .encoding = enc},
+      .dev = {.chip = chip, .encoding = enc},
       .no_preamble = true,
    };
    struct agx_shader_part part = {0};
    const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
-   printf("touches=%u fault=%u: %s %s\n", count, fault,
+   printf("touches=%u fault=%u enc=%u: %s %s\n", count, fault, enc,
           ok ? "compiled" : "refused", ok ? "" : agx_last_compile_refusal());
    if (ok) {
       /* No ordinary SCS load, and one fence of each scope: the launch scope
@@ -357,6 +375,13 @@ compile_touches(const struct touch *want, unsigned count, enum fault fault)
    free(part.binary);
    ralloc_free(b.shader);
    return ok;
+}
+
+static bool
+compile_touches(const struct touch *want, unsigned count, enum fault fault)
+{
+   return compile_touches_enc(want, count, fault, AGX_CHIP_G17P,
+                              AGX_ISA_ENCODING_AGX3B);
 }
 
 /* The lowered query kernel through the back end. Returns its size. */
@@ -425,6 +450,28 @@ backend_cases(void)
    ++cases;
    for (enum fault f = FAULT_USED; f <= FAULT_ENCODING; ++f, ++cases)
       CHECK(!compile_touches(want, count, f));
+
+   /* AGX3C compiles indexed touches to the SCS epilogue form (including the
+    * exact 7-row M5 sweep: 4 rows of s3 + 3 rows of s10 header/committed hit
+    * bracketed by traversal barriers) and refuses unindexed (base-only)
+    * touches. */
+   const unsigned agx3c_idx = expected(0x3, NULL, 0, want);
+   CHECK(compile_touches_enc(want, agx3c_idx, FAULT_NONE, AGX_CHIP_G17S,
+                             AGX_ISA_ENCODING_AGX3C));
+   ++cases;
+   static const struct touch m5_sweep[7] = {
+      {true, 0x0000, 4, 4}, {true, 0x0200, 4, 4},
+      {true, 0x0400, 4, 4}, {true, 0x0600, 4, 4},
+      {true, 0x0000, 4, 4}, {true, 0x0200, 4, 4},
+      {true, 0x0400, 4, 4},
+   };
+   CHECK(compile_touches_enc(m5_sweep, ARRAY_SIZE(m5_sweep), FAULT_NONE,
+                             AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C));
+   ++cases;
+   const unsigned agx3c_base = expected(0x13, NULL, 0, want);
+   CHECK(!compile_touches_enc(want, agx3c_base, FAULT_NONE, AGX_CHIP_G17S,
+                              AGX_ISA_ENCODING_AGX3C));
+   ++cases;
 
    /* The query kernel ends with its sweep, behind one more traversal
     * barrier of each scope, the last of them behind the last load. */

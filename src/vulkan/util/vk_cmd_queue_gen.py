@@ -169,6 +169,7 @@ struct vk_cmd_queue_entry {
 % endfor
 
 void vk_free_queue(struct vk_cmd_queue *queue);
+void vk_cmd_queue_reset(struct vk_cmd_queue *queue);
 
 static inline void
 vk_cmd_queue_init(struct vk_cmd_queue *queue)
@@ -181,13 +182,6 @@ vk_cmd_queue_init(struct vk_cmd_queue *queue)
    util_dynarray_init(&queue->pipeline_layouts, NULL);
    util_dynarray_init(&queue->update_templates, NULL);
    util_dynarray_init(&queue->set_layouts, NULL);
-}
-
-static inline void
-vk_cmd_queue_reset(struct vk_cmd_queue *queue)
-{
-   vk_free_queue(queue);
-   vk_cmd_queue_init(queue);
 }
 
 static inline void
@@ -418,20 +412,37 @@ ${get_params_copy(c, types)}}
 
 % endfor
 
-void
-vk_free_queue(struct vk_cmd_queue *queue)
+static void
+vk_cmd_queue_unref_objects(struct vk_cmd_queue *queue)
 {
    struct vk_command_buffer *cmd_buffer =
       container_of(queue, struct vk_command_buffer, cmd_queue);
 
    util_dynarray_foreach(&queue->pipeline_layouts, void*, layout)
       vk_pipeline_layout_unref(cmd_buffer->base.device, *layout);
-   util_dynarray_fini(&queue->pipeline_layouts);
    util_dynarray_foreach(&queue->update_templates, void*, templ)
       vk_descriptor_update_template_unref(cmd_buffer->base.device, *templ);
-   util_dynarray_fini(&queue->update_templates);
    util_dynarray_foreach(&queue->set_layouts, void*, layout)
       vk_descriptor_set_layout_unref(cmd_buffer->base.device, *layout);
+}
+
+void
+vk_cmd_queue_reset(struct vk_cmd_queue *queue)
+{
+   vk_cmd_queue_unref_objects(queue);
+   util_dynarray_clear(&queue->pipeline_layouts);
+   util_dynarray_clear(&queue->update_templates);
+   util_dynarray_clear(&queue->set_layouts);
+   list_inithead(&queue->cmds);
+   linear_reset_context(queue->ctx);
+}
+
+void
+vk_free_queue(struct vk_cmd_queue *queue)
+{
+   vk_cmd_queue_unref_objects(queue);
+   util_dynarray_fini(&queue->pipeline_layouts);
+   util_dynarray_fini(&queue->update_templates);
    util_dynarray_fini(&queue->set_layouts);
    linear_free_context(queue->ctx);
 }

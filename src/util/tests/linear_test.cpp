@@ -89,3 +89,57 @@ TEST(LinearAlloc, Options)
 
    ralloc_free(ctx);
 }
+
+TEST(LinearAlloc, ResetContext)
+{
+   void *ctx = ralloc_context(NULL);
+
+   linear_opts opts = {};
+   opts.min_buffer_size = 4096;
+
+   linear_ctx *lin_ctx = linear_context_with_opts(ctx, &opts);
+   ASSERT_NE(lin_ctx, nullptr);
+
+#ifndef NDEBUG
+   const size_t base_total = ralloc_total_size(lin_ctx);
+#endif
+
+   /* Reset with only inline allocations reuses the exact same inline buffer. */
+   char *first = (char *)linear_alloc_child(lin_ctx, 256);
+   ASSERT_NE(first, nullptr);
+   memset(first, 0xaa, 256);
+
+   linear_reset_context(lin_ctx);
+   char *reused = (char *)linear_alloc_child(lin_ctx, 256);
+   EXPECT_EQ(reused, first);
+
+   /* Overflow into child buffers, then reset: frees children and returns to
+    * the inline primary buffer. */
+   for (unsigned i = 0; i < 16; i++) {
+      char *p = (char *)linear_alloc_child(lin_ctx, 1024);
+      ASSERT_NE(p, nullptr);
+      memset(p, (int)i, 1024);
+   }
+   /* Also allocate a single oversized block (> min_buffer_size). */
+   char *big = (char *)linear_alloc_child(lin_ctx, 16384);
+   ASSERT_NE(big, nullptr);
+   memset(big, 0x55, 16384);
+
+#ifndef NDEBUG
+   EXPECT_GT(ralloc_total_size(lin_ctx), base_total);
+#endif
+
+   linear_reset_context(lin_ctx);
+
+#ifndef NDEBUG
+   EXPECT_EQ(ralloc_total_size(lin_ctx), base_total);
+#endif
+
+   char *after_overflow_reset = (char *)linear_alloc_child(lin_ctx, 512);
+   EXPECT_EQ(after_overflow_reset, first);
+
+   /* NULL reset is a safe no-op. */
+   linear_reset_context(NULL);
+
+   ralloc_free(ctx);
+}

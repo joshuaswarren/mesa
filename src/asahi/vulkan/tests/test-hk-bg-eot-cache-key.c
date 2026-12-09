@@ -59,5 +59,24 @@ main(void)
    assert(hk_g17p_bg_eot_cache_get(&cmd, &info, false) == resolve);
    att[1].resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
    assert(hk_g17p_bg_eot_cache_get(&cmd, &info, false) != resolve);
+
+   /* AGX2 (M1/M2) participates in the BG/EOT cache and keys on
+    * agx2_resolve_mask so hardware vs fallback resolves stay distinct. */
+   const enum agx_chip agx2_chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
+   for (unsigned i = 0; i < ARRAY_SIZE(agx2_chips); ++i) {
+      memset(&cmd.g17p_bg_eot_cache, 0, sizeof(cmd.g17p_bg_eot_cache));
+      cmd.g17p_bg_eot_cache_next = 0;
+      dev.dev.chip = agx2_chips[i];
+      cmd.state.gfx.render.agx2_resolve_mask = 0;
+      struct hk_g17p_bg_eot_cache_entry *e0 =
+         hk_g17p_bg_eot_cache_get(&cmd, &info, false);
+      assert(e0 != NULL);
+      assert(hk_g17p_bg_eot_cache_get(&cmd, &info, false) == e0);
+      cmd.state.gfx.render.agx2_resolve_mask = BITFIELD_BIT(1);
+      struct hk_g17p_bg_eot_cache_entry *e1 =
+         hk_g17p_bg_eot_cache_get(&cmd, &info, false);
+      assert(e1 != NULL && e1 != e0);
+      assert(hk_g17p_bg_eot_cache_get(&cmd, &info, false) == e1);
+   }
    return 0;
 }

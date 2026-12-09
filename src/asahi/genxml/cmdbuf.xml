@@ -393,6 +393,10 @@
     <field name="Last level" size="4" start="176" type="uint"/>
     <field name="Unk word 3 bits 0-1" size="2" start="192" type="hex"/>
     <field name="Unk word 3 bits 8-10" size="3" start="200" type="hex"/>
+    <!-- No hardware field on G15G (M3), G15S (M3 Pro), G16G (M4) and G17P (A18 Pro): the texture unit ignores this
+         word, and Borealis keeps a 2D view's level-zero extent in it (see
+         agx_chip_texture_descriptor_spare_word). -->
+    <field name="Software word" size="32" start="224" type="hex"/>
   </struct>
 
   <!-- HAL300 / M5 live-measured texture heap element. -->

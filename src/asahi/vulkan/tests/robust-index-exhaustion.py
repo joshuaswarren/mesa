@@ -302,6 +302,14 @@ def kernels(revision=None, mutation=None):
     if "libagx_robust_index_coalesce_empty_jump(" in h:
         code += block(h, "static inline bool\nlibagx_robust_index_cmd_is_empty(") + "\n"
         code += block(h, "static inline uint64_t\nlibagx_robust_index_coalesce_empty_jump(") + "\n"
+    if "libagx_resolve_robust_index(" in cl:
+        code += r'''
+typedef uint uint2 __attribute__((ext_vector_type(2)));
+static uint2 vload2(uint offset, const uint32_t *words) {
+ assert(offset == 0); return (uint2){words[0], words[1]};
+}
+'''
+        code += block(cl, "static struct agx_draw\nlibagx_resolve_robust_index(") + "\n"
     for marker in ["static void\nlibagx_draw_robust_index_impl(",
                    "KERNEL(32)\nlibagx_draw_robust_index(",
                    "KERNEL(32)\nlibagx_draw_robust_index_batch("]:
@@ -310,6 +318,7 @@ def kernels(revision=None, mutation=None):
         code = code.replace("atomic_store((volatile global atomic_uint *)(printf_buffer + 1), 1);", "(void)printf_buffer;")
     if mutation == "no-empty-guard":
         code = code.replace("cmd->instanceCount != 0 && ", "")
+        code = code.replace("counts.y != 0 && ", "")
     if mutation == "drop-points":
         code = code.replace("if (topology == AGX_PRIMITIVE_POINTS)", "if (false)")
     code += "#define FAILURE_ARG " + ("status_words," if "printf_buffer" in cl else "") + "\n"

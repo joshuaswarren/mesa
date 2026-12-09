@@ -108,12 +108,12 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(hk_descriptor_set_layout, vk.base,
                                VkDescriptorSetLayout,
                                VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT)
 
-void hk_descriptor_stride_align_for_type(
+bool hk_descriptor_stride_align_for_type(
    const struct hk_physical_device *pdev, VkDescriptorType type,
    const VkMutableDescriptorTypeListEXT *type_list, uint32_t *stride,
    uint32_t *alignment);
 
-void hk_descriptor_stride_align_for_layout(
+bool hk_descriptor_stride_align_for_layout(
    const struct hk_physical_device *pdev, VkDescriptorSetLayoutCreateFlags flags,
    VkDescriptorType type, const VkMutableDescriptorTypeListEXT *type_list,
    uint32_t *stride, uint32_t *alignment);

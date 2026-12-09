@@ -342,6 +342,196 @@ test_hoist_barriers(void)
    }
 }
 
+/* A side effect, barrier, or early termination in the same top-level block
+ * before a sample must prevent hoisting that sample across preceding ifs. */
+static void
+test_hoist_same_block_barriers(void)
+{
+   for (unsigned kind = 0; kind < 3; ++kind) {
+      struct loop_shader s;
+      loop_begin(&s);
+      nir_builder *b = &s.b;
+      nir_def *t0 = txf3d(b, s.c, 32);
+      nir_push_if(b, nir_ine_imm(b, s.c, 3));
+      nir_pop_if(b, NULL);
+      if (kind == 0) {
+         nir_store_global(b, s.c, nir_imm_int64(b, 0x2000), .write_mask = 1,
+                          .align_mul = 4);
+      } else if (kind == 1) {
+         nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+      } else {
+         nir_terminate_if(b, nir_ieq_imm(b, s.c, 5));
+      }
+      nir_def *t1 = txf3d(b, nir_iadd_imm(b, s.c, 1), 32);
+      nir_def *acc = nir_iadd(b, s.acc, nir_channel(b, t0, 0));
+      acc = nir_iadd(b, acc, nir_channel(b, t1, 0));
+      nir_block *b_t1 = def_block(t1);
+      loop_end(&s, acc);
+
+      agx_nir_opt_sink_loop_sample_uses(b->shader);
+      CHECK(!agx_nir_opt_hoist_loop_samples(b->shader));
+      nir_validate_shader(b->shader, "after same-block barrier");
+      CHECK(def_block(t1) == b_t1);
+      ralloc_free(b->shader);
+   }
+}
+
+/* A side effect in an intermediate top-level block between two pure ifs lets
+ * a later sample hoist to the end of that intermediate block (after the store),
+ * but must not hoist it past that block into an earlier block. */
+static void
+test_hoist_intervening_block_barrier(void)
+{
+   struct loop_shader s;
+   loop_begin(&s);
+   nir_builder *b = &s.b;
+   nir_def *t0 = txf3d(b, s.c, 32);
+   nir_block *b_first = def_block(t0);
+
+   nir_push_if(b, nir_ine_imm(b, s.c, 3));
+   nir_pop_if(b, NULL);
+
+   nir_intrinsic_instr *store =
+      nir_store_global(b, s.c, nir_imm_int64(b, 0x2000), .write_mask = 1,
+                       .align_mul = 4);
+   nir_block *b_mid = store->instr.block;
+
+   nir_push_if(b, nir_ine_imm(b, s.c, 4));
+   nir_pop_if(b, NULL);
+
+   nir_def *t1 = txf3d(b, nir_iadd_imm(b, s.c, 1), 32);
+   nir_def *acc = nir_iadd(b, s.acc, nir_channel(b, t0, 0));
+   acc = nir_iadd(b, acc, nir_channel(b, t1, 0));
+   loop_end(&s, acc);
+
+   agx_nir_opt_sink_loop_sample_uses(b->shader);
+   CHECK(agx_nir_opt_hoist_loop_samples(b->shader));
+   nir_validate_shader(b->shader, "after intervening-block barrier");
+   CHECK(def_block(t1) == b_mid);
+   CHECK(def_block(t1) != b_first);
+
+   bool seen_store = false, ordered = false;
+   nir_foreach_instr(instr, b_mid) {
+      if (instr == &store->instr)
+         seen_store = true;
+      if (instr == nir_def_instr(t1))
+         ordered = seen_store;
+   }
+   CHECK(ordered);
+   CHECK(!agx_nir_opt_hoist_loop_samples(b->shader));
+   ralloc_free(b->shader);
+}
+
+/* A jump-terminated intermediate top-level block must not be chosen as a hoist
+ * target, or nir_instr_insert(nir_after_block(target), ...) aborts. */
+static void
+test_hoist_jump_terminated_candidate(void)
+{
+   struct loop_shader s;
+   loop_begin(&s);
+   s.early_break = true;
+   nir_builder *b = &s.b;
+   nir_def *t0 = txf3d(b, s.c, 32);
+
+   nir_push_if(b, nir_ine_imm(b, s.c, 3));
+   nir_pop_if(b, NULL);
+
+   nir_block *b_mid = nir_cursor_current_block(b->cursor);
+
+   nir_push_if(b, nir_ine_imm(b, s.c, 4));
+   nir_pop_if(b, NULL);
+
+   nir_def *t1 = txf3d(b, nir_iadd_imm(b, s.c, 1), 32);
+   nir_def *acc = nir_iadd(b, s.acc, nir_channel(b, t0, 0));
+   acc = nir_iadd(b, acc, nir_channel(b, t1, 0));
+   nir_block *b_t1 = def_block(t1);
+
+   nir_jump_instr *jmp = nir_jump_instr_create(b->shader, nir_jump_break);
+   nir_instr_insert(nir_after_block(b_mid), &jmp->instr);
+
+   loop_end(&s, acc);
+
+   CHECK(!agx_nir_opt_hoist_loop_samples(b->shader));
+   nir_validate_shader(b->shader, "after jump-terminated candidate");
+   CHECK(def_block(t1) == b_t1);
+   ralloc_free(b->shader);
+}
+
+/* An unreachable intermediate top-level block (after an if whose both arms break)
+ * is dominated by every block in the function, including tex's own block.
+ * Hoisting must reject unreachable candidates rather than hoisting tex ahead of
+ * its own phi dependency. */
+static void
+test_hoist_unreachable_candidate_dominance(void)
+{
+   struct loop_shader s;
+   loop_begin(&s);
+   s.early_break = true;
+   nir_builder *b = &s.b;
+   nir_def *t0 = txf3d(b, s.c, 32);
+
+   nir_push_if(b, nir_ine_imm(b, s.c, 3));
+   nir_jump(b, nir_jump_break);
+   nir_push_else(b, NULL);
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, NULL);
+
+   nir_push_if(b, nir_ine_imm(b, s.c, 4));
+   nir_def *v_then = nir_iadd_imm(b, s.c, 1);
+   nir_push_else(b, NULL);
+   nir_def *v_else = nir_iadd_imm(b, s.c, 2);
+   nir_pop_if(b, NULL);
+
+   nir_def *coord = nir_if_phi(b, v_then, v_else);
+   nir_def *t1 = txf3d(b, coord, 32);
+   nir_def *acc = nir_iadd(b, s.acc, nir_channel(b, t0, 0));
+   acc = nir_iadd(b, acc, nir_channel(b, t1, 0));
+   nir_block *b_t1 = def_block(t1);
+   loop_end(&s, acc);
+
+   CHECK(!agx_nir_opt_hoist_loop_samples(b->shader));
+   nir_validate_shader(b->shader, "after unreachable candidate");
+   CHECK(def_block(t1) == b_t1);
+   ralloc_free(b->shader);
+}
+
+/* nir_dominance_lca ignores unreachable blocks. If a sample consumer has an
+ * unreachable use earlier in CF order than its reachable uses, sinking it to
+ * the reachable LCA would place its definition after the unreachable use and
+ * fail nir_validate_shader. */
+static void
+test_sink_unreachable_earlier_use(void)
+{
+   struct loop_shader s;
+   loop_begin(&s);
+   s.early_break = true;
+   nir_builder *b = &s.b;
+   nir_def *t0 = txf3d(b, s.c, 32);
+   nir_def *a0 = nir_ineg(b, nir_channel(b, t0, 0));
+   nir_block *b_a0 = def_block(a0);
+
+   nir_push_if(b, nir_ine_imm(b, s.c, 3));
+   nir_push_if(b, nir_ine_imm(b, s.c, 4));
+   nir_jump(b, nir_jump_break);
+   nir_push_else(b, NULL);
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, NULL);
+   nir_store_global(b, a0, nir_imm_int64(b, 0x2000), .write_mask = 1,
+                    .align_mul = 4);
+   nir_pop_if(b, NULL);
+
+   nir_def *acc = nir_iadd(b, s.acc, a0);
+   loop_end(&s, acc);
+
+   agx_nir_opt_sink_loop_sample_uses(b->shader);
+   nir_validate_shader(b->shader, "after unreachable earlier use");
+   CHECK(def_block(a0) == b_a0);
+   ralloc_free(b->shader);
+}
+
 int
 main(void)
 {
@@ -351,6 +541,11 @@ main(void)
    test_no_samples();
    test_hoist_witness_shape();
    test_hoist_barriers();
+   test_hoist_same_block_barriers();
+   test_hoist_intervening_block_barrier();
+   test_hoist_jump_terminated_candidate();
+   test_hoist_unreachable_candidate_dominance();
+   test_sink_unreachable_earlier_use();
    glsl_type_singleton_decref();
    if (failures) {
       fprintf(stderr, "%u check(s) failed\n", failures);

@@ -115,9 +115,11 @@ nouveau_fence_del(struct nouveau_fence *fence)
             fence_list->tail = NULL;
       } else {
          for (it = fence_list->head; it && it->next != fence; it = it->next);
-         it->next = fence->next;
-         if (fence_list->tail == fence)
-            fence_list->tail = it;
+         if (it) {
+            it->next = fence->next;
+            if (fence_list->tail == fence)
+               fence_list->tail = it;
+         }
       }
    }
 
@@ -141,9 +143,11 @@ nouveau_fence_cleanup(struct nouveau_context *nv)
        * _current_ one, and remove both.
        */
       simple_mtx_lock(&fence_list->lock);
-      _nouveau_fence_ref(nv->fence, &current);
-      _nouveau_fence_wait(current, NULL);
-      _nouveau_fence_ref(NULL, &current);
+      if (!nouveau_screen_is_device_lost(nv->screen)) {
+         _nouveau_fence_ref(nv->fence, &current);
+         _nouveau_fence_wait(current, NULL);
+         _nouveau_fence_ref(NULL, &current);
+      }
       _nouveau_fence_ref(NULL, &nv->fence);
       simple_mtx_unlock(&fence_list->lock);
    }
@@ -223,9 +227,17 @@ nouveau_fence_kick(struct nouveau_fence *fence)
    /* wtf, someone is waiting on a fence in flush_notify handler? */
    assert(fence->state != NOUVEAU_FENCE_STATE_EMITTING);
 
+   if (_nouveau_fence_signalled(fence))
+      return true;
+
+   if (unlikely(nouveau_screen_is_device_lost(screen)))
+      return false;
+
    if (fence->state < NOUVEAU_FENCE_STATE_EMITTED) {
-      if (PUSH_AVAIL(context->pushbuf) < 16)
-         nouveau_pushbuf_space(context->pushbuf, 16, 0, 0);
+      if (PUSH_AVAIL(context->pushbuf) < 16) {
+         if (nouveau_pushbuf_space(context->pushbuf, 16, 0, 0))
+            return false;
+      }
       _nouveau_fence_emit(fence);
    }
 
@@ -252,6 +264,9 @@ _nouveau_fence_wait(struct nouveau_fence *fence, struct util_debug_callback *deb
    int64_t start = 0;
 
    simple_mtx_assert_locked(&fence_list->lock);
+
+   if (_nouveau_fence_signalled(fence))
+      return true;
 
    if (debug && debug->debug_message)
       start = os_time_get_nano();
@@ -289,14 +304,19 @@ _nouveau_fence_next(struct nouveau_context *nv)
 
    simple_mtx_assert_locked(&fence_list->lock);
 
-   if (nv->fence->state < NOUVEAU_FENCE_STATE_EMITTING) {
-      if (p_atomic_read(&nv->fence->ref) > 1)
-         _nouveau_fence_emit(nv->fence);
-      else
-         return true;
+   if (nv->fence) {
+      if (nv->fence->state < NOUVEAU_FENCE_STATE_EMITTING) {
+         if (p_atomic_read(&nv->fence->ref) > 1)
+            _nouveau_fence_emit(nv->fence);
+         else
+            return true;
+      }
+
+      _nouveau_fence_ref(NULL, &nv->fence);
    }
 
-   _nouveau_fence_ref(NULL, &nv->fence);
+   if (unlikely(nouveau_screen_is_device_lost(nv->screen)))
+      return false;
 
    return nouveau_fence_new(nv, &nv->fence);
 }
@@ -378,10 +398,14 @@ bool
 nouveau_fence_next_if_current(struct nouveau_context *nv, struct nouveau_fence *fence)
 {
    bool result = true;
+   if (!fence)
+      return false;
    simple_mtx_lock(&fence->screen->fence.lock);
    if (nv->fence == fence)
       result = _nouveau_fence_next(nv);
    simple_mtx_unlock(&fence->screen->fence.lock);
+   if (unlikely(!result && nouveau_screen_is_device_lost(nv->screen)))
+      nouveau_context_mark_device_lost(nv);
    return result;
 }
 

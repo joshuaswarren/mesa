@@ -45,6 +45,8 @@ vk_command_buffer_init_with_params(struct vk_command_buffer *command_buffer,
    vk_dynamic_graphics_state_init(&command_buffer->dynamic_graphics_state);
    command_buffer->state = MESA_VK_COMMAND_BUFFER_STATE_INITIAL;
    command_buffer->record_result = VK_SUCCESS;
+   command_buffer->record_result_file = NULL;
+   command_buffer->record_result_line = 0;
    if (params->needs_cmd_queue)
       vk_cmd_queue_init(&command_buffer->cmd_queue);
    vk_meta_object_list_init(&command_buffer->meta_objects);
@@ -77,6 +79,8 @@ vk_command_buffer_reset(struct vk_command_buffer *command_buffer)
    vk_dynamic_graphics_state_clear(&command_buffer->dynamic_graphics_state);
    command_buffer->state = MESA_VK_COMMAND_BUFFER_STATE_INITIAL;
    command_buffer->record_result = VK_SUCCESS;
+   command_buffer->record_result_file = NULL;
+   command_buffer->record_result_line = 0;
    command_buffer->last_graphics_pipeline = NULL;
    vk_command_buffer_reset_render_pass(command_buffer);
    if (command_buffer->cmd_queue.ctx)

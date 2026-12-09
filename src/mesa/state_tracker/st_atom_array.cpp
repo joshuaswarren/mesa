@@ -49,6 +49,7 @@
 #include "main/glformats.h"
 #include "main/varray.h"
 #include "main/arrayobj.h"
+#include "main/errors.h"
 
 enum st_fill_tc_set_vb {
    FILL_TC_SET_VB_OFF,        /* always works */
@@ -318,6 +319,18 @@ st_setup_current(struct st_context *st,
       u_upload_alloc(uploader, 0, max_size, 16,
                      &vbuffer[bufidx].buffer_offset,
                      &vbuffer[bufidx].buffer.resource, &releasebuf, (void**)&ptr);
+
+      /* Out of memory: leave the buffer unbound, as for a buffer object
+       * whose storage could not be allocated, and fill the vertex elements
+       * from a scratch copy; the next draw uploads again.
+       */
+      uint8_t discard[VERT_ATTRIB_MAX * 2 * 16];
+      if (!ptr) {
+         _mesa_error(ctx, GL_OUT_OF_MEMORY, "uploading current vertex attributes");
+         ST_SET_STATE(ctx->NewDriverState, ST_NEW_VERTEX_ARRAYS);
+         vbuffer[bufidx].buffer_offset = 0;
+         ptr = discard;
+      }
       uint8_t *cursor = ptr;
 
       if (FILL_TC_SET_VB) {

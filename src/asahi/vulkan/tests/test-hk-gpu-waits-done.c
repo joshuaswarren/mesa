@@ -32,7 +32,6 @@ static struct hk_queue *mock_wait_submit_queue;
 static uint64_t mock_wait_submit_point;
 static VkResult mock_opaque_fd_result = VK_SUCCESS;
 static VkResult mock_forward_result;
-static bool mock_forward_expect_tag;
 
 static const struct hk_sync_done_tag *
 find_done_tag(const struct hk_gpu_waits *gw, const struct vk_sync *sync)
@@ -55,9 +54,28 @@ publish_completion(struct hk_device *dev, struct hk_queue *queue,
                    uint64_t point, uint32_t count,
                    const struct vk_sync_signal *signals)
 {
-   hk_gpu_waits_begin_submit(dev, count);
-   hk_gpu_waits_end_submit(dev, queue, count, signals, VK_SUCCESS,
+   const uint64_t token = hk_gpu_waits_begin_submit(dev, count, signals);
+   hk_gpu_waits_end_submit(dev, queue, token, count, signals, VK_SUCCESS,
                            HK_GPU_WAITS_ORDERED_ALL, point);
+}
+
+static const struct hk_gpu_wait_tag *
+find_wait_tag(const struct hk_gpu_waits *gw, const struct vk_sync *sync)
+{
+   for (unsigned i = 0; i < HK_GPU_WAIT_TAGS; ++i) {
+      if (gw->tags[i].sync == sync)
+         return &gw->tags[i];
+   }
+   return NULL;
+}
+
+static unsigned
+count_reservations(const struct hk_gpu_waits *gw)
+{
+   unsigned n = 0;
+   for (unsigned i = 0; i < HK_GPU_WAIT_RESERVATIONS; ++i)
+      n += gw->reserved[i].sync != NULL;
+   return n;
 }
 
 struct thread_gate {
@@ -368,9 +386,8 @@ mock_forward_signals(struct hk_device *dev, struct hk_queue *queue,
                      struct vk_queue_submit *submit)
 {
    struct vk_sync *sync = submit->signals[0].sync;
-   simple_mtx_assert_locked(&dev->gpu_waits.lock);
-   T("forward sees only the previous completion tag after a successful submit",
-     has_done_tag(&dev->gpu_waits, sync) == mock_forward_expect_tag);
+   T("forward sees no completion tag of the binary payload it replaces",
+     !has_done_tag(&dev->gpu_waits, sync));
    return mock_forward_result;
 }
 
@@ -383,10 +400,9 @@ test_submit_signal_failure(void)
    struct vk_queue_submit submit = {.signal_count = 1, .signals = &signal};
 
    publish_completion(&f->dev, &f->q1, 2, 1, &signal);
-   mock_forward_expect_tag = false;
    mock_forward_result = VK_ERROR_UNKNOWN;
    T("forwarding an error fence preserves the failed submit result",
-     hk_queue_finish_submit_signals(&f->dev, &f->q1, &submit,
+     hk_queue_finish_submit_signals(&f->dev, &f->q1, &submit, 0,
                                      VK_ERROR_DEVICE_LOST,
                                      HK_GPU_WAITS_ORDERED_ALL, 3,
                                      mock_forward_signals) == VK_ERROR_DEVICE_LOST);
@@ -395,9 +411,8 @@ test_submit_signal_failure(void)
         VK_SUCCESS && p_atomic_read(&f->q1.drm.signalled_value) == 1);
 
    publish_completion(&f->dev, &f->q1, 3, 1, &signal);
-   mock_forward_expect_tag = true;
    T("a failed transfer propagates its error and removes completion tags",
-     hk_queue_finish_submit_signals(&f->dev, &f->q1, &submit, VK_SUCCESS,
+     hk_queue_finish_submit_signals(&f->dev, &f->q1, &submit, 0, VK_SUCCESS,
                                      HK_GPU_WAITS_ORDERED_ALL, 4,
                                      mock_forward_signals) ==
         VK_ERROR_UNKNOWN &&
@@ -437,13 +452,19 @@ static VkResult
 mock_install_signal(struct hk_device *dev, struct hk_queue *queue,
                     struct vk_queue_submit *submit)
 {
-   simple_mtx_assert_locked(&dev->gpu_waits.lock);
    T("the new binary point is unpublished before the fence is installed",
      p_atomic_read(&dev->gpu_waits.done_seq) == 1);
+   T("the replaced binary payload has no completion tag during installation",
+     !has_done_tag(&dev->gpu_waits, submit->signals[0].sync));
    if (thrd_create(&mock_install_waiter, wait_on_old_payload,
                    mock_install_race) != thrd_success)
       abort();
    thread_gate_wait(&mock_install_race->gate);
+   /* The waiter observes its wait while the fence is being installed: the
+    * tracker lock is not held across the installation. */
+   thrd_join(mock_install_waiter, NULL);
+   T("a wait that completes during installation credits nothing",
+     p_atomic_read(&queue->drm.signalled_value) == 1);
    return VK_SUCCESS;
 }
 
@@ -465,14 +486,14 @@ test_wait_during_install(bool forward)
    publish_completion(&f->dev, &f->q1, 1, 1, &signal);
 
    VkResult result = VK_SUCCESS;
+   uint64_t token = 0;
    if (!forward) {
-      hk_gpu_waits_begin_submit(&f->dev, 1);
+      token = hk_gpu_waits_begin_submit(&f->dev, 1, &signal);
       result = mock_install_signal(&f->dev, &f->q1, &submit);
    }
    result = hk_queue_finish_submit_signals(
-      &f->dev, &f->q1, &submit, result, HK_GPU_WAITS_ORDERED_ALL, 2,
+      &f->dev, &f->q1, &submit, token, result, HK_GPU_WAITS_ORDERED_ALL, 2,
       forward ? mock_install_signal : NULL);
-   thrd_join(mock_install_waiter, NULL);
    mock_wait_gate = NULL;
    mock_install_race = NULL;
    thread_gate_finish(&race.gate);
@@ -603,6 +624,52 @@ test_opaque_fd_export_interleaved(void)
    mock_export_entered = NULL;
    thread_gate_finish(&entered);
    thread_gate_finish(&race.gate);
+   free_fixture(f);
+}
+
+static void
+test_completed_binary_wait(void)
+{
+   struct test_fixture *f = new_fixture();
+   struct vk_sync binary = {.type = &f->pdev.syncobj_sync_type};
+   const struct vk_sync_signal signal = {.sync = &binary};
+   uint64_t floor[HK_SYNC_NUM_SQ] = {0};
+
+   publish_completion(&f->dev, &f->q1, 10, 1, &signal);
+   hk_queue_note_signalled(&f->q1, 9);
+   T("a cross-queue wait still needs an input sync before completion",
+     !hk_gpu_waits_take(&f->dev, &f->q2, &binary, 0, floor) &&
+     !has_done_tag(&f->dev.gpu_waits, &binary));
+
+   publish_completion(&f->dev, &f->q1, 10, 1, &signal);
+   hk_queue_note_signalled(&f->q1, 10);
+   T("a completed cross-queue wait imports no ordinals",
+     hk_gpu_waits_take(&f->dev, &f->q2, &binary, 0, floor) &&
+     !floor[HK_SYNC_VDM] && !floor[HK_SYNC_CDM]);
+   T("completion applies only to the consumed payload",
+     !hk_gpu_waits_take(&f->dev, &f->q2, &binary, 0, floor));
+
+   publish_completion(&f->dev, &f->q1, 10, 1, &signal);
+   T("a wait-only submit can consume a completed payload",
+     hk_gpu_waits_take(&f->dev, NULL, &binary, 0, NULL));
+
+   publish_completion(&f->dev, &f->q1, 10, 1, &signal);
+   const uint64_t token = hk_gpu_waits_begin_submit(&f->dev, 1, &signal);
+   T("an in-flight replacement invalidates the previous proof",
+     !hk_gpu_waits_take(&f->dev, NULL, &binary, 0, NULL));
+   hk_gpu_waits_end_submit(&f->dev, &f->q2, token, 1, &signal, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 20);
+   T("a replacement consumed before publication cannot leave a proof",
+     !has_done_tag(&f->dev.gpu_waits, &binary));
+
+   struct vk_sync shared = {
+      .type = binary.type,
+      .flags = VK_SYNC_IS_SHARED | VK_SYNC_IS_SHAREABLE,
+   };
+   const struct vk_sync_signal shared_signal = {.sync = &shared};
+   publish_completion(&f->dev, &f->q1, 10, 1, &shared_signal);
+   T("shared payloads always use DRM",
+     !hk_gpu_waits_take(&f->dev, NULL, &shared, 0, NULL));
    free_fixture(f);
 }
 
@@ -816,6 +883,293 @@ test_timeline_completion_runs(void)
    free_fixture(f);
 }
 
+/* Two queues signal one binary semaphore back to back, and the first
+ * submission's end runs after the second one's (its submit thread was
+ * descheduled after the ioctl installed the payload). This is the order of
+ * a threaded submit:
+ *   S1 on q1 signals x: begin, ioctl installs payload P1 ... (preempted)
+ *   S2 on q2 waits x (consumes P1) and signals x: begin, ioctl installs P2, end
+ *   S1's end runs now
+ *   S3 on q1 waits x, whose payload is P2 from q2.
+ * S3 must not take q1's ordinals as the floor: q1 never signalled P2. With
+ * move, the runtime moves each wait's payload to a temporary first. */
+static void
+test_binary_publication_reversal(bool move)
+{
+   struct test_fixture *f = new_fixture();
+   const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
+   struct vk_sync x = {.type = t};
+   struct vk_sync temp2 = {.type = t};
+   struct vk_sync temp3 = {.type = t};
+   const struct vk_sync_signal sig = {.sync = &x};
+   uint64_t floor[HK_SYNC_NUM_SQ] = {0};
+
+   f->q1.sync.submitted[0] = 10;
+   f->q2.sync.submitted[0] = 20;
+
+   const uint64_t s1 = hk_gpu_waits_begin_submit(&f->dev, 1, &sig);
+   /* S1 ioctl installs P1 on x; S1's thread stops here. */
+   if (move)
+      T("reversal: move x to S2's wait temporary",
+        t->move(&f->dev.vk, &temp2, &x) == VK_SUCCESS);
+   (void)hk_gpu_waits_take(&f->dev, &f->q2, move ? &temp2 : &x, 0, floor);
+   const uint64_t s2 = hk_gpu_waits_begin_submit(&f->dev, 1, &sig);
+   /* S2 ioctl installs P2 on x. */
+   hk_gpu_waits_end_submit(&f->dev, &f->q2, s2, 1, &sig, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 5);
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, s1, 1, &sig, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 3);
+   T("reversal: no reservation outlives its end",
+     !count_reservations(&f->dev.gpu_waits));
+
+   const struct hk_sync_done_tag *dtag = find_done_tag(&f->dev.gpu_waits, &x);
+   T("reversal: x's completion record names q2, which signalled it last",
+     dtag && dtag->queue == &f->q2 && dtag->binary_point == 5);
+
+   memset(floor, 0, sizeof(floor));
+   if (move)
+      T("reversal: move x to S3's wait temporary",
+        t->move(&f->dev.vk, &temp3, &x) == VK_SUCCESS);
+   const bool taken =
+      hk_gpu_waits_take(&f->dev, &f->q1, move ? &temp3 : &x, 0, floor);
+   T("reversal: q1 does not take its own ordinals for a payload q2 signalled",
+     !taken && floor[0] == 0);
+   if (taken)
+      fprintf(stderr, "  q1 took floor[0]=%llu for x signalled last on q2\n",
+              (unsigned long long)floor[0]);
+   free_fixture(f);
+}
+
+struct paused_submit {
+   struct test_fixture *fixture;
+   const struct vk_sync_signal *signal;
+   struct thread_gate reserved;
+   struct thread_gate resume;
+};
+
+static int
+submit_with_paused_install(void *data)
+{
+   struct paused_submit *submit = data;
+   struct test_fixture *f = submit->fixture;
+   uint64_t token = hk_gpu_waits_begin_submit(&f->dev, 1, submit->signal);
+   thread_gate_enter(&submit->reserved);
+   thread_gate_wait(&submit->resume);
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, token, 1, submit->signal,
+                           VK_SUCCESS, HK_GPU_WAITS_ORDERED_ALL, 2);
+   return 0;
+}
+
+static void
+test_concurrent_submits_and_observers(void)
+{
+   struct test_fixture *f = new_fixture();
+   const struct vk_sync_type *type = &f->pdev.syncobj_sync_type;
+   struct vk_sync binary = {.type = type};
+   struct vk_sync timeline = {.type = type, .flags = VK_SYNC_IS_TIMELINE};
+   const struct vk_sync_signal signal = {.sync = &binary};
+
+   f->q1.sync.submitted[HK_SYNC_VDM] = 7;
+   f->q2.sync.submitted[HK_SYNC_VDM] = 9;
+   for (uint64_t point = 3; point < 131; ++point) {
+      struct paused_submit submit = {.fixture = f, .signal = &signal};
+      thread_gate_init(&submit.reserved);
+      thread_gate_init(&submit.resume);
+      thrd_t installer;
+      if (thrd_create(&installer, submit_with_paused_install, &submit) !=
+          thrd_success)
+         abort();
+      thread_gate_wait(&submit.reserved);
+
+      uint64_t floor[HK_SYNC_NUM_SQ] = {0};
+      T("host wait cannot credit a signal before publication",
+        type->wait(&f->dev.vk, &binary, 0, VK_SYNC_WAIT_COMPLETE, 0) ==
+           VK_SUCCESS && p_atomic_read(&f->q1.drm.signalled_value) == 1);
+      T("a sibling submit falls back to the kernel for an unpublished wait",
+        !hk_gpu_waits_take(&f->dev, &f->q2, &binary, 0, floor) &&
+           floor[HK_SYNC_VDM] == 0);
+
+      const struct vk_sync_signal sibling_signals[] = {
+         signal,
+         {.sync = &timeline, .signal_value = point},
+      };
+      publish_completion(&f->dev, &f->q2, point, ARRAY_SIZE(sibling_signals),
+                          sibling_signals);
+      mock_get_value = point;
+      uint64_t value = 0;
+      T("counter query on another queue progresses during installation",
+        type->get_value(&f->dev.vk, &timeline, &value) == VK_SUCCESS &&
+           value == point && p_atomic_read(&f->q2.drm.signalled_value) == point);
+      thread_gate_enter(&submit.resume);
+      thrd_join(installer, NULL);
+      thread_gate_finish(&submit.resume);
+      thread_gate_finish(&submit.reserved);
+
+      const struct hk_gpu_wait_tag *tag =
+         find_wait_tag(&f->dev.gpu_waits, &binary);
+      const struct hk_sync_done_tag *done =
+         find_done_tag(&f->dev.gpu_waits, &binary);
+      T("late publication cannot replace the sibling's binary payload",
+        tag && tag->queue == &f->q2 && tag->submitted[HK_SYNC_VDM] == 9 &&
+           done && done->queue == &f->q2 && done->binary_point == point &&
+           hk_gpu_waits_take(&f->dev, &f->q2, &binary, 0, floor) &&
+           floor[HK_SYNC_VDM] == 0 && !count_reservations(&f->dev.gpu_waits));
+   }
+   mock_get_value = 0;
+   free_fixture(f);
+}
+
+/* The application waits on a fence (or semaphore) and destroys it before the
+ * submit thread that signalled it reaches end: in threaded submit the GPU can
+ * finish as soon as the ioctl installed the payload. end must not read the
+ * freed vk_sync, nor publish records over a new one at the same address. */
+static void
+test_destroy_before_end(bool timeline, bool reuse)
+{
+   struct test_fixture *f = new_fixture();
+   const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
+   struct hk_gpu_waits *gw = &f->dev.gpu_waits;
+   struct vk_sync *sync = calloc(1, sizeof(*sync));
+   if (!sync)
+      abort();
+   sync->type = t;
+   sync->flags = timeline ? VK_SYNC_IS_TIMELINE : 0;
+   const struct vk_sync_signal sig = {.sync = sync, .signal_value = 1};
+   f->q1.sync.submitted[0] = 10;
+
+   const uint64_t token = hk_gpu_waits_begin_submit(&f->dev, 1, &sig);
+   /* The ioctl installs the payload, the GPU finishes, the application's
+    * wait returns, and hk_DestroyFence/hk_DestroySemaphore frees it. */
+   T("destroy: the application's wait succeeds",
+     t->wait(&f->dev.vk, sync, 1, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS);
+   hk_gpu_waits_forget_destroyed(&f->dev, sync, NULL);
+   /* Freed: reading its type in end would fault. */
+   memset(sync, 0, sizeof(*sync));
+   if (reuse) {
+      sync->type = t;
+      T("destroy: a new vk_sync is initialized at the freed address",
+        t->init(&f->dev.vk, sync, 0) == VK_SUCCESS);
+   }
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, token, 1, &sig, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 3);
+   T("destroy: end publishes no record for a destroyed sync",
+     !find_wait_tag(gw, sync) && !has_done_tag(gw, sync) &&
+     !count_reservations(gw));
+   if (reuse) {
+      uint64_t floor[HK_SYNC_NUM_SQ] = {0};
+      T("destroy: the new vk_sync takes no floor of the old submission",
+        !hk_gpu_waits_take(&f->dev, &f->q1, sync, 0, floor) && floor[0] == 0);
+      T("destroy: a wait on the new vk_sync credits nothing",
+        t->wait(&f->dev.vk, sync, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+        p_atomic_read(&f->q1.drm.signalled_value) == 1);
+   }
+   free(sync);
+   free_fixture(f);
+}
+
+/* Threaded submit moves a binary wait's payload to a temporary in
+ * vkQueueSubmit, which can run before the signalling submission's end. The
+ * record follows the payload, so a wait on the same queue still takes the
+ * floor instead of the kernel wait; a wait that takes the payload first
+ * leaves nothing to publish. */
+static void
+test_move_before_end(void)
+{
+   struct test_fixture *f = new_fixture();
+   const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
+   struct hk_gpu_waits *gw = &f->dev.gpu_waits;
+   struct vk_sync x = {.type = t};
+   struct vk_sync temp = {.type = t};
+   const struct vk_sync_signal sig = {.sync = &x};
+   uint64_t floor[HK_SYNC_NUM_SQ] = {0};
+   f->q1.sync.submitted[0] = 10;
+
+   uint64_t token = hk_gpu_waits_begin_submit(&f->dev, 1, &sig);
+   T("move: x moves to the wait's temporary before end",
+     t->move(&f->dev.vk, &temp, &x) == VK_SUCCESS);
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, token, 1, &sig, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 3);
+   T("move: end publishes to the temporary that holds the payload",
+     find_wait_tag(gw, &temp) && !find_wait_tag(gw, &x) &&
+     has_done_tag(gw, &temp) && !has_done_tag(gw, &x));
+   T("move: a wait on the same queue takes the signaller's floor",
+     hk_gpu_waits_take(&f->dev, &f->q1, &temp, 0, floor) && floor[0] == 10);
+
+   memset(floor, 0, sizeof(floor));
+   token = hk_gpu_waits_begin_submit(&f->dev, 1, &sig);
+   T("move: x moves to the wait's temporary again",
+     t->move(&f->dev.vk, &temp, &x) == VK_SUCCESS);
+   T("move: a wait on another queue takes nothing",
+     !hk_gpu_waits_take(&f->dev, &f->q2, &temp, 0, floor));
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, token, 1, &sig, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 4);
+   T("move: a payload taken before end gets no record",
+     !find_wait_tag(gw, &temp) && !find_wait_tag(gw, &x) &&
+     !has_done_tag(gw, &temp) && !has_done_tag(gw, &x) &&
+     !count_reservations(gw));
+   free_fixture(f);
+}
+
+/* Two queues signal one timeline and their ends run in reverse order: the
+ * second queue is still seen, so no wait credits either queue. */
+static void
+test_timeline_reversed_ends(void)
+{
+   struct test_fixture *f = new_fixture();
+   const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
+   struct vk_sync tl = {.type = t, .flags = VK_SYNC_IS_TIMELINE};
+   const struct vk_sync_signal s1 = {.sync = &tl, .signal_value = 1};
+   const struct vk_sync_signal s2 = {.sync = &tl, .signal_value = 2};
+
+   const uint64_t t1 = hk_gpu_waits_begin_submit(&f->dev, 1, &s1);
+   const uint64_t t2 = hk_gpu_waits_begin_submit(&f->dev, 1, &s2);
+   hk_gpu_waits_end_submit(&f->dev, &f->q2, t2, 1, &s2, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 5);
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, t1, 1, &s1, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 3);
+   const struct hk_sync_done_tag *dtag = find_done_tag(&f->dev.gpu_waits, &tl);
+   T("timeline ends reversed: both queues are recorded",
+     dtag && dtag->multi_queue && !count_reservations(&f->dev.gpu_waits));
+   T("timeline ends reversed: a wait credits neither queue",
+     t->wait(&f->dev.vk, &tl, 2, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS &&
+     p_atomic_read(&f->q1.drm.signalled_value) == 1 &&
+     p_atomic_read(&f->q2.drm.signalled_value) == 1);
+   free_fixture(f);
+}
+
+/* More signals between begin and end than reservation slots: the oldest
+ * loses its publication. A lost timeline publication could hide a second
+ * queue, so timeline tracking stops; a lost binary one only loses a record. */
+static void
+test_reservation_overflow(bool timeline)
+{
+   struct test_fixture *f = new_fixture();
+   const struct vk_sync_type *t = &f->pdev.syncobj_sync_type;
+   struct hk_gpu_waits *gw = &f->dev.gpu_waits;
+   struct vk_sync syncs[HK_GPU_WAIT_RESERVATIONS + 1];
+   struct vk_sync_signal sigs[ARRAY_SIZE(syncs)];
+   uint64_t tokens[ARRAY_SIZE(syncs)];
+   for (unsigned i = 0; i < ARRAY_SIZE(syncs); ++i) {
+      syncs[i] = (struct vk_sync){
+         .type = t,
+         .flags = timeline ? VK_SYNC_IS_TIMELINE : 0,
+      };
+      sigs[i] = (struct vk_sync_signal){.sync = &syncs[i], .signal_value = 1};
+      tokens[i] = hk_gpu_waits_begin_submit(&f->dev, 1, &sigs[i]);
+   }
+   T("overflow: a timeline eviction stops timeline tracking",
+     gw->done_timeline_disabled == timeline);
+   for (unsigned i = 0; i < ARRAY_SIZE(syncs); ++i)
+      hk_gpu_waits_end_submit(&f->dev, &f->q1, tokens[i], 1, &sigs[i],
+                              VK_SUCCESS, HK_GPU_WAITS_ORDERED_ALL, 10 + i);
+   T("overflow: the evicted signal publishes nothing",
+     !has_done_tag(gw, &syncs[0]) && !find_wait_tag(gw, &syncs[0]) &&
+     !count_reservations(gw));
+   T("overflow: binary signals still publish",
+     timeline || has_done_tag(gw, &syncs[ARRAY_SIZE(syncs) - 1]));
+   free_fixture(f);
+}
+
 int
 main(void)
 {
@@ -957,11 +1311,23 @@ main(void)
    test_timeline_completion_runs();
    test_wait_during_install(false);
    test_wait_during_install(true);
+   test_concurrent_submits_and_observers();
+   test_binary_publication_reversal(false);
+   test_binary_publication_reversal(true);
+   test_destroy_before_end(false, false);
+   test_destroy_before_end(false, true);
+   test_destroy_before_end(true, false);
+   test_destroy_before_end(true, true);
+   test_move_before_end();
+   test_timeline_reversed_ends();
+   test_reservation_overflow(false);
+   test_reservation_overflow(true);
    test_multi_queue_teardown();
    test_untracked_timeline_producer();
    test_eviction_before_second_queue(false);
    test_eviction_before_second_queue(true);
    test_submit_signal_failure();
+   test_completed_binary_wait();
    test_opaque_fd_sharing();
    test_opaque_fd_export_interleaved();
    test_timeline_opaque_fd_failure(false, false);

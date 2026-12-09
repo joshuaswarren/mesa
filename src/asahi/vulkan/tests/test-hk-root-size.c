@@ -2,11 +2,13 @@
  * SPDX-License-Identifier: MIT
  */
 #include "asahi/lib/agx_chip_caps.h"
+#include "compiler/glsl_types.h"
 #include "hk_nir_root_size.h"
 #include "nir_builder.h"
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 static nir_builder
 builder(void)
@@ -20,8 +22,183 @@ load(nir_builder *b, nir_def *addr, unsigned components, unsigned bits)
    nir_load_global_constant(b, components, bits, addr, .align_mul = bits / 8);
 }
 
-int main(void)
+static void
+check_null_inputs(void)
 {
+   const unsigned full = 8192;
+   const uint16_t wg32[3] = {32, 1, 1};
+   const uint32_t g[3] = {32u * 4096u, 1, 1};
+   const uint32_t axis[3] = {1024u, 1024u, 64u};
+   uint16_t out[3] = {7, 7, 7};
+
+   assert(hk_nir_root_size(NULL, full) == full);
+   assert(hk_nir_root_reads_range(NULL, 80, 88, full));
+   assert(!hk_coalesce_workgroup_size_ex(NULL, g, axis, 1024, 256, 256, out));
+   assert(!hk_coalesce_workgroup_size_ex(wg32, NULL, axis, 1024, 256, 256, out));
+   assert(!hk_coalesce_workgroup_size_ex(wg32, g, axis, 1024, 256, 256, NULL));
+   assert(!hk_coalesce_workgroup_size(NULL, g, 1024, out));
+   assert(!hk_coalesce_workgroup_size(wg32, NULL, 1024, out));
+   assert(!hk_coalesce_workgroup_size(wg32, g, 1024, NULL));
+   assert(!hk_split_workgroup_size_ex(NULL, g, 80, out));
+   assert(!hk_split_workgroup_size_ex(wg32, NULL, 80, out));
+   assert(!hk_split_workgroup_size_ex(wg32, g, 80, NULL));
+   assert(!hk_nir_dispatch_zero_base(NULL));
+}
+
+static void
+check_root_call_fail_closed(void)
+{
+   const unsigned full = 8192;
+   nir_builder b = builder();
+   nir_function *callee = nir_function_create(b.shader, "ext_callee");
+   nir_call_instr *call = nir_call_instr_create(b.shader, callee);
+   nir_builder_instr_insert(&b, &call->instr);
+   assert(hk_nir_root_size(b.shader, full) == full);
+   assert(hk_nir_root_reads_range(b.shader, 80, 88, full));
+   ralloc_free(b.shader);
+}
+
+static void
+check_root_floor_overflow(void)
+{
+   const unsigned full = 8192;
+   /* 0x20000000 * 8 overflows 32-bit unsigned to 0. */
+   assert(hk_shader_root_descriptor_floor(MESA_SHADER_COMPUTE, 0x20000000u, 32,
+                                          512, full) == full);
+   assert(hk_shader_root_descriptor_floor(MESA_SHADER_COMPUTE, 2, 0xfffffff0u,
+                                          512, full) == full);
+   /* ALIGN_POT(0xfffffff4u, 16) wraps 32-bit unsigned to 0. */
+   assert(hk_shader_root_descriptor_floor(MESA_SHADER_VERTEX, 1, 32,
+                                          0xfffffff4u, 0xfffffff8u) ==
+          0xfffffff8u);
+
+   nir_builder b = builder();
+   load(&b, nir_iadd_imm(&b, nir_load_root_agx(&b), 0xfffffff0u), 1, 32);
+   assert(hk_shader_root_descriptor_size(b.shader, MESA_SHADER_COMPUTE, 1, 32,
+                                         512, 0xfffffff8u) == 0xfffffff8u);
+   ralloc_free(b.shader);
+}
+
+static void
+check_coalesce_shared_deref(void)
+{
+   /* Case 1: shared variable present with shared_size == 0 (pre-lowering) and
+    * load_deref / store_deref / deref_atomic / copy_deref. */
+   for (unsigned mode = 0; mode < 5; ++mode) {
+      nir_builder b = builder();
+      b.shader->info.internal = false;
+      b.shader->info.shared_size = 0;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *s0 =
+         nir_variable_create(b.shader, nir_var_mem_shared, glsl_uint_type(), "s0");
+      nir_deref_instr *d0 = nir_build_deref_var(&b, s0);
+      if (mode == 0) {
+         nir_load_deref(&b, d0);
+      } else if (mode == 1) {
+         nir_store_deref(&b, d0, nir_imm_int(&b, 1), 1);
+      } else if (mode == 2) {
+         nir_deref_atomic(&b, 32, &d0->def, nir_imm_int(&b, 1),
+                          .atomic_op = nir_atomic_op_iadd);
+      } else if (mode == 3) {
+         nir_variable *s1 = nir_variable_create(b.shader, nir_var_mem_shared,
+                                                glsl_uint_type(), "s1");
+         nir_copy_deref(&b, nir_build_deref_var(&b, s1), d0);
+      } else {
+         /* Even an unlowered shared variable alone refuses coalescing. */
+         (void)d0;
+      }
+      assert(!hk_nir_can_coalesce_workgroup(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+check_coalesce_shared_base_ptr(void)
+{
+   nir_builder b = builder();
+   b.shader->info.internal = false;
+   b.shader->info.shared_size = 0;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   nir_def *ptr = nir_load_shared_base_ptr(&b, 1, 64);
+   nir_store_global(&b, ptr, nir_imm_int64(&b, 0x1000), .align_mul = 8,
+                    .write_mask = 1);
+   assert(!hk_nir_can_coalesce_workgroup(b.shader));
+   ralloc_free(b.shader);
+}
+
+static void
+check_coalesce_scs_barrier(void)
+{
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = builder();
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      if (mode == 0) {
+         nir_rt_scs_barrier_agx(&b);
+      } else {
+         nir_def *sz = nir_load_image_block_size_agx(&b, nir_imm_int(&b, 0));
+         nir_store_global(&b, nir_channel(&b, sz, 0), nir_imm_int64(&b, 0x1000),
+                          .align_mul = 4, .write_mask = 1);
+      }
+      assert(!hk_nir_can_coalesce_workgroup(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+check_empty_shader_coalesce(void)
+{
+   /* Empty function list and declaration-only entrypoint must fail closed. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_shader *nir = nir_shader_create(NULL, MESA_SHADER_COMPUTE, NULL);
+      nir->info.internal = false;
+      nir->info.workgroup_size[0] = 32;
+      nir->info.workgroup_size[1] = 1;
+      nir->info.workgroup_size[2] = 1;
+      if (mode == 1) {
+         nir_function *f = nir_function_create(nir, "main");
+         f->is_entrypoint = true;
+      }
+      assert(!hk_nir_can_coalesce_workgroup(nir));
+      ralloc_free(nir);
+   }
+}
+
+int main(int argc, char **argv)
+{
+   glsl_type_singleton_init_or_ref();
+
+   if (argc > 1) {
+      if (!strcmp(argv[1], "--check-null-inputs"))
+         check_null_inputs();
+      else if (!strcmp(argv[1], "--check-root-call-fail-closed"))
+         check_root_call_fail_closed();
+      else if (!strcmp(argv[1], "--check-root-floor-overflow"))
+         check_root_floor_overflow();
+      else if (!strcmp(argv[1], "--check-coalesce-shared-deref"))
+         check_coalesce_shared_deref();
+      else if (!strcmp(argv[1], "--check-coalesce-shared-base-ptr"))
+         check_coalesce_shared_base_ptr();
+      else if (!strcmp(argv[1], "--check-coalesce-scs-barrier"))
+         check_coalesce_scs_barrier();
+      else if (!strcmp(argv[1], "--check-empty-shader-coalesce"))
+         check_empty_shader_coalesce();
+      else {
+         fprintf(stderr, "unknown check: %s\n", argv[1]);
+         glsl_type_singleton_decref();
+         return 2;
+      }
+      glsl_type_singleton_decref();
+      return 0;
+   }
+
    const unsigned full = 8192;
    nir_builder b = builder();
    assert(hk_nir_root_size(b.shader, full) == 0);
@@ -538,6 +715,15 @@ int main(void)
       }
    }
 
+   check_null_inputs();
+   check_root_call_fail_closed();
+   check_root_floor_overflow();
+   check_coalesce_shared_deref();
+   check_coalesce_shared_base_ptr();
+   check_coalesce_scs_barrier();
+   check_empty_shader_coalesce();
+
+   glsl_type_singleton_decref();
    puts("root footprint and workgroup coalescing controls passed");
    return 0;
 }

@@ -28,12 +28,24 @@ match_push_const_u32(nir_def *def, uint16_t *offset_out)
    if (intr->intrinsic != nir_intrinsic_load_push_constant)
       return false;
 
-   if (!nir_src_is_const(intr->src[0]))
+   if (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT))
       return false;
 
-   uint64_t off = (uint64_t)nir_intrinsic_base(intr) +
-                  nir_src_as_uint(intr->src[0]);
-   if ((off & 3u) != 0 || off + 4u > HK_MAX_PUSH_SIZE)
+   const int base = nir_intrinsic_base(intr);
+   const int range = nir_intrinsic_range(intr);
+   if (base < 0 || range < 0)
+      return false;
+
+   if (!intr->src[0].ssa || intr->src[0].ssa->num_components != 1 ||
+       intr->src[0].ssa->bit_size != 32 || !nir_src_is_const(intr->src[0]))
+      return false;
+
+   const uint64_t rel = nir_src_as_uint(intr->src[0]);
+   if ((uint64_t)base > HK_MAX_PUSH_SIZE || rel > HK_MAX_PUSH_SIZE)
+      return false;
+
+   const uint64_t off = (uint64_t)base + rel;
+   if ((off & 3u) != 0 || off > HK_MAX_PUSH_SIZE - 4u)
       return false;
 
    *offset_out = (uint16_t)off;
@@ -129,11 +141,12 @@ match_scaled_sysval_comp(const nir_alu_src *asrc, nir_intrinsic_op op,
       }
    } else if (mul->op == nir_op_ishl) {
       if (match_sysval_alu_src(&mul->src[0], op, &sc) && sc == comp &&
-          nir_src_is_const(mul->src[1].src) &&
-          (1u << nir_src_comp_as_uint(mul->src[1].src,
-                                      mul->src[1].swizzle[0])) ==
-             wg_size[comp])
-         return true;
+          nir_src_is_const(mul->src[1].src)) {
+         const uint64_t sh =
+            nir_src_comp_as_uint(mul->src[1].src, mul->src[1].swizzle[0]);
+         if (sh < 31u && (1u << sh) == wg_size[comp])
+            return true;
+      }
    } else if (mul->op == nir_op_iadd && wg_size[comp] == 2) {
       unsigned sc0 = 0, sc1 = 0;
       if (match_sysval_alu_src(&mul->src[0], op, &sc0) && sc0 == comp &&
@@ -183,10 +196,11 @@ match_global_id_comp(nir_def *def, const uint32_t wg_size[3],
                   nir_instr_as_intrinsic(nir_def_instr(s0))->intrinsic;
                nir_intrinsic_op op1 =
                   nir_instr_as_intrinsic(nir_def_instr(s1))->intrinsic;
-               if ((op0 == nir_intrinsic_load_global_invocation_id &&
-                    op1 == nir_intrinsic_load_base_global_invocation_id) ||
-                   (op1 == nir_intrinsic_load_global_invocation_id &&
-                    op0 == nir_intrinsic_load_base_global_invocation_id)) {
+               if (c < 3 &&
+                   ((op0 == nir_intrinsic_load_global_invocation_id &&
+                     op1 == nir_intrinsic_load_base_global_invocation_id) ||
+                    (op1 == nir_intrinsic_load_global_invocation_id &&
+                     op0 == nir_intrinsic_load_base_global_invocation_id))) {
                   *comp_out = c;
                   return true;
                }
@@ -303,10 +317,12 @@ match_global_size_comp(nir_def *def, const uint32_t wg_size[3], unsigned comp)
    } else if (alu->op == nir_op_ishl) {
       if (match_sysval_alu_src(&alu->src[0], nir_intrinsic_load_num_workgroups,
                                &nw_c) &&
-          nw_c == comp && nir_src_is_const(alu->src[1].src) &&
-          (1u << nir_src_comp_as_uint(alu->src[1].src,
-                                      alu->src[1].swizzle[0])) == wg_size[comp])
-         return true;
+          nw_c == comp && nir_src_is_const(alu->src[1].src)) {
+         const uint64_t sh =
+            nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0]);
+         if (sh < 31u && (1u << sh) == wg_size[comp])
+            return true;
+      }
    }
 
    return false;
@@ -483,46 +499,48 @@ match_radius_from_diameter(nir_def *def, nir_def *diameter_pc)
    return false;
 }
 
+/* Peel up to 16 nested `nir_op_inot` wrappers from a scalar boolean cond. */
+static nir_alu_instr *
+peel_not_alu(nir_def *cond, bool *flipped_out)
+{
+   bool flipped = false;
+   for (unsigned depth = 0; depth < 16; depth++) {
+      cond = strip_mov(cond);
+      if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
+         return NULL;
+      nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
+      if (alu->op != nir_op_inot) {
+         *flipped_out = flipped;
+         return alu;
+      }
+      flipped = !flipped;
+      cond = alu->src[0].src.ssa;
+   }
+   return NULL;
+}
+
 /* Match `a < b` (signed 32-bit), returning true with `*negated` if inverted
  * (`a >= b`, i.e., `!(a < b)`). */
 static bool
 match_slt_or_sge(nir_def *cond, nir_def *a, nir_def *b, bool *is_ge_out)
 {
-   cond = strip_mov(cond);
-   if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
+   bool flipped = false;
+   nir_alu_instr *alu = peel_not_alu(cond, &flipped);
+   if (!alu || (alu->op != nir_op_ilt && alu->op != nir_op_ige))
       return false;
-
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
-   if (alu->op == nir_op_inot) {
-      bool sub_ge = false;
-      if (!match_slt_or_sge(alu->src[0].src.ssa, a, b, &sub_ge))
-         return false;
-      *is_ge_out = !sub_ge;
-      return true;
-   }
 
    nir_def *s0 = strip_mov(alu->src[0].src.ssa);
    nir_def *s1 = strip_mov(alu->src[1].src.ssa);
    bool match_ab = (s0 == a || same_push_const(s0, a)) &&
                    (s1 == b || same_push_const(s1, b));
-   bool match_ba = (s0 == b || same_push_const(s0, b)) &&
-                   (s1 == a || same_push_const(s1, a));
 
    if (alu->op == nir_op_ilt && match_ab) {
-      *is_ge_out = false;
+      *is_ge_out = flipped;
       return true;
    }
    if (alu->op == nir_op_ige && match_ab) {
-      *is_ge_out = true;
+      *is_ge_out = !flipped;
       return true;
-   }
-   if (alu->op == nir_op_ige && match_ba) {
-      /* b >= a is a <= b, not strictly a < b. */
-      return false;
-   }
-   if (alu->op == nir_op_ilt && match_ba) {
-      /* b < a is a > b, not a >= b. */
-      return false;
    }
 
    return false;
@@ -533,20 +551,9 @@ match_slt_or_sge(nir_def *cond, nir_def *a, nir_def *b, bool *is_ge_out)
 static bool
 match_iv_lt_pc(nir_def *cond, nir_def *iv, nir_def **bound_out, bool *is_ge_out)
 {
-   cond = strip_mov(cond);
-   if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
-      return false;
-
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
-   if (alu->op == nir_op_inot) {
-      bool sub_ge = false;
-      if (!match_iv_lt_pc(alu->src[0].src.ssa, iv, bound_out, &sub_ge))
-         return false;
-      *is_ge_out = !sub_ge;
-      return true;
-   }
-
-   if (alu->op != nir_op_ilt && alu->op != nir_op_ige)
+   bool flipped = false;
+   nir_alu_instr *alu = peel_not_alu(cond, &flipped);
+   if (!alu || (alu->op != nir_op_ilt && alu->op != nir_op_ige))
       return false;
 
    nir_def *s0 = strip_mov(alu->src[0].src.ssa);
@@ -554,7 +561,7 @@ match_iv_lt_pc(nir_def *cond, nir_def *iv, nir_def **bound_out, bool *is_ge_out)
    uint16_t off = 0;
    if (s0 == iv && match_push_const_u32(s1, &off)) {
       *bound_out = s1;
-      *is_ge_out = (alu->op == nir_op_ige);
+      *is_ge_out = (alu->op == nir_op_ige) ^ flipped;
       return true;
    }
 
@@ -566,26 +573,15 @@ static bool
 match_c_lt_radius(nir_def *cond, nir_def *c, nir_def *diameter_pc,
                   bool *negated_out)
 {
-   cond = strip_mov(cond);
-   if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
-      return false;
-
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
-   if (alu->op == nir_op_inot) {
-      bool sub = false;
-      if (!match_c_lt_radius(alu->src[0].src.ssa, c, diameter_pc, &sub))
-         return false;
-      *negated_out = !sub;
-      return true;
-   }
-
-   if (alu->op != nir_op_ilt && alu->op != nir_op_ige)
+   bool flipped = false;
+   nir_alu_instr *alu = peel_not_alu(cond, &flipped);
+   if (!alu || (alu->op != nir_op_ilt && alu->op != nir_op_ige))
       return false;
 
    nir_def *s0 = strip_mov(alu->src[0].src.ssa);
    nir_def *s1 = strip_mov(alu->src[1].src.ssa);
    if (s0 == c && match_radius_from_diameter(s1, diameter_pc)) {
-      *negated_out = (alu->op == nir_op_ige);
+      *negated_out = (alu->op == nir_op_ige) ^ flipped;
       return true;
    }
 
@@ -597,21 +593,9 @@ static bool
 match_c_ge_dim_minus_radius(nir_def *cond, nir_def *c, nir_def *dim_pc,
                             nir_def *diameter_pc, bool *negated_out)
 {
-   cond = strip_mov(cond);
-   if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
-      return false;
-
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
-   if (alu->op == nir_op_inot) {
-      bool sub = false;
-      if (!match_c_ge_dim_minus_radius(alu->src[0].src.ssa, c, dim_pc,
-                                       diameter_pc, &sub))
-         return false;
-      *negated_out = !sub;
-      return true;
-   }
-
-   if (alu->op != nir_op_ige && alu->op != nir_op_ilt)
+   bool flipped = false;
+   nir_alu_instr *alu = peel_not_alu(cond, &flipped);
+   if (!alu || (alu->op != nir_op_ige && alu->op != nir_op_ilt))
       return false;
 
    nir_def *s0 = strip_mov(alu->src[0].src.ssa);
@@ -623,7 +607,7 @@ match_c_ge_dim_minus_radius(nir_def *cond, nir_def *c, nir_def *dim_pc,
       if (sub->op == nir_op_isub &&
           same_push_const(sub->src[0].src.ssa, dim_pc) &&
           match_radius_from_diameter(sub->src[1].src.ssa, diameter_pc)) {
-         *negated_out = (alu->op == nir_op_ilt);
+         *negated_out = (alu->op == nir_op_ilt) ^ flipped;
          return true;
       }
       /* iadd(dim, ineg(radius)) */
@@ -636,7 +620,7 @@ match_c_ge_dim_minus_radius(nir_def *cond, nir_def *c, nir_def *dim_pc,
                 match_radius_from_diameter(
                    nir_instr_as_alu(nir_def_instr(neg))->src[0].src.ssa,
                    diameter_pc)) {
-               *negated_out = (alu->op == nir_op_ilt);
+               *negated_out = (alu->op == nir_op_ilt) ^ flipped;
                return true;
             }
          }
@@ -652,7 +636,7 @@ match_c_ge_dim_minus_radius(nir_def *cond, nir_def *c, nir_def *dim_pc,
             if (strip_mov(add->src[side].src.ssa) == c &&
                 match_radius_from_diameter(add->src[1 - side].src.ssa,
                                            diameter_pc)) {
-               *negated_out = (alu->op == nir_op_ilt);
+               *negated_out = (alu->op == nir_op_ilt) ^ flipped;
                return true;
             }
          }
@@ -667,18 +651,10 @@ static bool
 match_border_cond(nir_def *cond, nir_def *c, nir_def *dim_pc,
                   nir_def *diameter_pc, bool *inverted_out)
 {
-   cond = strip_mov(cond);
-   if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
+   bool flipped = false;
+   nir_alu_instr *alu = peel_not_alu(cond, &flipped);
+   if (!alu)
       return false;
-
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
-   if (alu->op == nir_op_inot) {
-      bool sub = false;
-      if (!match_border_cond(alu->src[0].src.ssa, c, dim_pc, diameter_pc, &sub))
-         return false;
-      *inverted_out = !sub;
-      return true;
-   }
 
    nir_def *p0 = NULL, *p1 = NULL;
    bool is_and = false;
@@ -707,7 +683,7 @@ match_border_cond(nir_def *cond, nir_def *c, nir_def *dim_pc,
              match_c_ge_dim_minus_radius(alu->src[1].src.ssa, c, dim_pc,
                                          diameter_pc, &neg_ge) &&
              !neg_ge) {
-            *inverted_out = false;
+            *inverted_out = flipped;
             return true;
          }
          if (match_c_ge_dim_minus_radius(alu->src[0].src.ssa, c, dim_pc,
@@ -715,7 +691,7 @@ match_border_cond(nir_def *cond, nir_def *c, nir_def *dim_pc,
              neg_ge &&
              match_c_lt_radius(alu->src[1].src.ssa, c, diameter_pc, &neg_lt) &&
              !neg_lt) {
-            *inverted_out = false;
+            *inverted_out = flipped;
             return true;
          }
          return false;
@@ -733,12 +709,12 @@ match_border_cond(nir_def *cond, nir_def *c, nir_def *dim_pc,
       if (match_c_lt_radius(a, c, diameter_pc, &neg_lt) &&
           match_c_ge_dim_minus_radius(b, c, dim_pc, diameter_pc, &neg_ge)) {
          if (!is_and && !neg_lt && !neg_ge) {
-            *inverted_out = false;
+            *inverted_out = flipped;
             return true;
          }
          if (is_and && neg_lt && neg_ge) {
             /* (c >= radius) && (c < dim - radius) == !in_border */
-            *inverted_out = true;
+            *inverted_out = !flipped;
             return true;
          }
       }
@@ -756,6 +732,9 @@ match_ssbo_array_deref(nir_deref_instr *deref, unsigned expected_stride,
 {
    if (!deref || !nir_deref_mode_is(deref, nir_var_mem_ssbo))
       return false;
+   if (!glsl_type_is_scalar(deref->type) ||
+       glsl_get_bit_size(deref->type) != expected_stride * 8u)
+      return false;
 
    nir_def *elem_index = NULL;
    unsigned elem_stride = 0;
@@ -770,7 +749,8 @@ match_ssbo_array_deref(nir_deref_instr *deref, unsigned expected_stride,
          deref = nir_deref_instr_parent(deref);
       } else if (deref->deref_type == nir_deref_type_struct) {
          nir_deref_instr *parent = nir_deref_instr_parent(deref);
-         if (!parent)
+         if (!parent || !glsl_type_is_struct_or_ifc(parent->type) ||
+             deref->strct.index >= glsl_get_length(parent->type))
             return false;
          if (glsl_get_struct_field_offset(parent->type, deref->strct.index) != 0)
             return false;
@@ -795,7 +775,8 @@ match_ssbo_array_deref(nir_deref_instr *deref, unsigned expected_stride,
             return false;
          if (nir_intrinsic_desc_type(vri) != nir_descriptor_type_storage_buffer)
             return false;
-         if (!nir_src_is_const(vri->src[0]) ||
+         if (!vri->src[0].ssa || vri->src[0].ssa->num_components != 1 ||
+             !nir_src_is_const(vri->src[0]) ||
              nir_src_as_uint(vri->src[0]) != 0)
             return false;
 
@@ -839,7 +820,7 @@ decompose_linear_idx(nir_def *def, nir_def *x, nir_def *y, nir_def *stride_pc,
       return false;
 
    def = strip_mov(def);
-   if (!def)
+   if (!def || def->bit_size != 32 || def->num_components != 1)
       return false;
 
    if (def == x) {
@@ -1252,6 +1233,9 @@ verify_shader_completeness(nir_shader *s,
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          switch (intr->intrinsic) {
          case nir_intrinsic_load_deref:
+            if ((nir_intrinsic_access(intr) &
+                 (ACCESS_VOLATILE | ACCESS_COHERENT)) != 0)
+               return false;
             if (intr == border_load || intr == stencil_src_load ||
                 intr == stencil_w_load) {
                seen_loads++;
@@ -1259,6 +1243,11 @@ verify_shader_completeness(nir_shader *s,
             }
             return false;
          case nir_intrinsic_store_deref:
+            if ((nir_intrinsic_access(intr) &
+                 (ACCESS_VOLATILE | ACCESS_COHERENT)) != 0 ||
+                intr->num_components != 1 ||
+                nir_intrinsic_write_mask(intr) != 1)
+               return false;
             if (intr == border_store || intr == interior_store) {
                seen_stores++;
                break;
@@ -1557,8 +1546,8 @@ match_pixel_body(nir_shader *s, struct exec_list *body_cf_list,
             return false;
          i_phi = phi;
       } else if (nir_src_is_const(nir_src_for_ssa(init)) &&
-                 nir_src_as_float(nir_src_for_ssa(init)) == 0.0) {
-         /* Could be sum_phi (0.0f == int 0 bit pattern, so check float add/fma). */
+                 nir_src_as_uint(nir_src_for_ssa(init)) == 0) {
+         /* Could be sum_phi (exact +0.0f bit pattern, rejecting -0.0f). */
          nir_def *nm = strip_mov(next);
          if (nm && nir_def_instr(nm)->type == nir_instr_type_alu) {
             nir_op op = nir_instr_as_alu(nir_def_instr(nm))->op;
@@ -1840,10 +1829,11 @@ match_global_id_alu_src(const nir_alu_src *asrc, const uint32_t wg_size[3],
                nir_instr_as_intrinsic(nir_def_instr(s0))->intrinsic;
             nir_intrinsic_op op1 =
                nir_instr_as_intrinsic(nir_def_instr(s1))->intrinsic;
-            if ((op0 == nir_intrinsic_load_global_invocation_id &&
-                 op1 == nir_intrinsic_load_base_global_invocation_id) ||
-                (op1 == nir_intrinsic_load_global_invocation_id &&
-                 op0 == nir_intrinsic_load_base_global_invocation_id)) {
+            if (sw < 3 &&
+                ((op0 == nir_intrinsic_load_global_invocation_id &&
+                  op1 == nir_intrinsic_load_base_global_invocation_id) ||
+                 (op1 == nir_intrinsic_load_global_invocation_id &&
+                  op0 == nir_intrinsic_load_base_global_invocation_id))) {
                *comp_out = sw;
                return true;
             }
@@ -1924,22 +1914,10 @@ match_global_coord_cmp_pc(nir_def *cond, const uint32_t wg_size[3],
                           unsigned *comp_out, nir_def **dim_pc_out,
                           bool *is_ge_out)
 {
-   cond = strip_mov(cond);
-   if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
-      return false;
-
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
-   if (alu->op == nir_op_inot) {
-      bool sub_ge = false;
-      if (!match_global_coord_cmp_pc(alu->src[0].src.ssa, wg_size, comp_out,
-                                     dim_pc_out, &sub_ge))
-         return false;
-      *is_ge_out = !sub_ge;
-      return true;
-   }
-
-   if (alu->op != nir_op_ilt && alu->op != nir_op_ige &&
-       alu->op != nir_op_ult && alu->op != nir_op_uge)
+   bool flipped = false;
+   nir_alu_instr *alu = peel_not_alu(cond, &flipped);
+   if (!alu || (alu->op != nir_op_ilt && alu->op != nir_op_ige &&
+                alu->op != nir_op_ult && alu->op != nir_op_uge))
       return false;
 
    nir_def *s1 = strip_mov(alu->src[1].src.ssa);
@@ -1949,7 +1927,7 @@ match_global_coord_cmp_pc(nir_def *cond, const uint32_t wg_size[3],
        match_push_const_u32(s1, &off)) {
       *comp_out = comp;
       *dim_pc_out = s1;
-      *is_ge_out = (alu->op == nir_op_ige || alu->op == nir_op_uge);
+      *is_ge_out = (alu->op == nir_op_ige || alu->op == nir_op_uge) ^ flipped;
       return true;
    }
 
@@ -1964,19 +1942,10 @@ match_bounds_guard_cond(nir_def *cond, const uint32_t wg_size[3],
                         nir_def **width_pc_out, nir_def **height_pc_out,
                         bool *in_bounds_out)
 {
-   cond = strip_mov(cond);
-   if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
+   bool flipped = false;
+   nir_alu_instr *alu = peel_not_alu(cond, &flipped);
+   if (!alu)
       return false;
-
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
-   if (alu->op == nir_op_inot) {
-      bool sub = false;
-      if (!match_bounds_guard_cond(alu->src[0].src.ssa, wg_size, width_pc_out,
-                                   height_pc_out, &sub))
-         return false;
-      *in_bounds_out = !sub;
-      return true;
-   }
 
    nir_def *p0 = NULL, *p1 = NULL;
    bool is_and = false;
@@ -2078,9 +2047,9 @@ match_bounds_guard_cond(nir_def *cond, const uint32_t wg_size[3],
       ge0 = !ge0;
 
    if (!is_and && ge0 && ge1) {
-      *in_bounds_out = false;
+      *in_bounds_out = flipped;
    } else if (is_and && !ge0 && !ge1) {
-      *in_bounds_out = true;
+      *in_bounds_out = !flipped;
    } else {
       return false;
    }
@@ -2190,6 +2159,9 @@ match_clamped_min(nir_def *def, const uint32_t wg_size[3], unsigned *comp_out,
       } else {
          return false;
       }
+
+      if (cmp->op != nir_op_ilt && cmp->op != nir_op_ige)
+         return false;
 
       nir_def *c0 = strip_mov(cmp->src[0].src.ssa);
       nir_def *c1 = strip_mov(cmp->src[1].src.ssa);
@@ -2302,6 +2274,9 @@ match_clamped_max(nir_def *def, const uint32_t wg_size[3], unsigned comp,
          return false;
       }
 
+      if (cmp->op != nir_op_ilt && cmp->op != nir_op_ige)
+         return false;
+
       nir_def *c0 = strip_mov(cmp->src[0].src.ssa);
       nir_def *c1 = strip_mov(cmp->src[1].src.ssa);
       if (clamp_on_true) {
@@ -2334,25 +2309,18 @@ static bool
 match_iv_gt_bound(nir_def *cond, nir_def *iv, nir_def **bound_out,
                   bool *is_gt_out)
 {
-   cond = strip_mov(cond);
-   if (!cond || nir_def_instr(cond)->type != nir_instr_type_alu)
+   bool flipped = false;
+   nir_alu_instr *alu = peel_not_alu(cond, &flipped);
+   if (!alu || (alu->op != nir_op_ilt && alu->op != nir_op_ige))
       return false;
-   nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
-   if (alu->op == nir_op_inot) {
-      bool sub_gt = false;
-      if (!match_iv_gt_bound(alu->src[0].src.ssa, iv, bound_out, &sub_gt))
-         return false;
-      *is_gt_out = !sub_gt;
-      return true;
-   }
 
    nir_def *s0 = strip_mov(alu->src[0].src.ssa);
    nir_def *s1 = strip_mov(alu->src[1].src.ssa);
    /* NIR has no igt/ile: `iv > bound` is `ilt(bound, iv)` and `iv <= bound` is
     * `ige(bound, iv)`. */
-   if (s1 == iv && (alu->op == nir_op_ilt || alu->op == nir_op_ige)) {
+   if (s1 == iv) {
       *bound_out = s0;
-      *is_gt_out = (alu->op == nir_op_ilt);
+      *is_gt_out = (alu->op == nir_op_ilt) ^ flipped;
       return true;
    }
 
@@ -2525,7 +2493,7 @@ match_rgba8_pack_term(nir_def *def, nir_def *sum_defs[4], uint8_t *seen_mask,
    if (depth > 8)
       return false;
    def = strip_mov(def);
-   if (!def)
+   if (!def || def->bit_size != 32 || def->num_components != 1)
       return false;
 
    if (nir_src_is_const(nir_src_for_ssa(def)) &&
@@ -2657,6 +2625,9 @@ verify_rgba8_shader_completeness(nir_shader *s,
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          switch (intr->intrinsic) {
          case nir_intrinsic_load_deref: {
+            if ((nir_intrinsic_access(intr) &
+                 (ACCESS_VOLATILE | ACCESS_COHERENT)) != 0)
+               return false;
             if (intr == stencil_src_load) {
                seen_src++;
                break;
@@ -2674,6 +2645,11 @@ verify_rgba8_shader_completeness(nir_shader *s,
             break;
          }
          case nir_intrinsic_store_deref:
+            if ((nir_intrinsic_access(intr) &
+                 (ACCESS_VOLATILE | ACCESS_COHERENT)) != 0 ||
+                intr->num_components != 1 ||
+                nir_intrinsic_write_mask(intr) != 1)
+               return false;
             if (intr == dst_store) {
                seen_dst++;
                break;
@@ -2789,7 +2765,7 @@ match_rgba8_clamped_stencil(nir_shader *s, uint32_t set_layout_count,
       }
 
       if (nir_src_is_const(nir_src_for_ssa(init)) &&
-          nir_src_as_float(nir_src_for_ssa(init)) == 0.0) {
+          nir_src_as_uint(nir_src_for_ssa(init)) == 0) {
          nir_def *nm = strip_mov(next);
          if (nm && nir_def_instr(nm)->type == nir_instr_type_alu) {
             nir_op op = nir_instr_as_alu(nir_def_instr(nm))->op;
@@ -3178,7 +3154,8 @@ hoist_matcher_invariants(nir_shader *s)
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          switch (intr->intrinsic) {
          case nir_intrinsic_load_push_constant:
-            if (!nir_src_is_const(intr->src[0]))
+            if (!intr->src[0].ssa || intr->src[0].ssa->num_components != 1 ||
+                !nir_src_is_const(intr->src[0]))
                continue;
             b.cursor = nir_before_block(start);
             nir_def *off =
@@ -3221,13 +3198,28 @@ cf_list_has_any_loop(const struct exec_list *list)
    return false;
 }
 
+static const nir_function_impl *
+get_single_entrypoint_impl(const nir_shader *nir)
+{
+   if (!exec_list_is_singular(&nir->functions))
+      return NULL;
+
+   const nir_function *fn =
+      exec_node_data(const nir_function, exec_list_get_head_const(&nir->functions),
+                     node);
+   if (!fn || !fn->is_entrypoint || !fn->impl)
+      return NULL;
+
+   return fn->impl;
+}
+
 bool
 hk_nir_match_byte_stencil(const nir_shader *orig_nir,
                           uint32_t set_layout_count,
                           struct vk_descriptor_set_layout *const *set_layouts,
                           struct hk_byte_stencil_plan *plan_out)
 {
-   if (!orig_nir || orig_nir->info.stage != MESA_SHADER_COMPUTE ||
+   if (!orig_nir || !plan_out || orig_nir->info.stage != MESA_SHADER_COMPUTE ||
        orig_nir->info.internal || orig_nir->info.shared_size != 0 ||
        orig_nir->info.workgroup_size_variable ||
        orig_nir->info.workgroup_size[0] == 0 ||
@@ -3244,10 +3236,7 @@ hk_nir_match_byte_stencil(const nir_shader *orig_nir,
          return false;
    }
 
-   if (!exec_list_is_singular(&orig_nir->functions))
-      return false;
-
-   const nir_function_impl *orig_impl = nir_shader_get_entrypoint(orig_nir);
+   const nir_function_impl *orig_impl = get_single_entrypoint_impl(orig_nir);
    if (!orig_impl || !cf_list_has_any_loop(&orig_impl->body))
       return false;
 
@@ -4810,6 +4799,9 @@ hk_nir_build_tiled_byte_stencil(void *mem_ctx, const nir_shader *orig_nir,
                                 const struct hk_byte_stencil_plan *plan,
                                 nir_address_format ssbo_addr_format)
 {
+   if (!orig_nir || !plan)
+      return NULL;
+
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, orig_nir->options, "%s_tiled_stencil",
       orig_nir->info.name ? orig_nir->info.name : "byte_stencil");
@@ -4915,7 +4907,7 @@ hk_byte_stencil_validate_dispatch_core(
    uint32_t base_z, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z,
    uint32_t *out_groups_x, uint32_t *out_groups_y)
 {
-   if (!alias_free || !desc || !plan)
+   if (!alias_free || !desc || !plan || !out_groups_x || !out_groups_y)
       return false;
 
    if (base_x != 0 || base_y != 0 || base_z != 0)

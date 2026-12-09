@@ -1,0 +1,127 @@
+name: overlay-build
+run-name: overlay ${{ inputs.ref }} fc${{ inputs.fedora }} ${{ inputs.label }}
+
+# Build-only Mesa overlay on the Namespace arm64 runners, so lanes stop
+# building Mesa on the shared buildbox. Dispatch it on aurora-wip and name
+# the commit to build in `ref` (any branch, tag or SHA in this repository).
+# The artifact is a DESTDIR tarball of the Gallium + Vulkan drivers for
+# Fedora 44 or 45 aarch64 plus build-info.txt and SHA256SUMS. Nothing is
+# published. Wrapper: work/swarm/tools/cloud-build.sh mesa <ref> mesa.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA of aurora-silicon/mesa to build
+        required: true
+        type: string
+      fedora:
+        description: Fedora release of the overlay
+        required: true
+        default: '44'
+        type: choice
+        options: ['44', '45']
+      extra:
+        description: Extra meson options, e.g. -Db_ndebug=false
+        required: false
+        default: ''
+        type: string
+      label:
+        description: Requester tag shown in the run name
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  mesa:
+    runs-on: namespace-profile-linux-arm64-8x16
+    # fc44 reuses the asahi.yml CI image (build deps preinstalled).
+    container: ${{ inputs.fedora == '45' && 'registry.fedoraproject.org/fedora:45' || 'ghcr.io/aurora-silicon/mesa-ci:fedora44' }}
+    timeout-minutes: 90
+    steps:
+      - name: Install build dependencies
+        if: inputs.fedora == '45'
+        run: |
+          dnf -y install dnf-plugins-core git ccache clang libglvnd-egl zstd tar
+          dnf -y builddep mesa
+
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Restore the compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-overlay-fc${{ inputs.fedora }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: ccache-overlay-fc${{ inputs.fedora }}-${{ runner.arch }}-
+
+      - name: Build the overlay
+        shell: bash
+        env:
+          EXTRA: ${{ inputs.extra }}
+          REL: ${{ inputs.fedora }}
+          LABEL: ${{ inputs.label }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD/src"
+          sha=$(git -C src rev-parse HEAD); echo "sha=$sha" >> "$GITHUB_ENV"
+          read -ra opts <<< "$EXTRA"
+          for o in "${opts[@]}"; do
+            [[ "$o" =~ ^-D[A-Za-z0-9_-]+=[A-Za-z0-9_.,/+-]*$ ]] || { echo "::error::bad meson option $o"; exit 1; }
+            case "${o%%=*}" in
+              -Dprefix|-Dlibdir|-Dsysconfdir|-Dbuildtype|-Dgallium-drivers|-Dvulkan-drivers|-Dplatforms)
+                echo "::error::overlay build sets ${o%%=*}"
+                exit 1
+                ;;
+            esac
+          done
+          # Follow the driver rename (src/asahi -> src/aurora) if this ref has it.
+          drv=asahi
+          awk "/^  'gallium-drivers',/,/^  description/" src/meson.options | grep -q "'aurora'" && drv=aurora
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD/src"
+          export CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=2G CCACHE_NAMESPACE=mesa-overlay
+          meson setup build src --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc --buildtype=release \
+            -Db_ndebug=true -Dgallium-drivers=$drv -Dvulkan-drivers=$drv -Dplatforms=wayland,x11 "${opts[@]}"
+          t0=$SECONDS; meson compile -C build; echo "compile: $((SECONDS - t0)) s on $(nproc) CPUs"
+          DESTDIR="$PWD/stage" meson install -C build --no-rebuild
+          # Make Vulkan ICD manifests relocatable so VK_DRIVER_FILES=<dir>/usr/share/vulkan/icd.d/<icd>
+          # loads the overlay's libvulkan_*.so instead of the system /usr/lib64/ library.
+          python3 - <<'PY'
+          import glob, json, os
+          for p in sorted(glob.glob("stage/usr/share/vulkan/icd.d/*_icd.*.json")):
+              with open(p) as f:
+                  data = json.load(f)
+              lp = data.get("ICD", {}).get("library_path", "")
+              if lp.startswith("/usr/lib64/"):
+                  data["ICD"]["library_path"] = "../../../lib64/" + os.path.basename(lp)
+                  with open(p, "w") as f:
+                      json.dump(data, f, indent=4, sort_keys=True)
+                      f.write("\n")
+          PY
+          D="$PWD/dist"; mkdir -p "$D"; name="mesa-overlay-${sha:0:12}-fc$REL-aarch64"
+          tar --zstd -C stage -cf "$D/$name.tar.zst" .
+          {
+            icd=aurora_icd.aarch64.json
+            [[ -f "stage/usr/share/vulkan/icd.d/$icd" ]] || icd=asahi_icd.aarch64.json
+            echo "repo=$GITHUB_REPOSITORY"; echo "sha=$sha"; echo "drivers=$drv"
+            echo "fedora=$REL"; echo "llvm=$(llvm-config --version 2>/dev/null || true)"; echo "extra=$EXTRA"
+            echo "label=$LABEL"; echo "runner=namespace-profile-linux-arm64-8x16 ($(nproc) CPUs)"
+            echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "use: tar -C <dir> -xf $name.tar.zst; LD_LIBRARY_PATH=<dir>/usr/lib64 LIBGL_DRIVERS_PATH=<dir>/usr/lib64/dri VK_DRIVER_FILES=<dir>/usr/share/vulkan/icd.d/$icd"
+          } > "$D/build-info.txt"
+          (cd "$D" && sha256sum -- * > SHA256SUMS); cat "$D/build-info.txt"; ls -l "$D"; ccache -s || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesa-${{ env.sha }}-${{ github.run_id }}
+          path: dist/
+          retention-days: 7
+          compression-level: 0

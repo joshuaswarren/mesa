@@ -152,7 +152,7 @@ st_update_framebuffer_state( struct st_context *st )
    for (i = 0; i < fb->_NumColorDrawBuffers; i++) {
       rb = fb->_ColorDrawBuffers[i];
 
-      if (rb && rb->texture) {
+      if (rb && rb->texture && (rb->texture->bind & PIPE_BIND_RENDER_TARGET)) {
          if (rb->is_rtt || _mesa_is_format_srgb(rb->Format)) {
             /* rendering to a GL texture, may have to update surface */
 
@@ -187,7 +187,7 @@ st_update_framebuffer_state( struct st_context *st )
    if (!rb)
       rb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
 
-   if (rb && rb->texture) {
+   if (rb && rb->texture && (rb->texture->bind & PIPE_BIND_DEPTH_STENCIL)) {
       if (rb->is_rtt) {
          /* rendering to a GL texture, may have to update surface */
          _mesa_update_renderbuffer_surface(ctx, rb);

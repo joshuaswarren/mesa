@@ -452,10 +452,13 @@ test_cprog_inputs(void)
          .lane_mask = native[i].mask,
          .source_wait_slot = 1,
       };
-      CHECK(agx3_ioto_pack_cprog_copy(AGX_CHIP_G17P, &d, &out));
-      CHECK(out.length == native[i].length);
-      CHECK(out.written_bytes == (native[i].mask == 3 ? 4 : 2));
-      CHECK(memcmp(out.bytes, native[i].bytes, sizeof(out.bytes)) == 0);
+      const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G15G, AGX_CHIP_G15S};
+      for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+         CHECK(agx3_ioto_pack_cprog_copy(chips[c], &d, &out));
+         CHECK(out.length == native[i].length);
+         CHECK(out.written_bytes == (native[i].mask == 3 ? 4 : 2));
+         CHECK(memcmp(out.bytes, native[i].bytes, sizeof(out.bytes)) == 0);
+      }
    }
 
    const struct agx3_ioto_cprog_copy_desc invalid[] = {
@@ -554,9 +557,10 @@ test_cprog_rounds(void)
          const struct agx_ioto_cprog_inputs inputs = {
             .known = true, .uniform_halfs = {native[n].mask},
          };
-         CHECK(fixture_init(&f, AGX_CHIP_G17P, true));
+         const enum agx_chip chip = (n & 1) ? AGX_CHIP_G15S : AGX_CHIP_G17P;
+         CHECK(fixture_init(&f, chip, true));
          CHECK(queue_two_dwords(&f));
-         CHECK(agx3_ioto_load_packer_init(&packer, AGX_CHIP_G17P));
+         CHECK(agx3_ioto_load_packer_init(&packer, chip));
          packer.cprog_inputs = &inputs;
          agx3_ioto_load_packer_ops(&packer, &ops);
          if (staged) {
@@ -643,7 +647,7 @@ test_cprog_round_failures(void)
       case 5: ops.pack_extra_copies = reject_extra_copy; break;
       case 6: ops.pack_extra_copies = invalid_extra_copy; break;
       case 7: f.core.loads[0].lane_mask = 1; break;
-      case 8: f.core.chip = packer.chip = AGX_CHIP_G15G; break;
+      case 8: f.core.chip = packer.chip = AGX_CHIP_G14G; break;
       }
       struct fixture before = f;
       CHECK(!agx_ioto_load_finish_round(&f.core, true, &ops, workspace(&f)));
@@ -729,15 +733,379 @@ test_gpu0_copy_specializations(bool source_kill)
    return true;
 }
 
-int
-main(void)
+static bool
+test_pack_cprog_copies_null_and_bounds(void)
 {
+   struct agx3_ioto_load_packer packer;
+   struct agx_ioto_load_emit_ops ops;
+   struct agx_ioto_cprog_inputs inputs = {
+      .known = true,
+      .uniform_halfs = {UINT64_C(1) << 20},
+   };
+   CHECK(agx3_ioto_load_packer_init(&packer, AGX_CHIP_G17P));
+   packer.cprog_inputs = &inputs;
+   agx3_ioto_load_packer_ops(&packer, &ops);
+   CHECK(ops.pack_extra_copies != NULL);
+
+   struct agx_ioto_load_raw_record records[2], records_before[2];
+   memset(records, 0xa5, sizeof(records));
+   memcpy(records_before, records, sizeof(records));
+   uint8_t count = 0x5a;
+
+   /* Negative control: clearing cprog_inputs then passing NULL load must fail
+    * closed instead of dereferencing load->data.half. */
+   packer.cprog_inputs = NULL;
+   CHECK(!ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, NULL, 0, records,
+                                &count));
+   CHECK(count == 0x5a);
+   CHECK(memcmp(records, records_before, sizeof(records)) == 0);
+
+   /* Negative control: out-of-range dword and invalid register descriptors must
+    * still be rejected even when cprog_inputs == NULL. */
+   struct agx_ioto_inflight_load bad_load = absolute_record(0);
+   CHECK(!ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &bad_load, 1,
+                                records, &count));
+   CHECK(count == 0x5a);
+   bad_load.data.type = 2;
+   CHECK(!ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &bad_load, 0,
+                                records, &count));
+   CHECK(count == 0x5a);
+
+   /* Positive control: valid load with cprog_inputs == NULL succeeds with 0. */
+   struct agx_ioto_inflight_load good_load = absolute_record(0);
+   CHECK(ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &good_load, 0,
+                               records, &count));
+   CHECK(count == 0);
+
+   /* Negative control: failing agx3_ioto_pack_cprog_copy() (odd source half)
+    * must leave *count and records untouched (transactional). */
+   packer.cprog_inputs = &inputs;
+   struct agx_ioto_inflight_load odd_src = absolute_record(0);
+   odd_src.data.half = 1;
+   memset(records, 0xa5, sizeof(records));
+   memcpy(records_before, records, sizeof(records));
+   count = 0x5a;
+   CHECK(!ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &odd_src, 0,
+                                records, &count));
+   CHECK(count == 0x5a);
+   CHECK(memcmp(records, records_before, sizeof(records)) == 0);
+
+   /* Positive control: valid load with active cprog input succeeds and zeroes
+    * unused tail bytes in the emitted raw record. */
+   memset(records, 0xa5, sizeof(records));
+   count = 0x5a;
+   CHECK(ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &good_load, 0,
+                               records, &count));
+   CHECK(count == 1);
+   CHECK(records[0].kind == AGX_IOTO_LOAD_RAW_COPY_EP1 &&
+         records[0].length == AGX_IOTO_LOAD_GPU0_COPY_MAX_SIZE);
+   for (size_t i = records[0].length; i < sizeof(records[0].bytes); ++i)
+      CHECK(records[0].bytes[i] == 0);
+   return true;
+}
+
+static bool
+test_indirect_uniform_range_transactional_and_aliasing(void)
+{
+   struct agx3_cprog_inputs cprog;
+   const uint64_t halves[AGX3_CPROG_INPUT_WORDS] = {UINT64_C(0x3) << 4};
+   CHECK(agx3_cprog_inputs_init(halves, &cprog));
+
+   /* Positive control: exact capacity succeeds and preserves guard byte. */
+   uint8_t ref[256];
+   size_t exact = 0;
+   CHECK(agx3_ioto_load_indirect_uniform_range_cprog(
+      AGX_CHIP_G17P, 20, false, 16, 4, 4, &cprog, ref, sizeof(ref), &exact));
+   CHECK(exact > 22 && exact < sizeof(ref));
+
+   uint8_t exact_buf[256];
+   memset(exact_buf, 0xa5, sizeof(exact_buf));
+   size_t exact_written = 0;
+   CHECK(agx3_ioto_load_indirect_uniform_range_cprog(
+      AGX_CHIP_G17P, 20, false, 16, 4, 4, &cprog, exact_buf, exact,
+      &exact_written));
+   CHECK(exact_written == exact);
+   CHECK(memcmp(exact_buf, ref, exact) == 0);
+   CHECK(exact_buf[exact] == 0xa5);
+
+   /* Positive control: adjacent non-overlapping output, written, and inputs. */
+   struct {
+      struct agx3_cprog_inputs inputs;
+      uint8_t out[256];
+      size_t written;
+   } adj;
+   adj.inputs = cprog;
+   memset(adj.out, 0x5c, sizeof(adj.out));
+   adj.written = 0;
+   CHECK(agx3_ioto_load_indirect_uniform_range_cprog(
+      AGX_CHIP_G17P, 20, false, 16, 4, 4, &adj.inputs, adj.out, exact,
+      &adj.written));
+   CHECK(adj.written == exact);
+   CHECK(memcmp(adj.out, ref, exact) == 0);
+
+   /* Positive control: full 512-half worst-case indirect range with every half
+    * published as a cprog input fits the local staging buffer cleanly. */
+   uint64_t all_halves[AGX3_CPROG_INPUT_WORDS];
+   for (unsigned i = 0; i < AGX3_CPROG_INPUT_WORDS; ++i)
+      all_halves[i] = UINT64_MAX;
+   struct agx3_cprog_inputs all_cprog;
+   CHECK(agx3_cprog_inputs_init(all_halves, &all_cprog));
+   uint8_t full_buf[10240];
+   size_t full_written = 0;
+   CHECK(agx3_ioto_load_indirect_uniform_range_cprog(
+      AGX_CHIP_G17P, 20, true, 0, 0, 512, &all_cprog, full_buf,
+      sizeof(full_buf), &full_written));
+   CHECK(full_written > 0 && full_written <= sizeof(full_buf));
+
+   /* Negative control: every short capacity (including capacities large enough
+    * for the pointer LDDEV + 4 NOPs) must fail transactionally leaving output
+    * and *written completely unchanged. */
+   const size_t short_caps[] = {0, 1, 22, 30, exact - 1};
+   for (size_t i = 0; i < ARRAY_SIZE(short_caps); ++i) {
+      uint8_t buf[256], before[256];
+      memset(buf, 0xa5, sizeof(buf));
+      memcpy(before, buf, sizeof(buf));
+      size_t written = 0xdeadbeefu;
+      CHECK(!agx3_ioto_load_indirect_uniform_range_cprog(
+         AGX_CHIP_G17P, 20, false, 16, 4, 4, &cprog, buf, short_caps[i],
+         &written));
+      CHECK(written == 0xdeadbeefu);
+      CHECK(memcmp(buf, before, sizeof(buf)) == 0);
+
+      CHECK(!agx3_ioto_load_indirect_uniform_range(
+         AGX_CHIP_G17P, 20, 16, 4, 4, buf, short_caps[i] < 24 ? short_caps[i] : 24,
+         &written));
+      CHECK(written == 0xdeadbeefu);
+      CHECK(memcmp(buf, before, sizeof(buf)) == 0);
+   }
+
+   /* Negative control: aliased output/inputs, output/written, inputs/written
+    * must be rejected without mutating any buffer. */
+   union {
+      struct agx3_cprog_inputs inputs;
+      uint8_t bytes[256];
+      size_t written;
+   } alias_in;
+   memset(&alias_in, 0x33, sizeof(alias_in));
+   alias_in.inputs = cprog;
+   uint8_t alias_before[sizeof(alias_in)];
+   memcpy(alias_before, &alias_in, sizeof(alias_before));
+   size_t written = 0x12345678u;
+   CHECK(!agx3_ioto_load_indirect_uniform_range_cprog(
+      AGX_CHIP_G17P, 20, false, 16, 4, 4, &alias_in.inputs, alias_in.bytes,
+      sizeof(alias_in.bytes), &written));
+   CHECK(written == 0x12345678u);
+   CHECK(memcmp(&alias_in, alias_before, sizeof(alias_before)) == 0);
+
+   _Alignas(size_t) uint8_t alias_wbuf[256], alias_wbefore[256];
+   memset(alias_wbuf, 0x6b, sizeof(alias_wbuf));
+   memcpy(alias_wbefore, alias_wbuf, sizeof(alias_wbuf));
+   size_t *aliased_written = (size_t *)(void *)(alias_wbuf + 16);
+   CHECK(!agx3_ioto_load_indirect_uniform_range(
+      AGX_CHIP_G17P, 20, 16, 4, 4, alias_wbuf, sizeof(alias_wbuf),
+      aliased_written));
+   CHECK(memcmp(alias_wbuf, alias_wbefore, sizeof(alias_wbuf)) == 0);
+
+   CHECK(!agx3_ioto_load_indirect_uniform_range_cprog(
+      AGX_CHIP_G17P, 20, false, 16, 4, 4, &alias_in.inputs, exact_buf,
+      sizeof(exact_buf), &alias_in.written));
+   CHECK(memcmp(&alias_in, alias_before, sizeof(alias_before)) == 0);
+   return true;
+}
+
+static bool
+test_callback_transactional_aliasing_and_tail_zeroing(void)
+{
+   struct agx3_ioto_load_packer packer;
+   struct agx_ioto_load_emit_ops ops;
+   CHECK(agx3_ioto_load_packer_init(&packer, AGX_CHIP_G17P));
+   agx3_ioto_load_packer_ops(&packer, &ops);
+
+   /* Negative control: failing pack_load and pack_copy must leave caller's
+    * record and signal_slot unchanged instead of zeroing record first. */
+   struct agx_ioto_load_raw_record raw, raw_before;
+   memset(&raw, 0xa5, sizeof(raw));
+   raw_before = raw;
+   uint8_t slot = 0x77;
+   struct agx_ioto_inflight_load bad_base = absolute_record(0);
+   bad_base.base.half = 190;
+   CHECK(!ops.pack_load(ops.context, AGX_CHIP_G17P, &bad_base, &raw, &slot));
+   CHECK(slot == 0x77);
+   CHECK(memcmp(&raw, &raw_before, sizeof(raw)) == 0);
+
+   struct agx_ioto_inflight_load bad_dst = absolute_record(0);
+   bad_dst.data.half = 256;
+   CHECK(!ops.pack_copy(ops.context, AGX_CHIP_G17P, &bad_dst, 0, 3, &raw));
+   CHECK(memcmp(&raw, &raw_before, sizeof(raw)) == 0);
+
+   /* Negative control: aliased signal_slot inside record must be rejected
+    * without corrupting record. */
+   struct agx_ioto_inflight_load good = absolute_record(0);
+   memset(&raw, 0xa5, sizeof(raw));
+   raw_before = raw;
+   CHECK(!ops.pack_load(ops.context, AGX_CHIP_G17P, &good, &raw, &raw.bytes[0]));
+   CHECK(memcmp(&raw, &raw_before, sizeof(raw)) == 0);
+
+   /* Negative control: aliased desc/output in agx3_ioto_pack_cprog_copy must
+    * be rejected without mutating memory. */
+   union {
+      struct agx3_ioto_cprog_copy_desc desc;
+      struct agx3_ioto_cprog_copy_output out;
+   } alias_copy;
+   memset(&alias_copy, 0, sizeof(alias_copy));
+   alias_copy.desc = (struct agx3_ioto_cprog_copy_desc){
+      .destination_bytes = 0,
+      .source_half = 10,
+      .lane_mask = 3,
+      .source_wait_slot = -1,
+   };
+   uint8_t alias_copy_before[sizeof(alias_copy)];
+   memcpy(alias_copy_before, &alias_copy, sizeof(alias_copy_before));
+   CHECK(!agx3_ioto_pack_cprog_copy(AGX_CHIP_G17P, &alias_copy.desc,
+                                    &alias_copy.out));
+   CHECK(memcmp(&alias_copy, alias_copy_before, sizeof(alias_copy_before)) == 0);
+
+   /* Negative control + positive control: pack_cprog_copy must zero unused
+    * tail bytes in records[i].bytes and reject aliased records/count. */
+   const enum agx_chip cprog_chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17G};
+   for (size_t c = 0; c < ARRAY_SIZE(cprog_chips); ++c) {
+      CHECK(agx3_ioto_load_packer_init(&packer, cprog_chips[c]));
+      agx3_ioto_load_packer_ops(&packer, &ops);
+      struct agx_ioto_inflight_load cload = absolute_record(0);
+      cload.cprog_input_mask = 0x3;
+      cload.cprog_input_tps_half = 8;
+
+      struct agx_ioto_load_raw_record recs[2], recs_before[2];
+      memset(recs, 0xa5, sizeof(recs));
+      memcpy(recs_before, recs, sizeof(recs));
+      CHECK(!ops.pack_cprog_copy(ops.context, cprog_chips[c], &cload, 0, recs,
+                                 &recs[0].bytes[0]));
+      CHECK(memcmp(recs, recs_before, sizeof(recs)) == 0);
+
+      uint8_t cnt = 0x5a;
+      CHECK(ops.pack_cprog_copy(ops.context, cprog_chips[c], &cload, 0, recs,
+                                &cnt));
+      CHECK(cnt == 1);
+      const unsigned expected_len = cprog_chips[c] == AGX_CHIP_G17G ? 8u : 10u;
+      CHECK(recs[0].kind == AGX_IOTO_LOAD_RAW_COPY_EP1 &&
+            recs[0].length == expected_len);
+      for (size_t i = expected_len; i < sizeof(recs[0].bytes); ++i)
+         CHECK(recs[0].bytes[i] == 0);
+   }
+
+   /* Positive control: adjacent non-overlapping desc/output succeeds. */
+   struct {
+      struct agx3_ioto_cprog_copy_desc desc;
+      struct agx3_ioto_cprog_copy_output out;
+   } adj_copy = {
+      .desc = {
+         .destination_bytes = 0,
+         .source_half = 10,
+         .lane_mask = 3,
+         .source_wait_slot = -1,
+      },
+   };
+   CHECK(agx3_ioto_pack_cprog_copy(AGX_CHIP_G17P, &adj_copy.desc,
+                                   &adj_copy.out));
+   CHECK(adj_copy.out.length == 10 && adj_copy.out.written_bytes == 4);
+
+   /* Negative controls: packer / cprog_inputs / bytes aliasing across all
+    * agx_ioto_load_emit_ops callbacks must fail closed without mutation. */
+   const struct agx_ioto_cprog_inputs cprog_in = {
+      .known = true,
+      .uniform_halfs = {UINT64_C(0x3) << 20},
+   };
+   union {
+      struct agx3_ioto_load_packer packer;
+      struct agx_ioto_load_raw_record raw[2];
+      size_t bytes;
+      uint8_t u8;
+   } alias_pkt;
+   memset(&alias_pkt, 0, sizeof(alias_pkt));
+   CHECK(agx3_ioto_load_packer_init(&alias_pkt.packer, AGX_CHIP_G17P));
+   alias_pkt.packer.cprog_inputs = &cprog_in;
+   agx3_ioto_load_packer_ops(&alias_pkt.packer, &ops);
+   uint8_t pkt_before[sizeof(alias_pkt)];
+   memcpy(pkt_before, &alias_pkt, sizeof(pkt_before));
+
+   struct agx_ioto_inflight_load ok_load = absolute_record(0);
+   ok_load.cprog_input_mask = 0x3;
+   ok_load.cprog_input_tps_half = 8;
+   uint8_t out_slot = 0x55, out_cnt = 0x66;
+   struct agx_ioto_load_raw_record out_recs[2];
+   memset(out_recs, 0xaa, sizeof(out_recs));
+
+   CHECK(!ops.pack_load(ops.context, AGX_CHIP_G17P, &ok_load, &alias_pkt.raw[0],
+                        &out_slot));
+   CHECK(!ops.pack_load(ops.context, AGX_CHIP_G17P, &ok_load, &out_recs[0],
+                        &alias_pkt.u8));
+   CHECK(!ops.pack_copy(ops.context, AGX_CHIP_G17P, &ok_load, 0, 3,
+                        &alias_pkt.raw[0]));
+   CHECK(!ops.pack_cprog_copy(ops.context, AGX_CHIP_G17P, &ok_load, 0,
+                              alias_pkt.raw, &out_cnt));
+   CHECK(!ops.pack_cprog_copy(ops.context, AGX_CHIP_G17P, &ok_load, 0, out_recs,
+                              &alias_pkt.u8));
+   CHECK(!ops.extra_copy_bound(ops.context, AGX_CHIP_G17P, &ok_load,
+                               &alias_pkt.bytes));
+   CHECK(!ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &ok_load, 0,
+                                alias_pkt.raw, &out_cnt));
+   CHECK(!ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &ok_load, 0,
+                                out_recs, &alias_pkt.u8));
+   CHECK(memcmp(&alias_pkt, pkt_before, sizeof(pkt_before)) == 0);
+
+   union {
+      struct agx_ioto_cprog_inputs inputs;
+      struct agx_ioto_load_raw_record raw[2];
+      size_t bytes;
+      uint8_t u8;
+   } alias_cp;
+   memset(&alias_cp, 0, sizeof(alias_cp));
+   alias_cp.inputs = cprog_in;
+   uint8_t cp_before[sizeof(alias_cp)];
+   memcpy(cp_before, &alias_cp, sizeof(cp_before));
+   CHECK(agx3_ioto_load_packer_init(&packer, AGX_CHIP_G17P));
+   packer.cprog_inputs = &alias_cp.inputs;
+   agx3_ioto_load_packer_ops(&packer, &ops);
+   CHECK(!ops.extra_copy_bound(ops.context, AGX_CHIP_G17P, &ok_load,
+                               &alias_cp.bytes));
+   CHECK(!ops.pack_copy(ops.context, AGX_CHIP_G17P, &ok_load, 0, 3,
+                        &alias_cp.raw[0]));
+   CHECK(!ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &ok_load, 0,
+                                alias_cp.raw, &out_cnt));
+   CHECK(!ops.pack_extra_copies(ops.context, AGX_CHIP_G17P, &ok_load, 0,
+                                out_recs, &alias_cp.u8));
+   CHECK(memcmp(&alias_cp, cp_before, sizeof(cp_before)) == 0);
+
+   /* Positive control: non-aliased extra_copy_bound succeeds cleanly. */
+   size_t bound_bytes = 0;
+   CHECK(ops.extra_copy_bound(ops.context, AGX_CHIP_G17P, &ok_load,
+                              &bound_bytes));
+   CHECK(bound_bytes > 0);
+   return true;
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 1) {
+      if (strcmp(argv[1], "--check-cprog-copies-null") == 0)
+         return test_pack_cprog_copies_null_and_bounds() ? 0 : 1;
+      if (strcmp(argv[1], "--check-indirect-transactional") == 0)
+         return test_indirect_uniform_range_transactional_and_aliasing() ? 0 : 1;
+      if (strcmp(argv[1], "--check-callback-transactional") == 0)
+         return test_callback_transactional_aliasing_and_tail_zeroing() ? 0 : 1;
+      fprintf(stderr, "unknown check: %s\n", argv[1]);
+      return 2;
+   }
    if (!test_target_gate() || !test_load_records() || !test_copy_records() ||
        !test_native_rounds() || !test_native_direct_sources() ||
        !test_mem_form_bounds() || !test_cprog_inputs() || !test_cprog_rounds() ||
        !test_cprog_round_failures() || !test_gpu0_load_specializations() ||
        !test_gpu0_copy_specializations(false) ||
-       !test_gpu0_copy_specializations(true))
+       !test_gpu0_copy_specializations(true) ||
+       !test_pack_cprog_copies_null_and_bounds() ||
+       !test_indirect_uniform_range_transactional_and_aliasing() ||
+       !test_callback_transactional_aliasing_and_tail_zeroing())
       return 1;
    printf("agx3_ioto_load_packer: %u checks passed\n", checks);
    return 0;

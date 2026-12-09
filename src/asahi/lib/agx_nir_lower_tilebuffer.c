@@ -448,11 +448,19 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
        * a real load/store pair so fragment and query side effects still run. */
       if (!write_mask) {
          if (ctx->preserve_zero_mask && !tib->spilled[rt]) {
+            /* Keep pure half-float tile preservation at 16-bit so the roundtrip
+             * stays a raw W16 load/store without F16->F32->F16 NaN
+             * canonicalization. */
+            const bool raw_f16 =
+               lowered_format == PIPE_FORMAT_R16_FLOAT &&
+               util_format_is_float(logical_format);
             nir_def *value = load_tilebuffer(
                b, ctx, raw_r11g11b10 ? 1 : comps,
-               (raw_r11g11b10 || raw_srgb)
-                  ? 32
-                  : intr->src[0].ssa->bit_size,
+               raw_f16
+                  ? 16
+                  : (raw_r11g11b10 || raw_srgb)
+                       ? 32
+                       : intr->src[0].ssa->bit_size,
                rt, lowered_format,
                logical_format);
             store_tilebuffer(b, tib, lowered_format, logical_format, rt, value,

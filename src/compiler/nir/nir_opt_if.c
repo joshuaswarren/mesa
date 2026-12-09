@@ -1341,6 +1341,68 @@ srcs_equal_or_logical_inverse(nir_src src1, nir_src src2, bool *inverse)
    return false;
 }
 
+/* Eliminate bcsel(cond, phi, e) -> phi (and symmetric/negated forms) in the
+ * merge block of `if (cond)` when the phi already selects `e` on the non-phi
+ * arm. Removing these redundant selects creates no new phis and leaves the
+ * merge block phi-only so opt_if_merge() can merge adjacent same-condition ifs.
+ */
+static bool
+opt_simplify_redundant_bcsel_of_if_phi(nir_if *nif)
+{
+   nir_block *then_blk = nir_if_last_then_block(nif);
+   nir_block *else_blk = nir_if_last_else_block(nif);
+   if (nir_block_ends_in_jump(then_blk) || nir_block_ends_in_jump(else_blk))
+      return false;
+
+   nir_block *after_blk = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   if (nir_block_num_preds(after_blk) != 2)
+      return false;
+
+   bool progress = false;
+
+   nir_foreach_instr_safe(instr, after_blk) {
+      if (instr->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *bcsel = nir_instr_as_alu(instr);
+      if (bcsel->op != nir_op_bcsel)
+         continue;
+
+      if (bcsel->src[0].src.ssa->num_components != 1 ||
+          !nir_alu_has_trivial_src(bcsel, 1) ||
+          !nir_alu_has_trivial_src(bcsel, 2))
+         continue;
+
+      bool inverse = false;
+      if (!srcs_equal_or_logical_inverse(nif->condition, bcsel->src[0].src,
+                                         &inverse))
+         continue;
+
+      nir_def *t_def = bcsel->src[inverse ? 2 : 1].src.ssa;
+      nir_def *e_def = bcsel->src[inverse ? 1 : 2].src.ssa;
+      bool t_is_phi = nir_def_is_phi(t_def) && nir_def_block(t_def) == after_blk;
+      bool e_is_phi = nir_def_is_phi(e_def) && nir_def_block(e_def) == after_blk;
+
+      if (t_is_phi &&
+          nir_phi_get_src_from_block(nir_def_as_phi(t_def), else_blk)->src.ssa == e_def) {
+         nir_def_replace(&bcsel->def, t_def);
+         nir_instr_free(&bcsel->instr);
+         progress = true;
+         continue;
+      }
+
+      if (e_is_phi &&
+          nir_phi_get_src_from_block(nir_def_as_phi(e_def), then_blk)->src.ssa == t_def) {
+         nir_def_replace(&bcsel->def, e_def);
+         nir_instr_free(&bcsel->instr);
+         progress = true;
+         continue;
+      }
+   }
+
+   return progress;
+}
+
 static bool
 opt_if_merge(nir_if *nif)
 {
@@ -1457,7 +1519,12 @@ opt_if_cf_list(nir_builder *b, struct exec_list *cf_list,
                                     options);
          progress |= opt_if_cf_list(b, &nif->else_list,
                                     options);
-         progress |= opt_if_merge(nif);
+         bool merged;
+         do {
+            merged = opt_simplify_redundant_bcsel_of_if_phi(nif);
+            merged |= opt_if_merge(nif);
+            progress |= merged;
+         } while (merged);
          progress |= opt_if_simplification(b, nif);
          if (options & nir_opt_if_optimize_phi_true_false)
             progress |= opt_if_phi_is_condition(b, nif);
@@ -1646,8 +1713,12 @@ opt_if_merge_cf_list(struct exec_list *cf_list)
          progress |= opt_if_merge_cf_list(&nif->then_list);
          progress |= opt_if_merge_cf_list(&nif->else_list);
          /* Absorb every following if with the same condition. */
-         while (opt_if_merge(nif))
-            progress = true;
+         bool merged;
+         do {
+            merged = opt_simplify_redundant_bcsel_of_if_phi(nif);
+            merged |= opt_if_merge(nif);
+            progress |= merged;
+         } while (merged);
          break;
       }
 

@@ -329,3 +329,59 @@ TEST_F(xmlconfig_test, drirc_exec_override)
    driDestroyOptionCache(&cache);
 }
 #endif
+
+TEST_F(xmlconfig_test, aurora_driconf_aliases)
+{
+   const driOptionDescription driconf[] = {
+      DRI_CONF_SECTION_MISCELLANEOUS
+      DRI_CONF_AURORA_NO_FP16(false)
+      DRI_CONF_AURORA_HIDE_APPLE_RENDERER(false)
+      DRI_CONF_ASAHI_NO_FP16(false)
+      DRI_CONF_ASAHI_HIDE_APPLE_RENDERER(false)
+   };
+   const driConfigFileParseParams params = {
+      .driverName = "aurora",
+      .driverNameAlias = "asahi",
+      .kernelDriverName = "aurora",
+   };
+
+   /* Default: all four options start false. */
+   driParseOptionInfo(&options, driconf, ARRAY_SIZE(driconf));
+   driOptionCache cache;
+   driParseConfigFiles(&cache, &options, &params);
+   EXPECT_FALSE(driQueryOptionb(&cache, "aurora_no_fp16"));
+   EXPECT_FALSE(driQueryOptionb(&cache, "asahi_no_fp16"));
+   EXPECT_FALSE(driQueryOptionb(&cache, "aurora_hide_apple_renderer"));
+   EXPECT_FALSE(driQueryOptionb(&cache, "asahi_hide_apple_renderer"));
+   driDestroyOptionCache(&cache);
+
+   /* Aurora option names enable via environment / driconf independently of legacy names. */
+   os_set_option("aurora_no_fp16", "true", true);
+   os_set_option("aurora_hide_apple_renderer", "true", true);
+   driOptionCache aurora_info;
+   driParseOptionInfo(&aurora_info, driconf, ARRAY_SIZE(driconf));
+   driParseConfigFiles(&cache, &aurora_info, &params);
+   EXPECT_TRUE(driQueryOptionb(&cache, "aurora_no_fp16"));
+   EXPECT_TRUE(driQueryOptionb(&cache, "aurora_hide_apple_renderer"));
+   EXPECT_FALSE(driQueryOptionb(&cache, "asahi_no_fp16"));
+   EXPECT_FALSE(driQueryOptionb(&cache, "asahi_hide_apple_renderer"));
+   driDestroyOptionCache(&cache);
+   driDestroyOptionInfo(&aurora_info);
+   os_unset_option("aurora_no_fp16");
+   os_unset_option("aurora_hide_apple_renderer");
+
+   /* Legacy asahi_* option names remain accepted during transition. */
+   os_set_option("asahi_no_fp16", "true", true);
+   os_set_option("asahi_hide_apple_renderer", "true", true);
+   driOptionCache legacy_info;
+   driParseOptionInfo(&legacy_info, driconf, ARRAY_SIZE(driconf));
+   driParseConfigFiles(&cache, &legacy_info, &params);
+   EXPECT_FALSE(driQueryOptionb(&cache, "aurora_no_fp16"));
+   EXPECT_FALSE(driQueryOptionb(&cache, "aurora_hide_apple_renderer"));
+   EXPECT_TRUE(driQueryOptionb(&cache, "asahi_no_fp16"));
+   EXPECT_TRUE(driQueryOptionb(&cache, "asahi_hide_apple_renderer"));
+   driDestroyOptionCache(&cache);
+   driDestroyOptionInfo(&legacy_info);
+   os_unset_option("asahi_no_fp16");
+   os_unset_option("asahi_hide_apple_renderer");
+}

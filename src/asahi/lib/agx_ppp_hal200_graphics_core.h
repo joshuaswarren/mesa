@@ -42,6 +42,20 @@ struct agx_ppp_hal200_graphics_fields {
    uint32_t words[6];
 };
 
+static inline bool
+agx_ppp_hal200_ranges_overlap(const void *a, size_t a_len, const void *b,
+                              size_t b_len)
+{
+   if (!a || !b || a_len == 0 || b_len == 0)
+      return false;
+
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   if (a_start <= b_start)
+      return (b_start - a_start) < a_len;
+   return (a_start - b_start) < b_len;
+}
+
 /* Native setCullMode/setFrontFacingWinding merge only bits0..1/16. */
 static inline bool
 agx_ppp_hal200_cull_mode_pack(enum agx_chip chip, unsigned cull_mode,
@@ -166,7 +180,9 @@ agx_ppp_hal200_rasterizer_discard_pack(enum agx_chip chip, bool discard,
                                        uint32_t *secondary_out,
                                        uint32_t *cull_out)
 {
-   if (!agx_chip_native_agx3(chip) || !secondary_out || !cull_out)
+   if (!agx_chip_native_agx3(chip) || !secondary_out || !cull_out ||
+       agx_ppp_hal200_ranges_overlap(secondary_out, sizeof(*secondary_out),
+                                     cull_out, sizeof(*cull_out)))
       return false;
 
    const uint32_t secondary_mask = UINT32_C(1) << 21;
@@ -197,7 +213,14 @@ agx_ppp_hal200_fragment_controls_pack(
    uint32_t primary_original, uint32_t secondary_original,
    uint32_t *primary_out, uint32_t *secondary_out)
 {
-   if (!agx_chip_native_agx3(chip) || !fields || !primary_out || !secondary_out)
+   if (!agx_chip_native_agx3(chip) || !fields || !primary_out ||
+       !secondary_out ||
+       agx_ppp_hal200_ranges_overlap(primary_out, sizeof(*primary_out),
+                                     secondary_out, sizeof(*secondary_out)) ||
+       agx_ppp_hal200_ranges_overlap(fields, sizeof(*fields), primary_out,
+                                     sizeof(*primary_out)) ||
+       agx_ppp_hal200_ranges_overlap(fields, sizeof(*fields), secondary_out,
+                                     sizeof(*secondary_out)))
       return false;
 
    const uint32_t pass_type = fields->linked_control >> 29;
@@ -241,12 +264,15 @@ agx_ppp_hal200_occlusion_pack(enum agx_chip chip, unsigned mode,
                               uint32_t *query_offset)
 {
    if (!agx_chip_native_agx3(chip) || (mode != 0 && mode != 2 && mode != 3) ||
-       index >= 32768 || !fragment_control || !query_offset)
+       index >= 32768 || !fragment_control || !query_offset ||
+       agx_ppp_hal200_ranges_overlap(fragment_control,
+                                     sizeof(*fragment_control), query_offset,
+                                     sizeof(*query_offset)))
       return false;
 
    *fragment_control =
       (original_fragment_control & ~UINT32_C(0xc000)) | (mode << 14);
-   *query_offset = index << 17;
+   *query_offset = mode ? (index << 17) : 0;
    return true;
 }
 

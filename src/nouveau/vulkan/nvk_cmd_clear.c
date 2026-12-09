@@ -170,15 +170,26 @@ nvk_CmdClearAttachments(VkCommandBuffer commandBuffer,
       P_INLINE_DATA(p, 0);
    }
 
+   /* Depth or stencil aspects with no matching attachment in the current
+    * rendering are ignored.  The other aspect may still be bound through the
+    * same combined depth/stencil image, so don't clear it.
+    */
+   const struct nvk_rendering_state *render = &cmd->state.gfx.render;
+   const bool has_depth = render->depth_att.vk_format != VK_FORMAT_UNDEFINED;
+   const bool has_stencil =
+      render->stencil_att.vk_format != VK_FORMAT_UNDEFINED;
+
    bool clear_depth = false, clear_stencil = false;
    for (uint32_t i = 0; i < attachmentCount; i++) {
-      if (pAttachments[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+      if (has_depth &&
+          (pAttachments[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)) {
          P_IMMD(p, NV9097, SET_Z_CLEAR_VALUE,
                 fui(pAttachments[i].clearValue.depthStencil.depth));
          clear_depth = true;
       }
 
-      if (pAttachments[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
+      if (has_stencil &&
+          (pAttachments[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT)) {
          P_IMMD(p, NV9097, SET_STENCIL_CLEAR_VALUE,
                 pAttachments[i].clearValue.depthStencil.stencil & 0xff);
          clear_stencil = true;

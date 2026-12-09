@@ -111,11 +111,22 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
           */
          bool texture_offset = I->op == AGX_OPCODE_TEXTURE_SAMPLE && s == 5 &&
                                I->offset && !I->shadow;
-         agx_validate_assert(src.size ==
-                             (texture_offset ? AGX_SIZE_32 : AGX_SIZE_16));
-         const unsigned immediate_bits = ldst ? 16 :
-            (texture_offset && I->dim == AGX_DIM_3D) ? 12 : 8;
-         agx_validate_assert(src.value < (1u << immediate_bits));
+         if (I->op == AGX_OPCODE_PHI && I->dest[0].memory) {
+            if (src.size == AGX_SIZE_16 && src.value <= UINT16_MAX) {
+               /* Standard 16-bit immediate (as allowed by
+                * agx_allows_16bit_immediate(), e.g. optimizer-folded
+                * #65535.abs) on any scalar phi width. */
+            } else {
+               agx_validate_assert(src.size == I->dest[0].size &&
+                                   src.size == AGX_SIZE_32);
+            }
+         } else {
+            agx_validate_assert(src.size ==
+                                (texture_offset ? AGX_SIZE_32 : AGX_SIZE_16));
+            const unsigned immediate_bits = ldst ? 16 :
+               (texture_offset && I->dim == AGX_DIM_3D) ? 12 : 8;
+            agx_validate_assert(src.value < (1u << immediate_bits));
+         }
       } else if (I->op == AGX_OPCODE_COLLECT && !agx_is_null(src)) {
          agx_validate_assert(src.size == I->src[0].size);
       } else if (I->op == AGX_OPCODE_PHI) {
@@ -196,10 +207,21 @@ agx_write_registers(const agx_context *ctx, const agx_instr *I, unsigned d)
    case AGX_OPCODE_IMAGE_LOAD:
    case AGX_OPCODE_TEXTURE_LOAD:
    case AGX_OPCODE_TEXTURE_SAMPLE:
-      /* Even when masked out, these clobber 4 registers.
+      /* Even when masked out, these clobber 4 registers, except the compact
+       * AGX3B and non-G18G AGX3C forms that reserve exactly their masked
+       * 32-bit channels.
        *
        * TODO: Figure out the sparse interaction.
        */
+      if (ctx->key &&
+          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            !agx_is_g18g(&ctx->key->dev))) &&
+          !I->sparse && !I->query_lod &&
+          I->gather == AGX_GATHER_NONE && I->dest[d].size == AGX_SIZE_32 &&
+          agx_channels(I->dest[d]) >= 1 && agx_channels(I->dest[d]) <= 3 &&
+          agx_channels(I->dest[d]) == util_bitcount(I->mask))
+         return agx_channels(I->dest[d]) * size;
       return (I->sparse ? 8 : 4) * size;
 
    case AGX_OPCODE_LOAD_CPROG_AGX3:
@@ -329,7 +351,8 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
    }
 
    if (I->agx3_split_coords && (s == 0 || s == 6 || s == 7)) {
-      assert(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      assert((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+              ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
              I->nr_srcs == 8 &&
              ((I->op == AGX_OPCODE_TEXTURE_LOAD &&
                (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_MS ||

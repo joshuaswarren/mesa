@@ -547,6 +547,83 @@ TEST_F(G17PMSAAEpilog, NativeSpillEpilogsCompile)
    }
 }
 
+/* Transport Fever 3 at 4x: a reloaded multisample pass keeps 8-byte samples
+ * (AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE), and its compressed targets
+ * stay resident. The written, blended R11G11B10 target spills, and every
+ * sample loads and stores the two resident targets the draw does not write
+ * (colour-masked, or write-disabled).
+ * Those loads must take the native descending order as the stores do. */
+TEST_F(G17PMSAAEpilog, SpilledBlendedTargetOrdersResidentLoads)
+{
+   const enum pipe_format formats[] = {PIPE_FORMAT_R11G11B10_FLOAT,
+                                       PIPE_FORMAT_B10G10R10A2_UNORM,
+                                       PIPE_FORMAT_R8G8B8A8_UNORM};
+   const unsigned blend = agx_pack_blend_standard(
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_SRC_ALPHA,
+      PIPE_BLENDFACTOR_INV_SRC_ALPHA, PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE,
+      PIPE_BLENDFACTOR_INV_SRC_ALPHA);
+   for (unsigned samples : {2u, 4u}) {
+      for (bool preserve : {false, true}) {
+         SCOPED_TRACE(::testing::Message() << samples << " samples, preserve="
+                      << preserve);
+         const agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout_with_limits_resident(
+               formats, ARRAY_SIZE(formats), samples, false,
+               AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE, 32768, 2048,
+               BITFIELD_RANGE(1, 2));
+         ASSERT_TRUE(tib.spilled[0]);
+         agx_fs_epilog_key fs = {};
+         fs.nr_samples = samples;
+         fs.link.loc_written = 1;
+         fs.link.size_32 = 1;
+         fs.link.colour_comps = 15;
+         agx_fs_epilog_apply_device_policy(AGX_CHIP_G17P, &fs);
+         fs.native_spills = true;
+         fs.emrt_heap_base = 476;
+         fs.blend_constant_base = 480;
+         fs.max_sample_size_B = tib.max_sample_size_B;
+         fs.resident_mask = tib.resident_mask;
+         fs.max_bytes_per_tile = tib.max_bytes_per_tile;
+         fs.max_samples_per_tile = tib.max_samples_per_tile;
+         for (unsigned rt = 0; rt < ARRAY_SIZE(formats); ++rt) {
+            fs.rt_formats[rt] = formats[rt];
+            fs.remap[rt] = rt;
+            fs.blend.rt[rt].mode = blend;
+            fs.blend.rt[rt].colormask = rt == 0 ? 15 : 0;
+            /* hk's form of a write-disabled target. */
+            if (rt && preserve) {
+               fs.preserve_rt |= BITFIELD_BIT(rt);
+               fs.blend.rt[rt].colormask = 15;
+               fs.blend.rt[rt].mode = agx_pack_blend_standard(
+                  PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+                  PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+            }
+         }
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "G17P spilled blend epilog");
+         agx_nir_fs_epilog_g17p(&b, &fs);
+         agx_preprocess_nir(b.shader);
+         agx_nir_lower_g17p_tile_samples(b.shader, samples);
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+         key.secondary = true;
+         key.g17p_emrt = true;
+         key.fs.nr_samples = samples;
+         const agx_tilebuffer_layout etib = agx_fs_epilog_tilebuffer_layout(&fs);
+         for (unsigned rt = 0; rt < ARRAY_SIZE(formats); ++rt) {
+            if (!etib.spilled[rt])
+               BITSET_SET(key.g17p_tile_partitions, etib._offset_B[rt]);
+         }
+         agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx_last_compile_refusal();
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 TEST_F(G17PMSAAEpilog, SingleSampleCollapsePreservesHelperCoverage)
 {
    nir_builder b = nir_builder_init_simple_shader(

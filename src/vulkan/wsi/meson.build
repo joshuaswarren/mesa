@@ -92,3 +92,37 @@ else
     ]
   )
 endif
+
+if with_tests and dep_libdrm.found()
+  test(
+    'wsi_drm_acquire',
+    executable(
+      'wsi_drm_acquire_test',
+      'tests/wsi_drm_acquire_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [
+        idep_vulkan_runtime, idep_vulkan_wsi_headers, idep_mesautil,
+        idep_xmlconfig, dep_libdrm,
+      ],
+      link_with : libvulkan_wsi,
+    ),
+    suite : ['vulkan'] + (with_asahi_vk ? ['asahi'] : []),
+  )
+
+  if system_has_kms_drm and not with_platform_android
+    test(
+      'wsi_display',
+      executable(
+        'wsi_display_test',
+        'tests/wsi_display_test.c',
+        include_directories : [inc_include, inc_src],
+        dependencies : [
+          idep_vulkan_runtime, idep_vulkan_wsi_headers, idep_mesautil,
+          idep_xmlconfig, dep_libdrm,
+        ],
+        link_with : libvulkan_wsi,
+      ),
+      suite : ['vulkan'] + (with_asahi_vk ? ['asahi'] : []),
+    )
+  endif
+endif

@@ -69,6 +69,9 @@ hk_device_memory_addr(const struct hk_device_memory *mem)
 
 void *hk_device_memory_copy_map(struct hk_device_memory *mem);
 
+/* The free system memory vkAllocateMemory keeps, max(1 GiB, 2% of RAM). */
+uint64_t hk_memory_reserve(void);
+
 extern const VkExternalMemoryProperties hk_opaque_fd_mem_props;
 extern const VkExternalMemoryProperties hk_dma_buf_mem_props;
 extern const VkExternalMemoryProperties hk_host_ptr_mem_props;

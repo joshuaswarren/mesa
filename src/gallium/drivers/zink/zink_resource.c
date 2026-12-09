@@ -233,6 +233,10 @@ zink_destroy_resource_object(struct zink_screen *screen, struct zink_resource_ob
       zink_kopper_displaytarget_destroy(screen, obj->dt);
    } else if (!obj->is_aux) {
       VKSCR(DestroyImage)(screen->dev, obj->image, NULL);
+#if defined(ZINK_USE_DMABUF) && !defined(_WIN32)
+      if (obj->kept_dmabuf)
+         close(obj->handle);
+#endif
    } else {
 #if defined(ZINK_USE_DMABUF) && !defined(_WIN32)
       close(obj->handle);
@@ -633,8 +637,52 @@ try_usage_mutable(struct zink_screen *screen, VkImageCreateInfo *ici, VkImageUsa
    return check_ici(screen, ici, mod);
 }
 
+#ifdef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+/* A sampled-only Interchange entry: an import the driver decodes on acquire
+ * (AX03 video frames on Borealis). It is only importable, never
+ * renderable or allocatable.
+ */
 static bool
-find_good_mod(struct zink_screen *screen, VkImageCreateInfo *ici, const struct pipe_resource *templ, unsigned bind, unsigned modifiers_count, uint64_t *modifiers, uint64_t *out_mod, VkImageUsageFlags *out_usage, VkImageCreateFlags *out_flags)
+is_import_only_modifier(uint64_t modifier, VkFormatFeatureFlags feats)
+{
+   return modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE &&
+          !(feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+}
+
+/* The modifier list of an allocation (VkImageDrmFormatModifierListCreateInfoEXT)
+ * whose candidates include an import-only entry, such as LINEAR + Interchange
+ * from DRI: drop the import-only entries, and keep only entries that take the
+ * image's final usage and flags (VUID 02263). The feature calculation reads
+ * the same list, so it no longer sees Interchange. Returns the kept count;
+ * *filtered says whether the list had an import-only entry at all (lists
+ * without one stay as they are).
+ */
+static unsigned
+filter_allocation_modifiers(struct zink_screen *screen, VkImageCreateInfo *ici,
+                            enum pipe_format format, const uint64_t *mods,
+                            unsigned count, uint64_t *out, unsigned max,
+                            bool *filtered)
+{
+   const struct zink_modifier_props *props = zink_get_modifier_props(screen, format);
+   *filtered = false;
+   for (unsigned i = 0; i < count; i++)
+      *filtered |= is_import_only_modifier(mods[i], find_modifier_feats(props, mods[i]));
+   if (!*filtered)
+      return count;
+
+   unsigned n = 0;
+   for (unsigned i = 0; i < count && n < max; i++) {
+      if (is_import_only_modifier(mods[i], find_modifier_feats(props, mods[i])) ||
+          !check_ici(screen, ici, mods[i]))
+         continue;
+      out[n++] = mods[i];
+   }
+   return n;
+}
+#endif
+
+static bool
+find_good_mod(struct zink_screen *screen, VkImageCreateInfo *ici, const struct pipe_resource *templ, unsigned bind, bool dmabuf_import, unsigned modifiers_count, uint64_t *modifiers, uint64_t *out_mod, VkImageUsageFlags *out_usage, VkImageCreateFlags *out_flags)
 {
    bool found = false;
    VkImageCreateFlags saved_flags = ici->flags;
@@ -655,6 +703,28 @@ find_good_mod(struct zink_screen *screen, VkImageCreateInfo *ici, const struct p
       ici->flags = try_flags;
 
       VkImageUsageFlags usage = get_image_usage_for_feats(screen, feats, templ, bind, &need_extended);
+      const void *saved_pnext = ici->pNext;
+#ifdef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+      VkPhysicalDeviceExternalImageFormatInfo ext_info = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+         .pNext = ici->pNext,
+         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+      if (is_import_only_modifier(modifiers[i], feats)) {
+         /* Never for allocations or exports */
+         if (!dmabuf_import || !(feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+            continue;
+         /* It cannot take the attachment usage gallium asks for: import it
+          * for sampling and copies out, and probe it as the dma-buf import
+          * it is.
+          */
+         usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+         if (feats & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)
+            usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+         need_extended = false;
+         ici->pNext = &ext_info;
+      }
+#endif
       assert(!need_extended);
       if (try_usage_mutable(screen, ici, usage, modifiers[i])) {
          found = true;
@@ -662,6 +732,7 @@ find_good_mod(struct zink_screen *screen, VkImageCreateInfo *ici, const struct p
          *out_usage = usage;
          *out_flags = try_flags;
       }
+      ici->pNext = saved_pnext;
    }
    ici->flags = saved_flags;
    return found;
@@ -688,7 +759,7 @@ dedup_configs(struct image_config *c, unsigned n)
 
 static uint64_t
 negotiate_image_config(struct zink_screen *screen, VkImageCreateInfo *ici, const struct pipe_resource *templ,
-                       unsigned bind, unsigned modifiers_count, uint64_t *modifiers,
+                       unsigned bind, bool dmabuf_import, unsigned modifiers_count, uint64_t *modifiers,
                        VkImageFormatListCreateInfo *format_list, bool *out_success)
 {
    bool want_cube = ici->samples == 1 &&
@@ -711,12 +782,22 @@ negotiate_image_config(struct zink_screen *screen, VkImageCreateInfo *ici, const
       VkImageUsageFlags good_usage = 0;
       VkImageCreateFlags good_flags = 0;
       if (screen->info.have_EXT_image_drm_format_modifier &&
-          find_good_mod(screen, ici, templ, bind, modifiers_count, modifiers, &good_mod, &good_usage, &good_flags)) {
+          find_good_mod(screen, ici, templ, bind, dmabuf_import, modifiers_count, modifiers, &good_mod, &good_usage, &good_flags)) {
          mod = good_mod;
          ici->usage = good_usage;
          ici->flags = good_flags;
          goto found;
       }
+#ifdef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+      /* An import-only Interchange dma-buf has no LINEAR reading */
+      if (dmabuf_import && modifiers_count == 1 &&
+          is_import_only_modifier(modifiers[0],
+                                  find_modifier_feats(zink_get_modifier_props(screen, templ->format),
+                                                      modifiers[0]))) {
+         *out_success = false;
+         return DRM_FORMAT_MOD_INVALID;
+      }
+#endif
       /* try LINEAR modifier as last resort */
       const struct zink_modifier_props *prop = zink_get_modifier_props(screen, templ->format);
       VkFormatFeatureFlags feats = find_modifier_feats(prop, DRM_FORMAT_MOD_LINEAR);
@@ -948,6 +1029,25 @@ get_image_memory_requirement(struct zink_screen *screen, struct zink_resource_ob
    return need_dedicated;
 }
 
+#ifdef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+/* Whether the modifier is among the image's create-info modifiers. */
+static bool
+ici_uses_modifier(const VkImageCreateInfo *ici, uint64_t modifier)
+{
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info =
+      vk_find_struct_const(ici->pNext, IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+   if (explicit_info)
+      return explicit_info->drmFormatModifier == modifier;
+   const VkImageDrmFormatModifierListCreateInfoEXT *list =
+      vk_find_struct_const(ici->pNext, IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+   for (unsigned i = 0; list && i < list->drmFormatModifierCount; i++) {
+      if (list->pDrmFormatModifiers[i] == modifier)
+         return true;
+   }
+   return false;
+}
+#endif
+
 static inline VkFormatFeatureFlags
 get_format_feature_flags(VkImageCreateInfo ici, struct zink_screen *screen, const struct pipe_resource *templ)
 {
@@ -973,8 +1073,21 @@ get_format_feature_flags(VkImageCreateInfo ici, struct zink_screen *screen, cons
          (The resultant imageCreateFormatFeatures may be empty).
          * -Chapter 12. Resource Creation
        */
-      for (unsigned i = 0; i < screen->modifier_props[templ->format].drmFormatModifierCount; i++)
-         feats &= screen->modifier_props[templ->format].pDrmFormatModifierProperties[i].drmFormatModifierTilingFeatures;
+      for (unsigned i = 0; i < screen->modifier_props[templ->format].drmFormatModifierCount; i++) {
+         const VkDrmFormatModifierPropertiesEXT *mp =
+            &screen->modifier_props[templ->format].pDrmFormatModifierProperties[i];
+#ifdef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+         /* A sampled-only Interchange entry (an import the driver decodes)
+          * says nothing about images that do not use it; leaving it in
+          * would strip attachment features from every other modifier.
+          */
+         if (mp->drmFormatModifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE &&
+             !(mp->drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+             !ici_uses_modifier(&ici, DRM_FORMAT_MOD_APPLE_INTERCHANGE))
+            continue;
+#endif
+         feats &= mp->drmFormatModifierTilingFeatures;
+      }
       break;
    default:
          UNREACHABLE("unknown tiling");
@@ -1069,11 +1182,14 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
 
    VkExportMemoryAllocateInfo emai;
    if ((templ->bind & ZINK_BIND_VIDEO) || ((templ->bind & PIPE_BIND_SHARED) && alloc_info->shared) || (templ->bind & ZINK_BIND_DMABUF)) {
-      emai.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
-      emai.handleTypes = alloc_info->export_types;
+      /* A kept dma-buf is never exported from the imported memory */
+      if (!obj->kept_dmabuf) {
+         emai.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+         emai.handleTypes = alloc_info->export_types;
 
-      emai.pNext = mai.pNext;
-      mai.pNext = &emai;
+         emai.pNext = mai.pNext;
+         mai.pNext = &emai;
+      }
       obj->exportable = true;
       obj->exportable_dmabuf = !!(alloc_info->export_types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
    }
@@ -1176,6 +1292,12 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
       else
           heap = ZINK_HEAP_DEVICE_LOCAL;
    };
+
+#if defined(ZINK_USE_DMABUF) && !defined(_WIN32)
+   /* Vulkan takes ownership of the duplicate only on successful allocation. */
+   if (!obj->bo && alloc_info->whandle)
+      close(imfi.fd);
+#endif
 
    return obj->bo ? roc_success : roc_fail_and_cleanup_object;
 }
@@ -1635,10 +1757,10 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
 
    bool success = false;
    VkImageFormatListCreateInfo *fmtlist = (formats[0] && formats[1]) ? &format_list : NULL;
-   uint64_t mod = negotiate_image_config(screen, &ici, templ, templ->bind, ici_modifier_count, ici_modifiers, fmtlist, &success);
+   uint64_t mod = negotiate_image_config(screen, &ici, templ, templ->bind, winsys_modifier, ici_modifier_count, ici_modifiers, fmtlist, &success);
    if (ici.format == VK_FORMAT_A8_UNORM_KHR && !success) {
       ici.format = zink_get_format(screen, zink_format_get_emulated_alpha(templ->format));
-      mod = negotiate_image_config(screen, &ici, templ, templ->bind, ici_modifier_count, ici_modifiers, fmtlist, &success);
+      mod = negotiate_image_config(screen, &ici, templ, templ->bind, winsys_modifier, ici_modifier_count, ici_modifiers, fmtlist, &success);
    }
    /* images with modifiers MUST have a format list if they are mutable */
    if (modifiers_count && ici.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
@@ -1649,6 +1771,33 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
    if (!success)
       return roc_fail_and_free_object;
 
+   uint64_t *create_mods = modifiers;
+   int create_mods_count = modifiers_count;
+#ifdef DRM_FORMAT_MOD_APPLE_INTERCHANGE
+   uint64_t kept_mods[32];
+   if (!winsys_modifier && modifiers_count > 0 &&
+       ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+      bool filtered;
+      unsigned kept = filter_allocation_modifiers(screen, &ici, templ->format, modifiers,
+                                                  modifiers_count, kept_mods,
+                                                  ARRAY_SIZE(kept_mods), &filtered);
+      if (filtered) {
+         if (!kept) {
+            mesa_loge("zink: no allocatable modifier left for %s", util_format_name(templ->format));
+            return roc_fail_and_free_object;
+         }
+         create_mods = kept_mods;
+         create_mods_count = kept;
+      }
+   }
+   /* An import-only dma-buf: the driver cannot export from the imported
+    * memory, so keep the producer fd for implicit sync and re-export.
+    */
+   if (winsys_modifier && !obj->is_aux &&
+       is_import_only_modifier(mod, find_modifier_feats(zink_get_modifier_props(screen, templ->format), mod)))
+      obj->kept_dmabuf = true;
+#endif
+
    if (ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && srgb &&
       util_format_get_nr_components(srgb) == 4 &&
       !(ici.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
@@ -1657,7 +1806,7 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
    }
    struct image_pnext_state pnext_state;
    setup_image_pnext(screen, templ, obj, alloc_info, &ici, mod, winsys_modifier,
-                     modifiers, modifiers_count, &pnext_state);
+                     create_mods, create_mods_count, &pnext_state);
 
    if (linear)
       *linear = ici.tiling == VK_IMAGE_TILING_LINEAR;
@@ -1792,6 +1941,16 @@ resource_object_create(struct zink_screen *screen, const struct pipe_resource *t
       create_result = create_image(screen, obj, templ, linear, modifiers, modifiers_count,
                                    &alloc_info);
    }
+
+#if defined(ZINK_USE_DMABUF) && !defined(_WIN32)
+   if (create_result == roc_success && obj->kept_dmabuf) {
+      obj->handle = os_dupfd_cloexec(whandle->handle);
+      if (obj->handle < 0) {
+         mesa_loge("ZINK: failed to dup dmabuf fd: %s\n", strerror(errno));
+         create_result = roc_fail_and_cleanup_all;
+      }
+   }
+#endif
 
    switch (create_result) {
    case roc_success:
@@ -2256,7 +2415,7 @@ zink_resource_get_handle(struct pipe_screen *pscreen,
       if (whandle->type == WINSYS_HANDLE_TYPE_KMS && screen->drm_fd == -1) {
          whandle->handle = -1;
       } else {
-         if (!res->obj->exportable) {
+         if (!res->obj->exportable && !res->obj->kept_dmabuf) {
             assert(!zink_resource_usage_is_unflushed(res));
             if (!screen->info.have_EXT_image_drm_format_modifier) {
                static bool warned = false;
@@ -2278,15 +2437,24 @@ zink_resource_get_handle(struct pipe_screen *pscreen,
             obj = res->obj;
          }
 
-         VkMemoryGetFdInfoKHR fd_info = {0};
          int fd;
-         fd_info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
-         fd_info.memory = zink_bo_get_mem(obj->bo);
-         fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-         VkResult result = VKSCR(GetMemoryFdKHR)(screen->dev, &fd_info, &fd);
-         if (result != VK_SUCCESS) {
-            mesa_loge("ZINK: vkGetMemoryFdKHR failed");
-            return false;
+         if (obj->kept_dmabuf) {
+            /* The memory is not exportable: hand out the producer fd */
+            fd = os_dupfd_cloexec(obj->handle);
+            if (fd < 0) {
+               mesa_loge("ZINK: failed to dup dmabuf fd: %s\n", strerror(errno));
+               return false;
+            }
+         } else {
+            VkMemoryGetFdInfoKHR fd_info = {0};
+            fd_info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+            fd_info.memory = zink_bo_get_mem(obj->bo);
+            fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            VkResult result = VKSCR(GetMemoryFdKHR)(screen->dev, &fd_info, &fd);
+            if (result != VK_SUCCESS) {
+               mesa_loge("ZINK: vkGetMemoryFdKHR failed");
+               return false;
+            }
          }
          if (whandle->type == WINSYS_HANDLE_TYPE_KMS) {
             uint32_t h;

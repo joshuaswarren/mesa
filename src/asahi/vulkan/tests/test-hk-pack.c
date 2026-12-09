@@ -170,6 +170,27 @@ member(const struct hk_cmd_buffer *c, bool atomics)
 }
 
 static void
+test_alias_stream_copy(void)
+{
+   struct hk_cmd_buffer *owner = new_cmd();
+   struct hk_cmd_buffer *packet = plain(2);
+   struct hk_cs *pre = first_cs(packet);
+   pre->cmd = packet;
+   pre->stream_owner = owner;
+   pre->alias_sites = 1;
+
+   T("a render packet's borrowed CDM stream cannot be copied without alias scope",
+     !hk_pack_stream_copy_eligible(pre, false) && !member(packet, false));
+   T("alias scope alone does not make unpatched recorded words safe to copy",
+     !hk_pack_stream_copy_eligible(pre, true));
+   p_atomic_set(&owner->alias_patched, 1);
+   T("alias-scoped copies use the original recording's patch status",
+     hk_pack_stream_copy_eligible(pre, true));
+   T("a patchable stream still needs alias scope after patching",
+     !hk_pack_stream_copy_eligible(pre, false));
+}
+
+static void
 test_rejections(void)
 {
    struct hk_cmd_buffer *c = plain(2);
@@ -347,6 +368,69 @@ after_render(void)
    hk_sync_barrier(c, HK_SYNC_GFX, HK_SYNC_COMPUTE);
    add_plain(c, 1);
    return c;
+}
+
+/* An M5 command that drives the intersector opens its SCS window for every
+ * launch in it (hk_m5_rt_window_threads()), so a member whose workgroups the
+ * window cannot hold never shares a packet with one that drives it. */
+static void
+test_m5_window(void)
+{
+   const enum agx_chip saved_chip = chip;
+   chip = AGX_CHIP_G17S;
+   const struct hk_pack_limits window = {.max_attachments = 16,
+                                         .overhead = 64,
+                                         .m5_window_threads = 768};
+   const struct hk_pack_limits no_window = {.max_attachments = 16,
+                                            .overhead = 64};
+   struct hk_pack_member members[4];
+   struct hk_pack_run runs[4];
+   unsigned packed;
+   size_t total;
+
+   struct hk_cmd_buffer *rq = plain(1), *big = plain(1), *fits = plain(1);
+   first_cs(rq)->m5_native_rq = true;
+   first_cs(rq)->m5_max_workgroup_threads = 32;
+   first_cs(big)->m5_max_workgroup_threads = 1024;
+   first_cs(fits)->m5_max_workgroup_threads = 768;
+   struct hk_queue *q = new_queue(false);
+
+   struct hk_cmd_buffer *rq_big[] = {rq, big};
+   hk_pack_describe_submit(members, device(), &q->sync, rq_big, 2, terminate,
+                           false);
+   T("M5 window: members are eligible", members[0].cs && members[1].cs);
+   T("M5 window: a workgroup past the window stays out of an intersector packet",
+     hk_pack_plan(members, 2, &window, runs, &packed, &total) == 0);
+   T("M5 window: without a window the same members pack",
+     hk_pack_plan(members, 2, &no_window, runs, &packed, &total) == 1 &&
+        runs[0].count == 2);
+
+   struct hk_cmd_buffer *big_rq[] = {big, rq};
+   hk_pack_describe_submit(members, device(), &q->sync, big_rq, 2, terminate,
+                           false);
+   T("M5 window: nor may an intersector member join it",
+     hk_pack_plan(members, 2, &window, runs, &packed, &total) == 0);
+
+   struct hk_cmd_buffer *rq_fits_big[] = {rq, fits, big};
+   hk_pack_describe_submit(members, device(), &q->sync, rq_fits_big, 3,
+                           terminate, false);
+   T("M5 window: a workgroup the window holds joins, the next one splits",
+     runs_are(runs, hk_pack_plan(members, 3, &window, runs, &packed, &total),
+              1, (unsigned[]){0}, (unsigned[]){2}));
+
+   struct hk_cmd_buffer *fits_big[] = {fits, big};
+   hk_pack_describe_submit(members, device(), &q->sync, fits_big, 2, terminate,
+                           false);
+   T("M5 window: members that drive no intersector pack at any size",
+     hk_pack_plan(members, 2, &window, runs, &packed, &total) == 1 &&
+        runs[0].count == 2);
+
+   T("M5 window: the rule itself",
+     hk_m5_rt_window_holds(0, true, 1024) &&
+        hk_m5_rt_window_holds(768, false, 1024) &&
+        hk_m5_rt_window_holds(768, true, 768) &&
+        !hk_m5_rt_window_holds(768, true, 769));
+   chip = saved_chip;
 }
 
 static void
@@ -548,6 +632,97 @@ test_boundary(void)
    dev->dev.chip = AGX_CHIP_G14G;
    T("G14G: AGX2 strong flush boundary",
      hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
+   dev->dev.chip = AGX_CHIP_G18G;
+   T("G18G: non-M5 HAL300 strong flush boundary",
+     hk_pack_boundary(dev) == HK_PACK_BOUNDARY_STRONG_FLUSH);
+
+   uint8_t g18_term[HK_PACK_CDM_TERMINATE_MAX] = {0};
+   const size_t g18_term_size =
+      hk_pack_cdm_terminate(AGX_CHIP_G18G, g18_term);
+   T("G18G terminate packs 4 bytes",
+     g18_term_size == AGX3_CDM_STREAM_TERMINATE_SIZE);
+   struct hk_cmd_buffer *g18_cmd = new_cmd();
+   struct hk_cs *g18_cs = add(g18_cmd, true);
+   uint8_t *g18_bytes =
+      test_alloc(64 + g18_term_size + HK_CS_SPACE_PADDING);
+   memcpy(g18_bytes + 64, g18_term, g18_term_size);
+   g18_cs->start = g18_bytes;
+   g18_cs->current = g18_bytes + 64 + g18_term_size;
+   g18_cs->end = (uint8_t *)g18_cs->current + HK_CS_SPACE_PADDING;
+   g18_cs->strong_flush_end = g18_bytes + 64;
+   g18_cs->stats.cmds = g18_cs->stats.calls = 1;
+   g18_cs->pack_dispatches = 1;
+   g18_cs->pack_threads = 64;
+   g18_cs->pack_static_work = 64 * 16;
+   util_dynarray_init(&g18_cs->imm_writes, NULL);
+   util_dynarray_init(&g18_cs->compute_resources, NULL);
+   T("G18G accepts unsealed strong-flush stream",
+     hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                        false) == g18_cs);
+   g18_cs->g18_dispatch_sealed = true;
+   T("G18G rejects sealed stream",
+     !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                         false));
+   g18_cs->g18_dispatch_sealed = false;
+   g18_cs->cdm_barrier_split = true;
+   T("G18G rejects cdm_barrier_split stream",
+     !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                         false));
+   g18_cs->cdm_barrier_split = false;
+   g18_cs->strong_flush_end = NULL;
+   T("G18G rejects stream without strong-flush tail",
+     !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                         false));
+
+   /* G18G planner cap: 100 single-launch CBs split at HK_G18_BATCH_LAUNCHES
+    * (64) into a 64-member run and a 36-member run. */
+   {
+      const unsigned total_cbs = HK_G18_BATCH_LAUNCHES + 36u;
+      struct hk_pack_member *g18_members =
+         test_alloc(total_cbs * sizeof(*g18_members));
+      struct hk_pack_run *g18_runs =
+         test_alloc(total_cbs * sizeof(*g18_runs));
+      struct hk_cmd_buffer **g18_cmds =
+         test_alloc(total_cbs * sizeof(*g18_cmds));
+      for (unsigned i = 0; i < total_cbs; ++i) {
+         g18_cmds[i] = new_cmd();
+         struct hk_cs *mcs = add(g18_cmds[i], true);
+         uint8_t *mbuf = test_alloc(48 + g18_term_size + HK_CS_SPACE_PADDING);
+         memcpy(mbuf + 48, g18_term, g18_term_size);
+         mcs->start = mbuf;
+         mcs->current = mbuf + 48 + g18_term_size;
+         mcs->end = (uint8_t *)mcs->current + HK_CS_SPACE_PADDING;
+         mcs->strong_flush_end = mbuf + 48;
+         mcs->stats.cmds = mcs->stats.calls = 1;
+         mcs->pack_dispatches = 1;
+         mcs->pack_threads = 64;
+         mcs->pack_static_work = 64 * 16;
+         util_dynarray_init(&mcs->imm_writes, NULL);
+         util_dynarray_init(&mcs->compute_resources, NULL);
+      }
+      struct hk_sync_queue g18_q = {0};
+      const unsigned g18_elig = hk_pack_describe_submit(
+         g18_members, dev_with(AGX_CHIP_G18G, 0), &g18_q, g18_cmds, total_cbs,
+         g18_term, false);
+      const struct hk_pack_limits g18_limits = {
+         .max_attachments = UINT32_MAX,
+         .max_dispatches = HK_G18_BATCH_LAUNCHES,
+         .overhead = g18_term_size + HK_CS_SPACE_PADDING +
+                     AGX_CDM_STREAM_LINK_LENGTH,
+      };
+      unsigned g18_packed = 0;
+      size_t g18_total_bytes = 0;
+      const unsigned g18_run_count = hk_pack_plan(
+         g18_members, total_cbs, &g18_limits, g18_runs, &g18_packed,
+         &g18_total_bytes);
+      T("G18G packs 100 CBs into 64 + 36 under HK_G18_BATCH_LAUNCHES",
+        g18_elig == total_cbs && g18_run_count == 2 &&
+           g18_packed == total_cbs &&
+           g18_runs[0].first == 0 &&
+           g18_runs[0].count == HK_G18_BATCH_LAUNCHES &&
+           g18_runs[1].first == HK_G18_BATCH_LAUNCHES &&
+           g18_runs[1].count == 36u);
+   }
 
    uint8_t agx2_term[HK_PACK_CDM_TERMINATE_MAX] = {0};
    const size_t agx2_term_size =
@@ -1249,6 +1424,31 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+/* No robust-index repairs are queued here. */
+void
+hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
 bool
 hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -1334,8 +1534,10 @@ test_packet_reuse(bool negctl)
 
    /* Fill unused graphics tails with a sentinel to verify hk_pack_init_packet
     * does not touch them. */
+   const size_t cs_gfx_tail_len =
+      offsetof(struct hk_cs, compute_attachments) - offsetof(struct hk_cs, tib);
    memset(&cmd->state.gfx, 0x5a, sizeof(cmd->state.gfx));
-   memset(&cs->tib, 0x5a, sizeof(*cs) - offsetof(struct hk_cs, tib));
+   memset(&cs->tib, 0x5a, cs_gfx_tail_len);
 
    /* First submission populates CDM state, sync state, and both dynarrays. */
    hk_pack_init_packet(cmd, cs, dev, buf1, 0x10000, sizeof(buf1), false);
@@ -1400,7 +1602,7 @@ test_packet_reuse(bool negctl)
    }
    bool cs_tail_untouched = true;
    const uint8_t *tail_bytes = (const uint8_t *)&cs->tib;
-   for (size_t i = 0; i < sizeof(*cs) - offsetof(struct hk_cs, tib); ++i) {
+   for (size_t i = 0; i < cs_gfx_tail_len; ++i) {
       if (tail_bytes[i] != 0x5a) {
          cs_tail_untouched = false;
          break;
@@ -1425,13 +1627,13 @@ test_span_pool_policy(void)
    struct agx_device g17s = {.chip = AGX_CHIP_G17S, .is_virtio = false};
    struct agx_device g13g = {.chip = AGX_CHIP_G13G, .is_virtio = false};
 
-   T("non-virtio chips cache up to 256 main/root/ioto/vdm spans",
+   T("non-virtio chips cache up to 256 main/root/usc/ioto/vdm spans",
      hk_cmd_pool_span_cache_max(&g17p, HK_CMD_BO_MAIN) ==
         HK_G17P_CMD_POOL_MAIN_BO_MAX &&
         hk_cmd_pool_span_cache_max(&g17p, HK_CMD_BO_ROOT) ==
            HK_G17P_CMD_POOL_MAIN_BO_MAX &&
         hk_cmd_pool_span_cache_max(&g17p, HK_CMD_BO_USC) ==
-           HK_CMD_POOL_BO_MAX &&
+           HK_G17P_CMD_POOL_MAIN_BO_MAX &&
         hk_cmd_pool_ioto_span_cache_max(&g17p) ==
            HK_G17P_CMD_POOL_MAIN_BO_MAX &&
         hk_cmd_pool_vdm_span_cache_max(&g17p) ==
@@ -1454,6 +1656,8 @@ test_span_pool_policy(void)
      hk_cmd_pool_span_cache_max(&g17p_virtio, HK_CMD_BO_MAIN) ==
         HK_CMD_POOL_BO_MAX &&
         hk_cmd_pool_span_cache_max(&g17p_virtio, HK_CMD_BO_ROOT) ==
+           HK_CMD_POOL_BO_MAX &&
+        hk_cmd_pool_span_cache_max(&g17p_virtio, HK_CMD_BO_USC) ==
            HK_CMD_POOL_BO_MAX &&
         hk_cmd_pool_ioto_span_cache_max(&g17p_virtio) == HK_CMD_POOL_BO_MAX &&
         hk_cmd_pool_vdm_span_cache_max(&g17p_virtio) == HK_CMD_POOL_BO_MAX);
@@ -1517,6 +1721,22 @@ test_compute_pair_stream_safety(void)
    cs = base; cs.query_access = true;
    T("compute_pair rejects query_access", !hk_compute_pair_stream_eligible(&cs));
 
+   cs = base; cs.query_access_untracked = true;
+   T("compute_pair rejects query_access_untracked",
+     !hk_compute_pair_stream_eligible(&cs));
+
+   cs = base; cs.query_access_ranges.size = sizeof(struct hk_query_access_range);
+   T("compute_pair rejects query_access_ranges",
+     !hk_compute_pair_stream_eligible(&cs));
+
+   cs = base; cs.imm_write_query_untracked = true;
+   T("compute_pair rejects imm_write_query_untracked",
+     !hk_compute_pair_stream_eligible(&cs));
+
+   cs = base; cs.imm_write_query_ranges.size = sizeof(struct hk_query_access_range);
+   T("compute_pair rejects imm_write_query_ranges",
+     !hk_compute_pair_stream_eligible(&cs));
+
    cs = base; cs.query_reset_pending = true;
    T("compute_pair rejects query_reset_pending", !hk_compute_pair_stream_eligible(&cs));
 
@@ -1543,6 +1763,8 @@ test_compute_pair_stream_safety(void)
 
    cs = base; cs.g18_dispatch_sealed = true;
    T("compute_pair rejects g18_dispatch_sealed", !hk_compute_pair_stream_eligible(&cs));
+   cs = base; cs.cdm_barrier_split = true;
+   T("compute_pair rejects cdm_barrier_split", !hk_compute_pair_stream_eligible(&cs));
 
    cs = base; cs.imm_writes.size = 16;
    T("compute_pair rejects imm_writes", !hk_compute_pair_stream_eligible(&cs));
@@ -2189,11 +2411,59 @@ test_query_reset_packing(void)
       T(Q("adjacent query-reset and plain compute runs pack separately"),
         runs_are(runs, count, 2, (unsigned[]){0, 2}, (unsigned[]){2, 2}));
 
-      /* Packing folds has_gpu_query_reset and preserves HK_SYNC_ALL tail cuts. */
+      /* Packing folds has_gpu_query_reset, query_access, query_access_untracked,
+       * and query_access_ranges so packed query-reset packets keep accurate
+       * conflict detection against pending host retirement stamps. */
+      hk_cs_note_query_range(first_cs(six[0]), 41, 0, 16);
+      hk_cs_note_query_range(first_cs(six[1]), 42, 32, 8);
+      first_cs(six[4])->query_access_untracked = true;
       struct hk_cs *pcs = NULL;
       struct hk_cmd_buffer *pkt = pack(six, 6, &pcs);
       T(Q("packed query-reset packet propagates has_gpu_query_reset"),
         pkt->sync.has_gpu_query_reset);
+      T(Q("packed query-reset packet propagates query_access and untracked"),
+        pcs->query_access && pcs->query_access_untracked);
+      const unsigned n_ranges = util_dynarray_num_elements(
+         &pcs->query_access_ranges, struct hk_query_access_range);
+      const struct hk_query_access_range *r0 =
+         n_ranges >= 1 ? util_dynarray_element(&pcs->query_access_ranges,
+                                               struct hk_query_access_range, 0)
+                       : NULL;
+      const struct hk_query_access_range *r1 =
+         n_ranges >= 2 ? util_dynarray_element(&pcs->query_access_ranges,
+                                               struct hk_query_access_range, 1)
+                       : NULL;
+      T(Q("packed query-reset packet folds member query_access_ranges"),
+        n_ranges == 2 && r0->handle == 41 && r0->start_B == 0 && r0->end_B == 16 &&
+           r1->handle == 42 && r1->start_B == 32 && r1->end_B == 40);
+      util_dynarray_fini(&first_cs(six[0])->query_access_ranges);
+      util_dynarray_fini(&first_cs(six[1])->query_access_ranges);
+      util_dynarray_fini(&pcs->query_access_ranges);
+
+      /* Non-query-reset compute members carrying query access metadata must
+       * not be admitted into plain compute packs. */
+      struct hk_cmd_buffer *qplain = plain(1);
+      struct hk_cs *qs = first_cs(qplain);
+      qs->query_access_untracked = true;
+      T(Q("plain compute CB with query_access_untracked is rejected"),
+        !member(qplain, false));
+      qs->query_access_untracked = false;
+
+      hk_cs_note_query_range(qs, 55, 8, 8);
+      T(Q("plain compute CB with query_access_ranges is rejected"),
+        !member(qplain, false));
+      util_dynarray_fini(&qs->query_access_ranges);
+
+      qs->imm_write_query_untracked = true;
+      T(Q("plain compute CB with imm_write_query_untracked is rejected"),
+        !member(qplain, false));
+      qs->imm_write_query_untracked = false;
+
+      hk_cs_note_imm_write_query_range(qs, 56, 16, 8);
+      T(Q("plain compute CB with imm_write_query_ranges is rejected"),
+        !member(qplain, false));
+      util_dynarray_fini(&qs->imm_write_query_ranges);
+
       bool all_cuts = true;
       u_foreach_bit(k, HK_SYNC_ALL) {
          if (pkt->sync.req[k][HK_SYNC_CDM].cut != pcs)
@@ -2266,6 +2536,432 @@ test_query_reset_packing(void)
    chip = saved_chip;
 }
 
+static void
+test_hazard_invalid_next_interval(void)
+{
+   struct hk_pack_hazard_state st = {0};
+   struct hk_pack_footprint wr = {
+      .known = true,
+      .num_writes = 1,
+      .writes = {{.handle = 1, .start = 0, .end = 64}},
+   };
+
+   /* Invalid next_fp read interval (handle == 0) must fail closed to STRONG,
+    * not silently elide the barrier. */
+   hk_pack_hazard_record(&st, &wr, false);
+   struct hk_pack_footprint bad_zero_handle = {
+      .known = true,
+      .num_reads = 1,
+      .reads = {{.handle = 0, .start = 0, .end = 64}},
+   };
+   T("hazard decide fails closed on zero-handle read interval",
+     hk_pack_hazard_decide(&st, &bad_zero_handle, true) ==
+        HK_PACK_BOUNDARY_STRONG &&
+        st.num_dirty_writes == 0 && !st.write_unknown);
+
+   /* Empty/inverted read interval (start >= end) must fail closed to STRONG. */
+   hk_pack_hazard_record(&st, &wr, false);
+   struct hk_pack_footprint bad_empty_read = {
+      .known = true,
+      .num_reads = 1,
+      .reads = {{.handle = 2, .start = 64, .end = 64}},
+   };
+   T("hazard decide fails closed on empty read interval",
+     hk_pack_hazard_decide(&st, &bad_empty_read, true) ==
+        HK_PACK_BOUNDARY_STRONG &&
+        st.num_dirty_writes == 0);
+
+   /* Inverted write interval (start > end) must also fail closed to STRONG. */
+   hk_pack_hazard_record(&st, &wr, false);
+   struct hk_pack_footprint bad_inv_write = {
+      .known = true,
+      .num_writes = 1,
+      .writes = {{.handle = 2, .start = 128, .end = 64}},
+   };
+   T("hazard decide fails closed on inverted write interval",
+     hk_pack_hazard_decide(&st, &bad_inv_write, true) ==
+        HK_PACK_BOUNDARY_STRONG &&
+        st.num_dirty_writes == 0);
+}
+
+static void
+test_footprint_and_state_oob(void)
+{
+   /* Out-of-bounds footprint counts must fail closed without OOB reads. */
+   struct hk_pack_hazard_state st = {0};
+   struct hk_pack_footprint oob_wr = {
+      .known = true,
+      .num_writes = HK_PACK_FOOTPRINT_MAX_WRITES + 1,
+   };
+   hk_pack_hazard_record(&st, &oob_wr, false);
+   T("hazard record fails closed on OOB num_writes",
+     st.write_unknown && st.read_unknown);
+
+   hk_pack_hazard_reset_all(&st);
+   struct hk_pack_footprint oob_rd = {
+      .known = true,
+      .num_reads = HK_PACK_FOOTPRINT_MAX_READS + 1,
+   };
+   T("hazard decide fails closed on OOB num_reads",
+     hk_pack_hazard_decide(&st, &oob_rd, true) == HK_PACK_BOUNDARY_STRONG &&
+        st.num_dirty_writes == 0);
+
+   /* Corrupted state count must also fail closed without OOB reads. */
+   hk_pack_hazard_reset_all(&st);
+   st.num_dirty_writes = HK_PACK_HAZARD_MAX_INTERVALS + 1;
+   struct hk_pack_footprint clean_fp = {.known = true};
+   T("hazard decide fails closed on OOB num_dirty_writes",
+     hk_pack_hazard_decide(&st, &clean_fp, true) == HK_PACK_BOUNDARY_STRONG &&
+        st.num_dirty_writes == 0);
+
+   /* Liveness backward step must reset dead set on OOB footprint counts. */
+   struct hk_pack_liveness_state lst = {0};
+   const struct hk_pack_interval iv = {.handle = 1, .start = 0, .end = 64};
+   hk_pack_liveness_add_overwrite(&lst, &iv);
+   T("liveness seeded before OOB step", hk_pack_liveness_covers(&lst, &iv));
+   hk_pack_liveness_step_backward(&lst, &oob_wr);
+   T("liveness step_backward resets on OOB num_writes",
+     lst.num_dead == 0 && !hk_pack_liveness_covers(&lst, &iv));
+
+   lst.num_dead = HK_PACK_LIVENESS_MAX_INTERVALS + 1;
+   T("liveness covers returns false on OOB num_dead",
+     !hk_pack_liveness_covers(&lst, &iv));
+   hk_pack_liveness_add_overwrite(&lst, &iv);
+   T("liveness add_overwrite resets OOB num_dead",
+     lst.num_dead == 1 && hk_pack_liveness_covers(&lst, &iv));
+   lst.num_dead = HK_PACK_LIVENESS_MAX_INTERVALS + 1;
+   hk_pack_liveness_kill_read(&lst, &iv);
+   T("liveness kill_read resets OOB num_dead", lst.num_dead == 0);
+}
+
+static void
+test_plan_overhead_underflow(void)
+{
+   struct hk_cmd_buffer *cbs[2] = {plain(1), plain(1)};
+   struct hk_pack_member members[2];
+   struct hk_sync_queue sq = {0};
+   hk_pack_describe_submit(members, device(), &sq, cbs, 2, terminate, false);
+
+   struct hk_pack_run runs[2] = {0};
+   unsigned packed = 99;
+   size_t total = 99;
+#if SIZE_MAX > UINT32_MAX
+   /* limits->overhead > UINT32_MAX must not underflow UINT32_MAX - overhead. */
+   const struct hk_pack_limits huge_overhead = {
+      .max_attachments = 16,
+      .overhead = (size_t)UINT32_MAX + 64u,
+   };
+   T("plan rejects overhead > UINT32_MAX without underflow",
+     hk_pack_plan(members, 2, &huge_overhead, runs, &packed, &total) == 0 &&
+        packed == 0 && total == 0);
+#endif
+
+   /* limits->overhead == UINT32_MAX leaves 0 bytes for stream body. */
+   const struct hk_pack_limits max_overhead = {
+      .max_attachments = 16,
+      .overhead = UINT32_MAX,
+   };
+   T("plan rejects overhead == UINT32_MAX with non-empty members",
+     hk_pack_plan(members, 2, &max_overhead, runs, &packed, &total) == 0 &&
+        packed == 0 && total == 0);
+}
+
+static void
+test_obs_pending_underflow(void)
+{
+   const uint64_t ms = 1000000ull;
+   struct hk_pack_obs_entry entries[1] = {{
+      .hash = 0x5555,
+      .pending_pt = 10,
+      .submit_ns = 1000 * ms,
+      .cb_count = 2,
+      .loop_count = 2,
+   }};
+   uint32_t pending = 0;
+   uint64_t epoch = 0;
+   hk_pack_obs_retire_entries(entries, 1, &pending, &epoch, 10, 10, 1020 * ms,
+                              1050 * ms);
+   T("obs retire saturates obs_pending at 0 without underflow to UINT32_MAX",
+     entries[0].pending_pt == 0 && pending == 0);
+}
+
+static void
+test_run_member_invalid_stream_ptrs(void)
+{
+   struct hk_device *dev = device();
+   struct hk_cmd_buffer *c = plain(1);
+   struct hk_cs *s = first_cs(c);
+   void *saved_start = s->start;
+   void *saved_current = s->current;
+
+   /* NULL terminate must return NULL, not SIGSEGV in memcmp(). */
+   T("run_member rejects NULL terminate",
+     hk_pack_run_member(dev, c, NULL, false) == NULL);
+
+   /* NULL cs->start with non-NULL cs->current must return NULL, not accept
+    * the stream with end - NULL > terminate_size. */
+   s->start = NULL;
+   T("run_member rejects NULL cs->start",
+     hk_pack_run_member(dev, c, terminate, false) == NULL);
+
+   /* Inverted cs->current < cs->start must return NULL. */
+   s->start = saved_current;
+   s->current = saved_start;
+   T("run_member rejects cs->current < cs->start",
+     hk_pack_run_member(dev, c, terminate, false) == NULL);
+
+   s->start = saved_start;
+   s->current = saved_current;
+}
+
+static void
+test_pack_null_guards(void)
+{
+   struct hk_device *dev = device();
+   struct hk_cmd_buffer *c = plain(1);
+   struct hk_cmd_buffer *null_cmds[1] = {NULL};
+   struct hk_pack_member members[2] = {0};
+   struct hk_pack_run runs[2] = {0};
+   struct hk_sync_queue sq = {0};
+   const struct hk_pack_limits lim = {.max_attachments = 16, .overhead = 64};
+   unsigned packed = 7;
+   size_t total = 7;
+   uint32_t pending = 0;
+   uint64_t epoch = 0;
+
+   T("cdm_terminate rejects NULL out",
+     hk_pack_cdm_terminate(AGX_CHIP_G16G, NULL) == 0 &&
+        hk_pack_cdm_terminate(AGX_CHIP_G13G, NULL) == 0);
+   T("boundary rejects NULL dev",
+     hk_pack_boundary(NULL) == HK_PACK_BOUNDARY_NONE);
+   T("cacheable_cmd rejects NULL cmd", !hk_pack_cacheable_cmd(NULL));
+   T("run_member rejects NULL dev/cmd",
+     hk_pack_run_member(NULL, c, terminate, false) == NULL &&
+        hk_pack_run_member(dev, NULL, terminate, false) == NULL);
+   T("describe_submit rejects NULL args and NULL cmd entries",
+     hk_pack_describe_submit(NULL, dev, &sq, &c, 1, terminate, false) == 0 &&
+        hk_pack_describe_submit(members, NULL, &sq, &c, 1, terminate, false) ==
+           0 &&
+        hk_pack_describe_submit(members, dev, NULL, &c, 1, terminate, false) ==
+           0 &&
+        hk_pack_describe_submit(members, dev, &sq, NULL, 1, terminate, false) ==
+           0 &&
+        hk_pack_describe_submit(members, dev, &sq, &c, 1, NULL, false) == 0 &&
+        hk_pack_describe_submit(members, dev, &sq, null_cmds, 1, terminate,
+                                false) == 0 &&
+        members[0].cs == NULL);
+   T("plan rejects NULL args",
+     hk_pack_plan(NULL, 1, &lim, runs, &packed, &total) == 0 &&
+        packed == 0 && total == 0 &&
+        hk_pack_plan(members, 1, NULL, runs, &packed, &total) == 0 &&
+        hk_pack_plan(members, 1, &lim, NULL, &packed, &total) == 0 &&
+        hk_pack_plan(members, 1, &lim, runs, NULL, &total) == 0 &&
+        hk_pack_plan(members, 1, &lim, runs, &packed, NULL) == 0);
+   T("account_dispatch_work accepts NULL work_out",
+     !hk_pack_account_dispatch_work_eff_limit(64, 16, false, 0,
+                                              HK_PACK_MAX_STATIC_WORK, NULL) &&
+        hk_pack_account_dispatch_work_limit(64, 16, true, UINT64_MAX,
+                                            HK_PACK_MAX_STATIC_WORK, NULL));
+   T("add_bo rejects NULL bos", !hk_pack_add_bo(NULL, NULL));
+   T("hazard/liveness/obs helpers tolerate NULL",
+     hk_pack_hazard_decide(NULL, NULL, true) == HK_PACK_BOUNDARY_STRONG &&
+        !hk_pack_liveness_covers(NULL, NULL));
+   hk_pack_hazard_reset_all(NULL);
+   hk_pack_hazard_record(NULL, NULL, false);
+   hk_pack_liveness_reset(NULL);
+   hk_pack_liveness_add_overwrite(NULL, NULL);
+   hk_pack_liveness_kill_read(NULL, NULL);
+   hk_pack_liveness_step_backward(NULL, NULL);
+   hk_pack_obs_retire_entries(NULL, 1, &pending, &epoch, 10, 10, 1000, 1000);
+   hk_pack_obs_retire_entries(NULL, 0, NULL, NULL, 10, 10, 1000, 1000);
+   hk_pack_fold_member(NULL, NULL, NULL, NULL, true, NULL);
+   hk_pack_fold_empty_member(NULL, NULL, NULL, NULL);
+   hk_pack_finish_sync(NULL, NULL);
+   hk_pack_relocate_sync(NULL, NULL, NULL);
+   T("is_empty_bridge rejects NULL", !hk_pack_is_empty_bridge(NULL));
+}
+
+static void
+test_empty_cb_bridging(void)
+{
+   struct hk_pack_member members[16];
+   struct hk_pack_run runs[16];
+   const struct hk_pack_limits lim = {.max_attachments = 16, .overhead = 64};
+   unsigned packed = 0;
+   size_t total = 0;
+
+   /* Empty CB bridge acceptance and rejections. */
+   struct hk_cmd_buffer *e = new_cmd();
+   T("empty bridge: streamless cmd is accepted and cacheable",
+     hk_pack_is_empty_bridge(e) && hk_pack_cacheable_cmd(e));
+   T("empty bridge: non-empty compute cmd is rejected",
+     !hk_pack_is_empty_bridge(plain(1)));
+
+#define REJECT_EMPTY(name, field, value)                                       \
+   do {                                                                        \
+      __typeof__(field) saved = field;                                         \
+      field = value;                                                           \
+      T("empty bridge rejects " name, !hk_pack_is_empty_bridge(e));            \
+      field = saved;                                                           \
+      T("empty bridge restores " name, hk_pack_is_empty_bridge(e));            \
+   } while (0)
+
+   REJECT_EMPTY("events", e->state.uses_events, true);
+   REJECT_EMPTY("geometry heap", e->uses_heap, true);
+   REJECT_EMPTY("pending start stamp", e->sync.pending_start_ts.handle, 1);
+   REJECT_EMPTY("lead stamp", e->sync.lead_ts.handle, 1);
+   REJECT_EMPTY("unordered start stamp", e->sync.has_unordered_start_ts, true);
+   REJECT_EMPTY("gpu query reset", e->sync.has_gpu_query_reset, true);
+   REJECT_EMPTY("stamp copies", e->sync.stamp_copy_count, 1);
+   REJECT_EMPTY("host flush kinds", e->sync.host_flush_kinds, HK_SYNC_COMPUTE);
+   REJECT_EMPTY("deferred clears", e->state.deferred_clear_count, 1);
+   REJECT_EMPTY("pass records", e->sync_pass_records.size, 8);
+   REJECT_EMPTY("oq ends", e->oq_ends.size, 8);
+   REJECT_EMPTY("render-pack resume fixup", e->render_pack.empty_resume, true);
+   REJECT_EMPTY("render-pack suspend fixup", e->render_pack.empty_suspend, true);
+   struct hk_cs dummy_cs = {0};
+   REJECT_EMPTY("non-NULL req cut", e->sync.req[0][HK_SYNC_CDM].cut, &dummy_cs);
+#undef REJECT_EMPTY
+
+   /* [CDM, EMPTY, CDM] packs into one run covering all 3 slots. */
+   {
+      struct hk_queue *q = new_queue(false);
+      struct hk_cmd_buffer *cbs[] = {plain(1), new_cmd(), plain(1)};
+      unsigned elig = hk_pack_describe_submit(members, device(), &q->sync, cbs,
+                                              3, terminate, false);
+      unsigned rc = hk_pack_plan(members, 3, &lim, runs, &packed, &total);
+      T("empty bridge: [CDM, EMPTY, CDM] packs with exact packed_members",
+        elig == 2 && members[1].empty && !members[1].cs &&
+           runs_are(runs, rc, 1, (unsigned[]){0}, (unsigned[]){3}) &&
+           packed == 3);
+   }
+
+   /* [EMPTY, CDM, EMPTY, EMPTY, CDM, EMPTY] trims leading and trailing empties. */
+   {
+      struct hk_queue *q = new_queue(false);
+      struct hk_cmd_buffer *cbs[] = {
+         new_cmd(), plain(1), new_cmd(), new_cmd(), plain(1), new_cmd(),
+      };
+      unsigned elig = hk_pack_describe_submit(members, device(), &q->sync, cbs,
+                                              6, terminate, false);
+      unsigned rc = hk_pack_plan(members, 6, &lim, runs, &packed, &total);
+      T("empty bridge: trims leading and trailing empty CBs",
+        elig == 2 &&
+           runs_are(runs, rc, 1, (unsigned[]){1}, (unsigned[]){4}) &&
+           packed == 4);
+   }
+
+   /* [CDM, EMPTY] has only one real member and stays unpacked. */
+   {
+      struct hk_queue *q = new_queue(false);
+      struct hk_cmd_buffer *cbs[] = {plain(1), new_cmd()};
+      hk_pack_describe_submit(members, device(), &q->sync, cbs, 2, terminate,
+                              false);
+      unsigned rc = hk_pack_plan(members, 2, &lim, runs, &packed, &total);
+      T("empty bridge: [CDM, EMPTY] forms no run", rc == 0 && packed == 0);
+   }
+
+   /* Non-bridgeable empty CB (uses_events) breaks the run. */
+   {
+      struct hk_queue *q = new_queue(false);
+      struct hk_cmd_buffer *ev = new_cmd();
+      ev->state.uses_events = true;
+      struct hk_cmd_buffer *cbs[] = {plain(1), ev, plain(1)};
+      hk_pack_describe_submit(members, device(), &q->sync, cbs, 3, terminate,
+                              false);
+      unsigned rc = hk_pack_plan(members, 3, &lim, runs, &packed, &total);
+      T("empty bridge: empty CB with events breaks run", rc == 0 && packed == 0);
+   }
+
+   /* Render-wait barrier-only empty CB splits when run does not wait on GFX,
+    * trims trailing barrier CB before splitting, and bridges when run already
+    * waits on GFX. */
+   {
+      struct hk_cmd_buffer *b_gfx_cs = new_cmd();
+      hk_sync_barrier(b_gfx_cs, HK_SYNC_GFX, HK_SYNC_COMPUTE);
+
+      struct hk_cmd_buffer *split_cbs[] = {plain(1), b_gfx_cs, plain(1)};
+      unsigned rc = 0;
+      plan_on(split_cbs, 3, HK_SYNC_GFX, false, runs, &rc);
+      T("empty bridge: GFX->COMPUTE barrier CB splits unwaited compute run",
+        rc == 0);
+
+      struct hk_cmd_buffer *tail_split[] = {
+         plain(1), new_cmd(), plain(1), b_gfx_cs, plain(1),
+      };
+      plan_on(tail_split, 5, HK_SYNC_GFX, false, runs, &rc);
+      T("empty bridge: GFX->COMPUTE barrier CB stays outside preceding run",
+        runs_are(runs, rc, 1, (unsigned[]){0}, (unsigned[]){3}));
+
+      struct hk_cmd_buffer *waited_cbs[] = {after_render(), b_gfx_cs, plain(1)};
+      plan_on(waited_cbs, 3, HK_SYNC_GFX, false, runs, &rc);
+      T("empty bridge: GFX->COMPUTE barrier CB bridges when run already waits on GFX",
+        runs_are(runs, rc, 1, (unsigned[]){0}, (unsigned[]){3}));
+   }
+
+   /* Barrier-only empty CB for another kind (GFX->XFER) bridges COMPUTE->COMPUTE
+    * while splitting a following XFER member and trimming the trailing bridge. */
+   {
+      struct hk_cmd_buffer *b_gfx_xfer = new_cmd();
+      hk_sync_barrier(b_gfx_xfer, HK_SYNC_GFX, HK_SYNC_XFER);
+      struct hk_cmd_buffer *xfer = new_cmd();
+      struct hk_cs *xcs = add_plain(xfer, 1);
+      xcs->sync.kind = HK_SYNC_XFER;
+
+      struct hk_cmd_buffer *cbs1[] = {plain(1), b_gfx_xfer, xfer};
+      unsigned rc = 0;
+      plan_on(cbs1, 3, HK_SYNC_GFX, false, runs, &rc);
+      T("empty bridge: GFX->XFER barrier splits [COMPUTE, EMPTY, XFER]",
+        rc == 0);
+
+      struct hk_cmd_buffer *cbs2[] = {plain(1), b_gfx_xfer, plain(1), xfer};
+      plan_on(cbs2, 4, HK_SYNC_GFX, false, runs, &rc);
+      T("empty bridge: GFX->XFER bridges COMPUTE->COMPUTE and splits XFER",
+        runs_are(runs, rc, 1, (unsigned[]){0}, (unsigned[]){3}));
+   }
+
+   /* Folding a bridged barrier-only empty CB preserves both in-packet waits and
+    * outgoing COMPUTE->GFX / COMPUTE->COMPUTE dependencies across resolve. */
+   {
+      struct hk_cmd_buffer *c0 = plain(1);
+      struct hk_cmd_buffer *b_cs_gfx = new_cmd();
+      hk_sync_barrier(b_cs_gfx, HK_SYNC_COMPUTE, HK_SYNC_GFX | HK_SYNC_COMPUTE);
+      struct hk_cmd_buffer *c1 = plain(1);
+
+      struct hk_cmd_buffer *packet = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      pcs->type = HK_CS_CDM;
+      pcs->cmd = packet;
+      pcs->sync.seq = 1;
+      pcs->sync.kind = first_cs(c0)->sync.kind | first_cs(c1)->sync.kind;
+      list_addtail(&pcs->node, &packet->control_streams);
+
+      uint8_t preceding = 0;
+      hk_pack_fold_member(packet, pcs, c0, first_cs(c0), false, &preceding);
+      hk_pack_fold_empty_member(packet, pcs, b_cs_gfx, &preceding);
+      hk_pack_fold_member(packet, pcs, c1, first_cs(c1), true, &preceding);
+      hk_pack_finish_sync(packet, pcs);
+
+      const unsigned gfx_k = util_logbase2(HK_SYNC_GFX);
+      const unsigned cs_k = util_logbase2(HK_SYNC_COMPUTE);
+      T("empty bridge fold: outgoing COMPUTE->GFX cut names packet stream",
+        packet->sync.req[gfx_k][HK_SYNC_CDM].cut == pcs &&
+           (packet->sync.req[gfx_k][HK_SYNC_CDM].prior & HK_SYNC_COMPUTE));
+      T("empty bridge fold: packet waits on prior COMPUTE from bridged barrier",
+        (pcs->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_COMPUTE) != 0 &&
+           packet->sync.req[cs_k][HK_SYNC_CDM].cut == pcs);
+
+      /* Resolve [packet, render] and verify render waits on packet. */
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *render = new_cmd();
+      struct hk_cs *vcs = add(render, false);
+      struct hk_cmd_buffer *sub[] = {packet, render};
+      T("empty bridge fold: resolved following render waits on packed compute",
+        resolve(q, sub, 2) &&
+           vcs->sync.resolved.barrier[HK_SYNC_CDM] == pcs->sync.resolved.index);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2273,6 +2969,28 @@ main(int argc, char **argv)
    test_context = ralloc_context(NULL);
    if (!test_context)
       return EXIT_FAILURE;
+   if (argc > 1 && !negctl) {
+      if (!strcmp(argv[1], "--check-hazard-invalid-interval"))
+         test_hazard_invalid_next_interval();
+      else if (!strcmp(argv[1], "--check-footprint-oob"))
+         test_footprint_and_state_oob();
+      else if (!strcmp(argv[1], "--check-overhead-underflow"))
+         test_plan_overhead_underflow();
+      else if (!strcmp(argv[1], "--check-obs-underflow"))
+         test_obs_pending_underflow();
+      else if (!strcmp(argv[1], "--check-null-stream-ptrs"))
+         test_run_member_invalid_stream_ptrs();
+      else if (!strcmp(argv[1], "--check-null-guards"))
+         test_pack_null_guards();
+      else {
+         fprintf(stderr, "unknown option: %s\n", argv[1]);
+         ralloc_free(test_context);
+         return EXIT_FAILURE;
+      }
+      printf("%u tests, %u failures\n", tests, failures);
+      ralloc_free(test_context);
+      return failures ? EXIT_FAILURE : EXIT_SUCCESS;
+   }
    test_loop_work_scaling();
    if (negctl) {
       test_packet_reuse(true);
@@ -2283,8 +3001,10 @@ main(int argc, char **argv)
    }
    test_boundary();
    test_atomics_choice();
+   test_alias_stream_copy();
    test_rejections();
    test_m5_tails();
+   test_m5_window();
    test_plan();
    test_m5_barrier_chain();
    test_dependencies(false);
@@ -2667,6 +3387,13 @@ main(int argc, char **argv)
    test_pack_relocate_sync(true);
    test_span_pool_policy();
    test_query_reset_packing();
+   test_hazard_invalid_next_interval();
+   test_footprint_and_state_oob();
+   test_plan_overhead_underflow();
+   test_obs_pending_underflow();
+   test_run_member_invalid_stream_ptrs();
+   test_pack_null_guards();
+   test_empty_cb_bridging();
    printf("%u tests, %u failures\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

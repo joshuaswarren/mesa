@@ -330,6 +330,7 @@ match_ine(nir_def *cond, nir_def **a, nir_def **b)
    if (alu->op == nir_op_inot && alu->def.num_components == 1) {
       nir_alu_instr *inner = nir_def_as_alu_or_null(alu->src[0].src.ssa);
       if (!inner || inner->op != nir_op_ieq ||
+          inner->def.num_components != 1 ||
           inner->src[0].src.ssa->num_components != 1 ||
           inner->src[1].src.ssa->num_components != 1)
          return false;
@@ -443,6 +444,10 @@ dominating_load_proves_safe(nir_block *prev_block, nir_def *cond,
          if (dom->intrinsic != nir_intrinsic_load_global &&
              dom->intrinsic != nir_intrinsic_load_global_constant)
             continue;
+         /* A speculatable/soft-fault load does not prove its address is mapped
+          * and fault-free for a non-speculative guarded load. */
+         if (nir_intrinsic_access(dom) & ACCESS_CAN_SPECULATE)
+            continue;
          if (load_bytes(dom) < need_bytes)
             continue;
          const unsigned dom_mul = MAX2(nir_intrinsic_align_mul(dom), 1);
@@ -547,7 +552,8 @@ try_fuse_nested_guard(nir_builder *b, nir_if *outer)
 
    nir_block *prev_block =
       nir_cf_node_as_block(nir_cf_node_prev(&outer->cf_node));
-   if (nir_block_ends_in_jump(prev_block))
+   if (prev_block->dom_pre_index == UINT32_MAX ||
+       nir_block_ends_in_jump(prev_block))
       return false;
 
    nir_block *prefix_block = nir_if_first_then_block(outer);
@@ -870,7 +876,8 @@ hoist_independent_blocks_in_list(struct exec_list *list)
       nir_if *first_if = nir_cf_node_as_if(node);
       nir_block *prev_block =
          nir_cf_node_as_block(nir_cf_node_prev(&first_if->cf_node));
-      if (nir_block_ends_in_jump(prev_block) ||
+      if (prev_block->dom_pre_index == UINT32_MAX ||
+          nir_block_ends_in_jump(prev_block) ||
           !cf_node_is_pure_read_only(&first_if->cf_node)) {
          node = nir_cf_node_next(node);
          continue;
@@ -1089,6 +1096,18 @@ if_body_is_coalesce_candidate(nir_if *nif)
    return expensive || count >= MIN_COALESCE_BODY_INSTRS;
 }
 
+/* nir_block_dominates() on the dominance the coalescing starts from.
+ * The pass keeps it usable instead of rebuilding it after every group (see
+ * coalesce_adjacent_ifs_in_list()), but NIR no longer counts it as valid. */
+static bool
+block_dominates(const nir_block *parent, const nir_block *child)
+{
+   return parent->dom_pre_index != UINT32_MAX &&
+          child->dom_pre_index != UINT32_MAX &&
+          child->dom_pre_index >= parent->dom_pre_index &&
+          child->dom_post_index <= parent->dom_post_index;
+}
+
 static bool
 block_inside_cf_node(const nir_block *block, const nir_cf_node *ancestor)
 {
@@ -1171,7 +1190,7 @@ check_mid_src_dominates(nir_src *src, void *data)
    nir_def *def = src->ssa;
    if (_mesa_set_search(st->hoisted_defs, def))
       return true;
-   if (nir_block_dominates(nir_def_block(def), st->prev_block))
+   if (block_dominates(nir_def_block(def), st->prev_block))
       return true;
    st->ok = false;
    return false;
@@ -1229,7 +1248,7 @@ relax_ine_conjunction(nir_def *cond, nir_block *prev_block)
       return cond;
 
    nir_def *kept = s0_ine ? s1 : s0;
-   return nir_block_dominates(nir_def_block(kept), prev_block) ? kept : cond;
+   return block_dominates(nir_def_block(kept), prev_block) ? kept : cond;
 }
 
 struct float_thresh_cmp {
@@ -1306,6 +1325,11 @@ try_unwrap_zero_fadd_bias(nir_builder *b, nir_block *prev_block,
 {
    if (!def_is_float_zero(*thresh_inout))
       return false;
+   /* Under FP32 FTZ, fadd(x, bias) can flush a small subnormal difference to
+    * +/-0.0 so fge/flt against 0.0 differs from comparing x against -bias. */
+   if (b->shader->info.float_controls_execution_mode &
+       FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32)
+      return false;
 
    nir_alu_instr *fadds[MAX_GROUP_IFS];
    for (unsigned m = 0; m < k; ++m) {
@@ -1325,7 +1349,7 @@ try_unwrap_zero_fadd_bias(nir_builder *b, nir_block *prev_block,
    for (unsigned s0 = 0; s0 < 2 && !bias; ++s0) {
       nir_def *cand = fadds[0]->src[s0].src.ssa;
       if (cand->num_components != 1 || cand->bit_size != 32 ||
-          !nir_block_dominates(nir_def_block(cand), prev_block))
+          !block_dominates(nir_def_block(cand), prev_block))
          continue;
       unwrapped[0] = fadds[0]->src[1 - s0].src.ssa;
       bool all_match = true;
@@ -1344,7 +1368,7 @@ try_unwrap_zero_fadd_bias(nir_builder *b, nir_block *prev_block,
       for (unsigned m = 0; m < k; ++m) {
          if (unwrapped[m]->num_components != 1 ||
              unwrapped[m]->bit_size != 32 ||
-             !nir_block_dominates(nir_def_block(unwrapped[m]), prev_block)) {
+             !block_dominates(nir_def_block(unwrapped[m]), prev_block)) {
             all_match = false;
             break;
          }
@@ -1367,7 +1391,7 @@ try_unwrap_zero_fadd_bias(nir_builder *b, nir_block *prev_block,
        bias_alu->def.num_components == 1 && bias_alu->def.bit_size == 32 &&
        bias_alu->src[0].swizzle[0] == 0 &&
        bias_alu->src[0].src.ssa->num_components == 1 &&
-       nir_block_dominates(nir_def_block(bias_alu->src[0].src.ssa), prev_block)) {
+       block_dominates(nir_def_block(bias_alu->src[0].src.ssa), prev_block)) {
       *thresh_inout = bias_alu->src[0].src.ssa;
    } else {
       *thresh_inout = nir_fneg(b, bias);
@@ -1423,14 +1447,14 @@ try_build_float_thresh_tree(nir_builder *b, nir_block *prev_block,
       return NULL;
 
    nir_def *thresh = cmps[0].src[thresh_side];
-   if (!nir_block_dominates(nir_def_block(thresh), prev_block))
+   if (!block_dominates(nir_def_block(thresh), prev_block))
       return NULL;
 
    nir_def *vals[MAX_GROUP_IFS];
    uint32_t fp_ctrl = 0;
    for (unsigned m = 0; m < k; ++m) {
       vals[m] = cmps[m].src[1 - thresh_side];
-      if (!nir_block_dominates(nir_def_block(vals[m]), prev_block))
+      if (!block_dominates(nir_def_block(vals[m]), prev_block))
          return NULL;
       fp_ctrl |= cmps[m].fp_math_ctrl;
    }
@@ -1574,8 +1598,7 @@ sink_superseded_cond_alu(nir_block *prev_block, nir_if *outer,
  * condition-prep ops between them and all conditions computable before the
  * first `if`) in a combined guard `if (c0 | c1 | ... | c_{k-1})`. */
 static bool
-coalesce_adjacent_ifs_in_list(nir_function_impl *impl, nir_builder *b,
-                              struct exec_list *list)
+coalesce_adjacent_ifs_in_list(nir_builder *b, struct exec_list *list)
 {
    bool progress = false;
 
@@ -1583,11 +1606,11 @@ coalesce_adjacent_ifs_in_list(nir_function_impl *impl, nir_builder *b,
    foreach_list_typed(nir_cf_node, node, node, list) {
       if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
-         progress |= coalesce_adjacent_ifs_in_list(impl, b, &nif->then_list);
-         progress |= coalesce_adjacent_ifs_in_list(impl, b, &nif->else_list);
+         progress |= coalesce_adjacent_ifs_in_list(b, &nif->then_list);
+         progress |= coalesce_adjacent_ifs_in_list(b, &nif->else_list);
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |= coalesce_adjacent_ifs_in_list(impl, b, &loop->body);
+         progress |= coalesce_adjacent_ifs_in_list(b, &loop->body);
       }
    }
 
@@ -1605,7 +1628,8 @@ coalesce_adjacent_ifs_in_list(nir_function_impl *impl, nir_builder *b,
       nir_if *first_if = nir_cf_node_as_if(node);
       nir_block *prev_block =
          nir_cf_node_as_block(nir_cf_node_prev(&first_if->cf_node));
-      if (nir_block_ends_in_jump(prev_block) ||
+      if (prev_block->dom_pre_index == UINT32_MAX ||
+          nir_block_ends_in_jump(prev_block) ||
           !if_body_is_coalesce_candidate(first_if)) {
          node = nir_cf_node_next(node);
          continue;
@@ -1644,7 +1668,7 @@ coalesce_adjacent_ifs_in_list(nir_function_impl *impl, nir_builder *b,
          /* Condition must dominate `prev_block` or be hoisted into it. */
          nir_def *cond_def = next_if->condition.ssa;
          if (!_mesa_set_search(hoisted_defs, cond_def) &&
-             !nir_block_dominates(nir_def_block(cond_def), prev_block)) {
+             !block_dominates(nir_def_block(cond_def), prev_block)) {
             nir_instr **arr = util_dynarray_begin(&hoist_instrs);
             const unsigned cur_n =
                util_dynarray_num_elements(&hoist_instrs, nir_instr *);
@@ -1712,7 +1736,9 @@ coalesce_adjacent_ifs_in_list(nir_function_impl *impl, nir_builder *b,
                continue;
 
             nir_def *init = trace_all_false_value(&phi->def, ifs, mids, k);
-            if (!init) {
+            if (!init ||
+                (!_mesa_set_search(hoisted_defs, init) &&
+                 !block_dominates(nir_def_block(init), prev_block))) {
                ok = false;
                break;
             }
@@ -1765,6 +1791,10 @@ coalesce_adjacent_ifs_in_list(nir_function_impl *impl, nir_builder *b,
             any = nir_ior(b, any, outer_terms[m]);
       }
 
+      /* `mids[k - 1]` may not outlive the split below. */
+      const uint32_t merge_dom_pre = mids[k - 1]->dom_pre_index;
+      const uint32_t merge_dom_post = mids[k - 1]->dom_post_index;
+
       /* Insert outer `if (any)` right before `ifs[0]`, then extract
        * `[ifs[0] .. mids[k-1] phis]` and move it into `outer->then_list`. */
       b->cursor = nir_before_cf_node(&ifs[0]->cf_node);
@@ -1775,9 +1805,6 @@ coalesce_adjacent_ifs_in_list(nir_function_impl *impl, nir_builder *b,
       nir_cf_extract(&chain, nir_before_cf_node(&ifs[0]->cf_node),
                      nir_after_phis(mids[k - 1]));
       nir_cf_reinsert(&chain, nir_before_cf_list(&outer->then_list));
-
-      if (simplified_outer)
-         sink_superseded_cond_alu(prev_block, outer, ifs, k);
 
       nir_block *outer_then_last = nir_if_last_then_block(outer);
       nir_block *outer_else = nir_if_first_else_block(outer);
@@ -1809,13 +1836,30 @@ coalesce_adjacent_ifs_in_list(nir_function_impl *impl, nir_builder *b,
          }
       }
 
+      /* Sink superseded condition ALU only after outer_merge phis are wired so
+       * any all-false init value referenced on the outer_else edge stays in
+       * prev_block and dominates outer_else. */
+      if (simplified_outer)
+         sink_superseded_cond_alu(prev_block, outer, ifs, k);
+
       util_dynarray_fini(&esc_phis);
       util_dynarray_fini(&esc_inits);
 
+      /* Rebuilding dominance and divergence here for each group is quadratic
+       * in the groups of a shader. Keep what later groups ask instead:
+       *
+       * - The combined guard adds a path around the chain, which the else
+       *   sides of its `if`s were already, so dominance between the other
+       *   blocks stands. `outer_merge` holds what followed the phis of
+       *   `mids[k - 1]` and takes its place. The chain's own blocks no longer
+       *   dominate it, but values from them are used only inside `outer` now.
+       * - Every `if` of the chain is divergent, so every phi of `mids` was,
+       *   and so is the phi that replaces it: later conditions keep their
+       *   divergence. */
+      outer_merge->dom_pre_index = merge_dom_pre;
+      outer_merge->dom_post_index = merge_dom_post;
+
       progress = true;
-      nir_progress(true, impl, nir_metadata_none);
-      nir_metadata_require(impl, nir_metadata_dominance |
-                                    nir_metadata_divergence);
       node = &outer_merge->cf_node;
    }
 
@@ -1835,6 +1879,7 @@ agx_nir_opt_guard_chains(nir_shader *shader)
       if (fuse_nested_guards_in_list(&b, &impl->body)) {
          impl_progress = true;
          nir_progress(true, impl, nir_metadata_none);
+         nir_metadata_require(impl, nir_metadata_dominance);
       }
 
       if (hoist_independent_blocks_in_list(&impl->body)) {
@@ -1858,7 +1903,7 @@ agx_nir_opt_guard_chains(nir_shader *shader)
 
       nir_metadata_require(impl, nir_metadata_dominance |
                                     nir_metadata_divergence);
-      if (coalesce_adjacent_ifs_in_list(impl, &b, &impl->body)) {
+      if (coalesce_adjacent_ifs_in_list(&b, &impl->body)) {
          coalesce_progress = true;
          nir_progress(true, impl, nir_metadata_none);
       } else {

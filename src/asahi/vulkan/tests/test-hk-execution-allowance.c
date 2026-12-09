@@ -302,6 +302,104 @@ check_g16g_as_contracts(void)
    assert(hk_g17p_rt_enabled(&dev) && hk_gen1_rt_chip(&dev));
 }
 
+static void
+check_merge_g18_compute_resources(void)
+{
+   uint8_t a_bytes[HK_CS_SPACE_PADDING + 128] = {0}, b_bytes[32] = {0};
+   struct hk_cs a = {
+      .type = HK_CS_CDM,
+      .start = a_bytes,
+      .current = a_bytes + 8,
+      .end = a_bytes + sizeof(a_bytes),
+      .g18_compute_resources = {
+         .version = 2,
+         .flags = 1u,
+         .registers_16 = 48,
+         .scratch_bytes = 128,
+         .spectpr_scratch_bytes = 64,
+         .staging_16 = 16,
+         .constant_registers_16 = 8,
+         .constant_scratch_bytes = 32,
+         .constant_staging_16 = 4,
+         .local_bytes = 2048,
+         .imageblock_stride = 16,
+         .variable_shared_bytes = 256,
+         .local_size = {16, 8, 1}, /* product = 128 */
+      },
+   };
+   struct hk_cs b = {
+      .type = HK_CS_CDM,
+      .start = b_bytes,
+      .current = b_bytes + 8,
+      .end = b_bytes + sizeof(b_bytes),
+      .g18_compute_resources = {
+         .version = 2,
+         .flags = 2u,
+         .registers_16 = 96,
+         .scratch_bytes = 64,
+         .spectpr_scratch_bytes = 256,
+         .staging_16 = 8,
+         .constant_registers_16 = 16,
+         .constant_scratch_bytes = 16,
+         .constant_staging_16 = 12,
+         .local_bytes = 1024,
+         .imageblock_stride = 32,
+         .variable_shared_bytes = 512,
+         .local_size = {32, 8, 1}, /* product = 256 > 128 */
+      },
+   };
+   hk_cs_merge_cdm(&a, &b);
+   assert(a.g18_compute_resources.version == 2);
+   assert(a.g18_compute_resources.flags == 3u);
+   assert(a.g18_compute_resources.registers_16 == 96);
+   assert(a.g18_compute_resources.scratch_bytes == 128);
+   assert(a.g18_compute_resources.spectpr_scratch_bytes == 256);
+   assert(a.g18_compute_resources.staging_16 == 16);
+   assert(a.g18_compute_resources.constant_registers_16 == 16);
+   assert(a.g18_compute_resources.constant_scratch_bytes == 32);
+   assert(a.g18_compute_resources.constant_staging_16 == 12);
+   assert(a.g18_compute_resources.local_bytes == 2048);
+   assert(a.g18_compute_resources.imageblock_stride == 32);
+   assert(a.g18_compute_resources.variable_shared_bytes == 512);
+   assert(a.g18_compute_resources.local_size[0] == 32 &&
+          a.g18_compute_resources.local_size[1] == 8 &&
+          a.g18_compute_resources.local_size[2] == 1);
+
+   /* A smaller follow-up launch keeps the larger local_size product rather
+    * than doing a per-axis max that could exceed 1024 threads. */
+   struct hk_cs c = {
+      .type = HK_CS_CDM,
+      .start = b_bytes,
+      .current = b_bytes + 8,
+      .end = b_bytes + sizeof(b_bytes),
+      .g18_compute_resources = {
+         .version = 2,
+         .flags = 1u,
+         .registers_16 = 32,
+         .local_size = {1, 64, 2}, /* product = 128 < 256 */
+      },
+   };
+   hk_cs_merge_cdm(&a, &c);
+   assert(a.g18_compute_resources.registers_16 == 96);
+   assert(a.g18_compute_resources.local_size[0] == 32 &&
+          a.g18_compute_resources.local_size[1] == 8 &&
+          a.g18_compute_resources.local_size[2] == 1);
+
+   /* Merging into an empty (version == 0) destination adopts src whole. */
+   struct hk_cs empty = {
+      .type = HK_CS_CDM,
+      .start = a_bytes,
+      .current = a_bytes + 8,
+      .end = a_bytes + sizeof(a_bytes),
+   };
+   hk_cs_merge_cdm(&empty, &b);
+   assert(empty.g18_compute_resources.version == 2 &&
+          empty.g18_compute_resources.registers_16 == 96 &&
+          empty.g18_compute_resources.local_size[0] == 32 &&
+          empty.g18_compute_resources.local_size[1] == 8 &&
+          empty.g18_compute_resources.local_size[2] == 1);
+}
+
 int main(void)
 {
    check_as_contracts();
@@ -310,8 +408,8 @@ int main(void)
       assert(hk_shader_binary_version(chip) ==
              (chip == AGX_CHIP_G17P || chip == AGX_CHIP_G17G ||
               chip == AGX_CHIP_G17S || chip == AGX_CHIP_G17C ||
-              chip == AGX_CHIP_G17D ? 58 :
-              chip <= AGX_CHIP_G15P ? 41 : 44));
+              chip == AGX_CHIP_G17D ? 59 :
+              chip <= AGX_CHIP_G15P ? 41 : 45));
    assert(hk_as_build_flags(AGX_CHIP_G17P, 0, true) == 0);
    assert(hk_as_build_flags(AGX_CHIP_G17P, DRM_ASAHI_FEATURE_RENDER_RAY_QUERY, true) == 0);
    assert(hk_as_build_flags(AGX_CHIP_G17P, DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD, false) == 0);
@@ -338,5 +436,6 @@ int main(void)
             check_merge(a, b, link);
    check_merge_memory_scope();
    check_merge_alias_sites();
+   check_merge_g18_compute_resources();
    return 0;
 }

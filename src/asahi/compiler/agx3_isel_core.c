@@ -7,31 +7,78 @@
 
 #include "agx3_binder.h"
 
+#include <stddef.h>
 #include <string.h>
 
 #define KV(f, v) {(uint16_t)(f), (uint64_t)(v)}
+
+static bool
+spans_overlap(const void *a, size_t a_size, const void *b, size_t b_size)
+{
+   if (a_size == 0 || b_size == 0)
+      return false;
+
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   const uintptr_t a_end =
+      a_size > UINTPTR_MAX - a_start ? UINTPTR_MAX : a_start + a_size;
+   const uintptr_t b_end =
+      b_size > UINTPTR_MAX - b_start ? UINTPTR_MAX : b_start + b_size;
+   return a_start < b_end && b_start < a_end;
+}
+
+static bool
+compose_staged(enum agx_isa_encoding enc, enum agx3_mnemonic mnemonic, int ep,
+               const struct agx3_field_kv *base, unsigned nbase,
+               const struct agx3_field_kv *ov, unsigned nov,
+               uint8_t out[AGX3_ISEL_MAX_LENGTH], uint8_t *len)
+{
+   uint8_t staged[2 * AGX3_MAX_WORDS];
+   uint8_t staged_len = 0;
+   if (!agx3_bind_compose(enc, mnemonic, ep, base, nbase, ov, nov, staged,
+                          &staged_len) ||
+       staged_len == 0 || staged_len > AGX3_ISEL_MAX_LENGTH)
+      return false;
+
+   memcpy(out, staged, staged_len);
+   *len = staged_len;
+   return true;
+}
 
 bool
 agx3_bittest_encode(enum agx_isa_encoding enc,
                    const struct agx3_bittest_desc *d,
                    uint8_t out[AGX3_ISEL_MAX_LENGTH], uint8_t *len)
 {
-   if (!out || !len)
+   if (!out || !len ||
+       spans_overlap(out, AGX3_ISEL_MAX_LENGTH, len, sizeof(*len)))
       return false;
-   memset(out, 0, AGX3_ISEL_MAX_LENGTH);
-   *len = 0;
-   if (!d || enc != AGX_ISA_ENCODING_AGX3B ||
-       d->dest >= 128 || (d->dest & 1) ||
-       (d->mask != 1 && d->mask != 2 && d->mask != 4) ||
-       (d->negate[0] && d->negate[1]) || d->wait_mask >= 64)
+
+   if (!d) {
+      memset(out, 0, AGX3_ISEL_MAX_LENGTH);
+      *len = 0;
       return false;
-   for (unsigned i = 0; i < 3; ++i) {
-      if (d->src[i] >= 128 || (d->src[i] & 1) ||
-          (d->cache[i] && d->discard[i]))
-         return false;
    }
 
-   const bool negate = d->negate[0] || d->negate[1];
+   const struct agx3_bittest_desc desc = *d;
+   if (enc != AGX_ISA_ENCODING_AGX3B ||
+       desc.dest >= 128 || (desc.dest & 1) ||
+       (desc.mask != 1 && desc.mask != 2 && desc.mask != 4) ||
+       (desc.negate[0] && desc.negate[1]) || desc.wait_mask >= 64) {
+      memset(out, 0, AGX3_ISEL_MAX_LENGTH);
+      *len = 0;
+      return false;
+   }
+   for (unsigned i = 0; i < 3; ++i) {
+      if (desc.src[i] >= 128 || (desc.src[i] & 1) ||
+          (desc.cache[i] && desc.discard[i])) {
+         memset(out, 0, AGX3_ISEL_MAX_LENGTH);
+         *len = 0;
+         return false;
+      }
+   }
+
+   const bool negate = desc.negate[0] || desc.negate[1];
    const struct agx3_field_kv base[] = {
       KV(42, 2), KV(43, 2), KV(57, 1), KV(58, 1),
       KV(72, 2), KV(73, 2), KV(89, 2), KV(90, 2), KV(106, 3),
@@ -40,32 +87,44 @@ agx3_bittest_encode(enum agx_isa_encoding enc,
    unsigned n = 0;
    if (negate) {
       ov[n++] = (struct agx3_field_kv)KV(0, 1);
-      ov[n++] = (struct agx3_field_kv)KV(17, d->dest);
+      ov[n++] = (struct agx3_field_kv)KV(17, desc.dest);
       ov[n++] = (struct agx3_field_kv)KV(24, 2);
       ov[n++] = (struct agx3_field_kv)KV(25, 2);
    } else {
-      ov[n++] = (struct agx3_field_kv)KV(3, d->dest);
+      ov[n++] = (struct agx3_field_kv)KV(3, desc.dest);
       ov[n++] = (struct agx3_field_kv)KV(10, 2);
       ov[n++] = (struct agx3_field_kv)KV(11, 2);
    }
-   ov[n++] = (struct agx3_field_kv)KV(35, d->src[0]);
-   ov[n++] = (struct agx3_field_kv)KV(49, d->mask);
-   ov[n++] = (struct agx3_field_kv)KV(65, d->src[1]);
-   ov[n++] = (struct agx3_field_kv)KV(82, d->src[2]);
-   ov[n++] = (struct agx3_field_kv)KV(44, d->cache[0]);
-   ov[n++] = (struct agx3_field_kv)KV(46, d->discard[0]);
-   ov[n++] = (struct agx3_field_kv)KV(74, d->cache[1]);
-   ov[n++] = (struct agx3_field_kv)KV(76, d->discard[1]);
-   ov[n++] = (struct agx3_field_kv)KV(91, d->cache[2]);
-   ov[n++] = (struct agx3_field_kv)KV(93, d->discard[2]);
-   ov[n++] = (struct agx3_field_kv)KV(78, d->negate[0]);
-   ov[n++] = (struct agx3_field_kv)KV(95, d->negate[1]);
+   ov[n++] = (struct agx3_field_kv)KV(35, desc.src[0]);
+   ov[n++] = (struct agx3_field_kv)KV(49, desc.mask);
+   ov[n++] = (struct agx3_field_kv)KV(65, desc.src[1]);
+   ov[n++] = (struct agx3_field_kv)KV(82, desc.src[2]);
+   ov[n++] = (struct agx3_field_kv)KV(44, desc.cache[0]);
+   ov[n++] = (struct agx3_field_kv)KV(46, desc.discard[0]);
+   ov[n++] = (struct agx3_field_kv)KV(74, desc.cache[1]);
+   ov[n++] = (struct agx3_field_kv)KV(76, desc.discard[1]);
+   ov[n++] = (struct agx3_field_kv)KV(91, desc.cache[2]);
+   ov[n++] = (struct agx3_field_kv)KV(93, desc.discard[2]);
+   ov[n++] = (struct agx3_field_kv)KV(78, desc.negate[0]);
+   ov[n++] = (struct agx3_field_kv)KV(95, desc.negate[1]);
    for (unsigned slot = 0; slot < 6; ++slot) {
-      if (d->wait_mask & (1u << slot))
+      if (desc.wait_mask & (1u << slot))
          ov[n++] = (struct agx3_field_kv)KV(98 + slot, 1);
    }
-   return agx3_bind_compose(enc, AGX3_MN_isel, negate ? 22 : 27, base,
-                           sizeof(base) / sizeof(base[0]), ov, n, out, len);
+   uint8_t staged[2 * AGX3_MAX_WORDS];
+   uint8_t staged_len = 0;
+   if (!agx3_bind_compose(enc, AGX3_MN_isel, negate ? 22 : 27, base,
+                          sizeof(base) / sizeof(base[0]), ov, n, staged,
+                          &staged_len) ||
+       staged_len == 0 || staged_len > AGX3_ISEL_MAX_LENGTH) {
+      memset(out, 0, AGX3_ISEL_MAX_LENGTH);
+      *len = 0;
+      return false;
+   }
+   memset(out, 0, AGX3_ISEL_MAX_LENGTH);
+   memcpy(out, staged, staged_len);
+   *len = staged_len;
+   return true;
 }
 
 static bool
@@ -208,14 +267,18 @@ encode_explicit(const struct agx3_isel_desc *d,
    const bool fi = d->false_kind == AGX3_ISEL_IMMEDIATE;
    const bool any_uniform = d->cmp0_uniform || d->cmp1_uniform || tu || fu;
 
-   /* Admitted G17P uniform isel shapes (32-bit result): one uniform comparand
-    * (cmp0 f36/f42=3 or cmp1 f51/f57=3) beside a 32-bit register, or uniform
-    * selects (true f66/f72=3, false f83/f89=3) beside register/imm comparands. */
+   /* Admitted G17P uniform isel shapes:
+    * - One aligned 32-bit uniform comparand (cmp0 f36/f42=3 or cmp1 f51/f57=3)
+    *   beside a 32-bit register, with 32-bit or 16-bit result and register or
+    *   8-bit immediate select arms.
+    * - Uniform 32-bit selects (true f66/f72=3, false f83/f89=3) beside
+    *   register/imm 32-bit comparands with a 32-bit result. */
    if (any_uniform) {
-      if (d->dest_16 || d->cmp_16 ||
+      if (d->cmp_16 ||
+          ((tu || fu) && d->dest_16) ||
           (d->cmp0_uniform && d->cmp1_uniform) ||
           ((d->cmp0_uniform || d->cmp1_uniform) &&
-           (d->cmp1_immediate || tu || fu || ti || fi)) ||
+           (d->cmp1_immediate || tu || fu)) ||
           (d->cmp0_uniform && !uniform32_ok(d->cmp0)) ||
           (d->cmp1_uniform && !uniform32_ok(d->cmp1)) ||
           (tu && !uniform32_ok(d->sel_true)) ||
@@ -224,8 +287,8 @@ encode_explicit(const struct agx3_isel_desc *d,
           (d->cmp1_uniform && (d->cache[1] || d->discard[1])) ||
           (tu && (d->cache[2] || d->discard[2])) ||
           (fu && (d->cache[3] || d->discard[3])) ||
-          (!tu && !operand_ok(d->true_kind, d->sel_true, false)) ||
-          (!fu && !operand_ok(d->false_kind, d->sel_false, false)))
+          (!tu && !operand_ok(d->true_kind, d->sel_true, d->dest_16)) ||
+          (!fu && !operand_ok(d->false_kind, d->sel_false, d->dest_16)))
          return false;
    }
 
@@ -288,8 +351,11 @@ encode_explicit(const struct agx3_isel_desc *d,
       ov[n++] = (struct agx3_field_kv)KV(98 + i, (d->wait_mask >> i) & 1);
 
    const unsigned ep = d->dest_16 ? 25 + (d->dest & 1) : 27;
-   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, ep,
-                           base, sizeof(base) / sizeof(base[0]), ov, n, out, len);
+   if (compose_staged(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, ep, base,
+                      sizeof(base) / sizeof(base[0]), ov, n, out, len))
+      return true;
+   return compose_staged(AGX_ISA_ENCODING_AGX3B, AGX3_MN_isel, ep + 8, base,
+                         sizeof(base) / sizeof(base[0]), ov, n, out, len);
 }
 
 /* GPU1 separates integer and floating-point selects. These field locations
@@ -345,8 +411,9 @@ encode_gpu1(const struct agx3_isel_desc *d,
    if (half_regs && !d->dest_16 && (ti || fi) &&
        (d->cond != AGX3_ISEL_ICOND_EQ || (ti && fi)))
       return false;
-   if (d->cmp_16 && !half_regs &&
-       (d->cmp1 > 255 || d->cond != AGX3_ISEL_ICOND_EQ))
+   if (d->cmp1_immediate && d->cmp1 > 255)
+      return false;
+   if (d->cmp_16 && !half_regs && d->cond != AGX3_ISEL_ICOND_EQ)
       return false;
    /* A narrow second comparand widens into a full-width comparison only.
     * Apple's kernels load each ushort lane into its own register, so every
@@ -408,9 +475,9 @@ encode_gpu1(const struct agx3_isel_desc *d,
    const unsigned first = d->dest_16 ? 6 + (d->dest & 1) : 3;
    const unsigned last = d->dest_16 ? 8 : 4;
    for (unsigned ep = first; ep <= last; ++ep)
-      if (agx3_bind_compose(AGX_ISA_ENCODING_AGX3C,
-                            d->dest_16 ? AGX3_MN_iseli16 : AGX3_MN_iseli32, ep,
-                            base, sizeof(base) / sizeof(base[0]), ov, n, out, len))
+      if (compose_staged(AGX_ISA_ENCODING_AGX3C,
+                         d->dest_16 ? AGX3_MN_iseli16 : AGX3_MN_iseli32, ep,
+                         base, sizeof(base) / sizeof(base[0]), ov, n, out, len))
          return true;
    return false;
 }
@@ -419,6 +486,8 @@ static bool
 encode_agx3c(const struct agx3_isel_desc *d,
              uint8_t out[AGX3_ISEL_MAX_LENGTH], uint8_t *len)
 {
+   if (d->cmp_mixed_width && d->cmp1_immediate)
+      return false;
    const bool cmp1_16 = d->cmp_16 != d->cmp_mixed_width;
    if (!(d->cmp_16 ? reg16_ok(d->cmp0) : reg32_ok(d->cmp0)) ||
        (d->cmp1_uniform ? ((d->cmp1 & 1) || d->cmp1 >= 512) :
@@ -480,8 +549,8 @@ encode_agx3c(const struct agx3_isel_desc *d,
 
    enum agx3_mnemonic mnemonic = d->dest_16 ? AGX3_MN_iseli16 : AGX3_MN_iseli32;
    for (unsigned ep = 0; ep < 16; ++ep) {
-      if (agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, mnemonic, ep, base,
-                            sizeof(base) / sizeof(base[0]), ov, n, out, len))
+      if (compose_staged(AGX_ISA_ENCODING_AGX3C, mnemonic, ep, base,
+                         sizeof(base) / sizeof(base[0]), ov, n, out, len))
          return true;
    }
    return false;
@@ -491,8 +560,12 @@ agx3_isel_encode(enum agx_isa_encoding encoding,
                  const struct agx3_isel_desc *d,
                  uint8_t out[AGX3_ISEL_MAX_LENGTH], uint8_t *len)
 {
-   if (d == NULL || out == NULL || len == NULL)
+   if (d == NULL || out == NULL || len == NULL ||
+       spans_overlap(out, AGX3_ISEL_MAX_LENGTH, len, sizeof(*len)))
       return false;
+
+   const struct agx3_isel_desc desc = *d;
+   d = &desc;
 
    /* cmp1_16 and cmp1_sign_extend describe the G18G encoder
     * (agx3_isel_encode_g18g); this one has no such form. */
@@ -549,6 +622,11 @@ agx3_isel_encode(enum agx_isa_encoding encoding,
        d->dest_cache)
       return encode_explicit(d, out, len);
 
+   for (unsigned i = 0; i < 4; ++i) {
+      if (d->cache[i] && d->discard[i])
+         return false;
+   }
+
    const struct agx3_isel_form *form =
       pick_form(d->dest_16, d->true_kind, d->false_kind);
    const uint8_t ep =
@@ -569,8 +647,8 @@ agx3_isel_encode(enum agx_isa_encoding encoding,
          ov[n++] = (struct agx3_field_kv)KV(98 + i, 1);
    }
 
-   return agx3_bind_compose(encoding, AGX3_MN_isel, ep, form->base, form->nbase, ov,
-                            n, out, len);
+   return compose_staged(encoding, AGX3_MN_isel, ep, form->base, form->nbase,
+                         ov, n, out, len);
 }
 
 /* G18G (M6) compiles as agx3c and keeps the GPU1 integer select it was
@@ -582,8 +660,12 @@ agx3_isel_encode_g18g(enum agx_isa_encoding encoding,
                       const struct agx3_isel_desc *d,
                       uint8_t out[AGX3_ISEL_MAX_LENGTH], uint8_t *len)
 {
-   if (d == NULL || out == NULL || len == NULL)
+   if (d == NULL || out == NULL || len == NULL ||
+       spans_overlap(out, AGX3_ISEL_MAX_LENGTH, len, sizeof(*len)))
       return false;
+
+   const struct agx3_isel_desc desc = *d;
+   d = &desc;
 
    const bool agx3c_form = d->cmp_mixed_width || d->cmp0_uniform ||
                            d->cmp1_uniform ||

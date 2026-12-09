@@ -570,6 +570,22 @@ check_shared(void)
                                            base.imageType, base.flags,
                                            base.usage));
 
+   /* M5 admits non-atomic storage usage on shared compressed swapchain formats
+    * via Gen10 compressed storage PBE, while excluding non-whitelisted/atomic
+    * formats and keeping non-M5 chips unchanged. */
+   VkImageCreateInfo m5_swap = swapchain_image(
+      VK_FORMAT_B8G8R8A8_UNORM, 2560, 1440,
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17S, 0, &m5_swap));
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17G, 0, &m5_swap));
+   CHECK(hk_g17p_shared_compression_eligible(AGX_CHIP_G17C, 0, &m5_swap));
+   CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G17P, 0, &m5_swap));
+   CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G16G, 0, &m5_swap));
+   m5_swap.format = VK_FORMAT_R32_UINT;
+   CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G17S, 0, &m5_swap));
+   m5_swap.format = VK_FORMAT_R8_UNORM;
+   CHECK(!hk_g17p_shared_compression_eligible(AGX_CHIP_G17S, 0, &m5_swap));
+
    /* zink's kopper swapchain and imports carry feedback-loop usage. The
     * shape admits it so an import of a compressed buffer succeeds;
     * hk_can_compress() still refuses it when allocating. */
@@ -843,10 +859,18 @@ check_m5_color(void)
    c = i;
    c.format = VK_FORMAT_R8G8_UNORM;
    CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
-   /* B10G11R11_UFLOAT_PACK32 stays plain on M5 (compressed tiles lose NaN). */
+   /* M5 compresses B10G11R11_UFLOAT_PACK32 with packed-float tiles.
+    * HAL200 keeps it plain because compressed reads lose NaN fields. */
    c = i;
    c.mipLevels = 1;
    c.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+   CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
+   CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17G, 0, &c));
+   CHECK(hk_m5_color_compression_eligible(AGX_CHIP_G17C, 0, &c));
+   CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G17P, 0, &c));
+   CHECK(!hk_g17p_compression_color_format(VK_FORMAT_B10G11R11_UFLOAT_PACK32));
+   c.imageType = VK_IMAGE_TYPE_3D;
+   c.extent.depth = 4;
    CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &c));
 
    /* A placed alias of identical parameters gets the same layout on every M5
@@ -1215,7 +1239,9 @@ static void
 check_m5_storage_default(void)
 {
    CHECK(!(HK_M5_STORAGE_COMPRESSION_DEFAULT & HK_M5_STORAGE_R16));
-   CHECK((HK_M5_STORAGE_COMPRESSION_DEFAULT | HK_M5_STORAGE_R16) == 0x7fff);
+   CHECK(HK_M5_STORAGE_COMPRESSION_DEFAULT & (1u << 11)); /* B10G11R11 */
+   CHECK(HK_M5_STORAGE_COMPRESSION_DEFAULT & HK_M5_STORAGE_LAYERED);
+   CHECK((HK_M5_STORAGE_COMPRESSION_DEFAULT | HK_M5_STORAGE_R16) == 0xffff);
 }
 
 int

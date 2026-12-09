@@ -167,6 +167,22 @@ lower_f2bf_rtne = [
                 ('iadd', ('iadd', a, 0x7fff), ('iand', ('ushr', a, 16), 1))))),
 ]
 
+# Exact bf16 -> f32 widening (zero-pad low 16 bits), used when f2bf stays native
+# in NIR instead of running the shared lower_bfloat16_conversions rule.
+lower_bf2f = [
+    (('bf2f', 'a@16'), ('pack_32_2x16_split', 0, a)),
+]
+
+# Lower scalarized bfloat16 dot-product multiply/FMA ops (emitted from
+# nir_op_bfdot* by nir_lower_alu_to_scalar) to exact FP32 arithmetic wrapped in
+# bf2f/f2bf, which then follows the target encoding's bf2f/f2bf lowering.
+lower_bf_alu = [
+    (('bfmul', 'a@16', 'b@16'),
+     ('f2bf', ('fmul', ('bf2f', a), ('bf2f', b)))),
+    (('bffma', 'a@16', 'b@16', 'c@16'),
+     ('f2bf', ('ffma', ('bf2f', a), ('bf2f', b), ('bf2f', c)))),
+]
+
 lower_selects = []
 for T, sizes, one in [('f', [16, 32], 1.0),
                       ('i', [8, 16, 32], 1),
@@ -360,6 +376,8 @@ for s in range(1, 5):
         (imsub(a, b, ('ishl(is_used_once)', c, s)), ('imsubshl_agx', a, b, c, s)),
 
         # The above but after the below shift lowering
+        (('iadd', a, ('imadshl_agx(is_used_once)', 0, 1, c, s)), iaddshl(a, c, s)),
+        (('isub', a, ('imadshl_agx(is_used_once)', 0, 1, c, s)), isubshl(a, c, s)),
         (imad(a, b, ('imadshl_agx(is_used_once)', 0, 1, c, s)), ('imadshl_agx', a, b, c, s)),
         (imsub(a, b, ('imadshl_agx(is_used_once)', 0, 1, c, s)), ('imsubshl_agx', a, b, c, s)),
 
@@ -410,6 +428,14 @@ cleanup_amul = [
    # We depending on simplifying this.
    (('iadd', a, 0), a),
 ]
+
+# Word/element index from byte offset: (x >> s) * 2^s == x & ~((1 << s) - 1).
+# Exact in both 32-bit and 64-bit arithmetic (never overflows 32 bits) and lets
+# nir_opt_algebraic push the mask past aligned constant adds so CSE shares one
+# masked base across ByteAddressBuffer / structured buffer field reads.
+for s in range(1, 32):
+    cleanup_amul.append((('amul', ('ushr', 'a@32', s), 1 << s),
+                         ('iand', a, (~((1 << s) - 1)) & 0xffffffff)))
 
 fuse_lea = []
 
@@ -736,6 +762,18 @@ m5_narrow_to_float = [
      ('u2f32', ('ushr@16', 'a', 'o'))),
 ]
 
+# A hand-written flush of a denormal operand to a zero of the same sign, as
+# Kyty's GCN translation emits before transcendentals. G17P's fp32 arithmetic,
+# transcendentals and comparisons flush denormal operands themselves (measured:
+# rcp, rsqrt, sqrt, log2, exp2, fmul, fadd, ffma and flt of 2^-127 behave as of
+# +0, with or without a flush-to-zero execution mode), so the flush is redundant
+# when only such instructions read it.
+drop_operand_flushes = [
+    (('bcsel(agx_only_read_by_flushing_alu)',
+      ('ult', ('iand', 'a@32', 0x7fffffff), 0x800000),
+      ('iand', a, 0x80000000), a), a),
+]
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('-p', '--import-path', required=True)
@@ -873,9 +911,63 @@ agx_u8_absdiff_uses_match(const nir_alu_instr *instr)
           list_is_singular(&neg->def.uses) &&
           list_length(&delta->def.uses) == 2;
 }
+
+/* Whether every read of the value is by an fp32 instruction measured to flush
+ * a denormal operand on G17P, possibly through selects. */
+static bool
+agx_only_read_by_flushing_alu_impl(const nir_alu_instr *instr, unsigned depth)
+{
+   if (depth > 4)
+      return false;
+
+   nir_foreach_use_including_if(src, &instr->def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *user = nir_src_use_instr(src);
+      if (user->type != nir_instr_type_alu)
+         return false;
+      const nir_alu_instr *alu = nir_instr_as_alu(user);
+      unsigned index = (nir_alu_src *)container_of(src, nir_alu_src, src) -
+                       alu->src;
+      switch (alu->op) {
+      case nir_op_bcsel:
+         if (index == 0 || !agx_only_read_by_flushing_alu_impl(alu, depth + 1))
+            return false;
+         break;
+      case nir_op_frcp:
+      case nir_op_frsq:
+      case nir_op_fsqrt:
+      case nir_op_flog2:
+      case nir_op_fexp2:
+      case nir_op_fmul:
+      case nir_op_fadd:
+      case nir_op_ffma:
+      case nir_op_flt:
+      case nir_op_fge:
+      case nir_op_feq:
+      case nir_op_fneu:
+         if (alu->def.bit_size != 32 && alu->op != nir_op_flt &&
+             alu->op != nir_op_fge && alu->op != nir_op_feq &&
+             alu->op != nir_op_fneu)
+            return false;
+         break;
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
+{
+   return agx_only_read_by_flushing_alu_impl(instr, 0);
+}
 """)
 
     print(nir_algebraic.AlgebraicPass("agx_nir_cleanup_amul", cleanup_amul).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_drop_operand_flushes",
+                                      drop_operand_flushes).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_lea", fuse_lea).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_lea", lower_lea).render())
 
@@ -884,6 +976,10 @@ agx_u8_absdiff_uses_match(const nir_alu_instr *instr)
                                       lower_selects).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_f2bf_rtne",
                                       lower_f2bf_rtne).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_lower_bf2f",
+                                      lower_bf2f).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_lower_bf_alu",
+                                      lower_bf_alu).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_avoid_square_overflow",
                                       avoid_square_overflow).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_selects",

@@ -29,12 +29,26 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
                      SpvExecutionModeSignedZeroInfNanPreserve, 32);
 
 layout(local_size_x = 64) in;
+#ifdef HK_AGX3_REFIT_BATCHED
+layout(push_constant) uniform CONSTS { hk_agx3_refit_leaf_batch_args batch; };
+#else
 layout(push_constant) uniform CONSTS { hk_agx3_refit_leaf_args args; };
+#endif
 
 void
 main()
 {
+#ifdef HK_AGX3_REFIT_BATCHED
+   uint wg, wg_count;
+   uint task = hk_agx3_batch_find_task(batch.group_ends, batch.count,
+                                       batch.base_group + gl_WorkGroupID.x,
+                                       wg, wg_count);
+   hk_agx3_refit_leaf_args args =
+      DEREF(INDEX(hk_agx3_refit_leaf_args, batch.tasks, task));
+   uint id = wg * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+#else
    uint id = gl_GlobalInvocationID.x;
+#endif
    if (id >= args.primitive_count)
       return;
    libagx_gen1_as_metadata live =

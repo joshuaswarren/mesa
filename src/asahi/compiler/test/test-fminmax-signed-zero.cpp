@@ -183,3 +183,199 @@ TEST(FminmaxSignedZero, IgnoresNoSignedZero)
    EXPECT_FALSE(agx_nir_lower_fminmax_signed_zero(b.shader, true));
    ralloc_free(b.shader);
 }
+
+static uint32_t
+eval_fminmax_agx(uint32_t a, uint32_t b, bool is_max)
+{
+   if (is_nan(a))
+      return b;
+   if (is_nan(b))
+      return a;
+   float fa = as_float(a), fb = as_float(b);
+   if (fa == fb)
+      return b;
+   return (is_max ? (fa > fb) : (fa < fb)) ? a : b;
+}
+
+TEST(FminmaxSignedZero, PushOutNegBitExactAndSquaring)
+{
+   /* Verify bit-exact equivalence of fmax_agx(-x, c) vs -fmin_agx(x, -c)
+    * (and fmin_agx(-x, c) vs -fmax_agx(x, -c)) across all IEEE-754 special
+    * values including ±0, denormals, ±inf, and NaN, in both operand orders. */
+   for (bool is_max : {false, true}) {
+      for (bool swap : {false, true}) {
+         for (uint32_t x : values) {
+            for (uint32_t c : values) {
+               if (is_nan(c))
+                  continue;
+               uint32_t nx = x ^ 0x80000000u;
+               uint32_t nc = c ^ 0x80000000u;
+               uint32_t orig = swap ? eval_fminmax_agx(c, nx, is_max)
+                                    : eval_fminmax_agx(nx, c, is_max);
+               uint32_t flipped =
+                  (swap ? eval_fminmax_agx(nc, x, !is_max)
+                        : eval_fminmax_agx(x, nc, !is_max)) ^
+                  0x80000000u;
+               EXPECT_EQ(flipped, orig);
+               /* When c == +0.0 and result is squared, keeping +0.0 directly
+                * produces identical squared bits for every input. */
+               if (c == 0x00000000u) {
+                  uint32_t keep_z = swap ? eval_fminmax_agx(0, x, !is_max)
+                                         : eval_fminmax_agx(x, 0, !is_max);
+                  float sq_orig = as_float(orig) * as_float(orig);
+                  float sq_new = as_float(keep_z) * as_float(keep_z);
+                  uint32_t bo, bn;
+                  memcpy(&bo, &sq_orig, 4);
+                  memcpy(&bn, &sq_new, 4);
+                  EXPECT_EQ(bn, bo);
+               }
+            }
+         }
+      }
+   }
+
+   /* Squaring fmax_agx(fneg(x), 0.0) cancels both negations and keeps +0.0. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fminmax neg square");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *m = nir_fmax_agx(&b, nir_fneg(&b, x), nir_imm_float(&b, 0.0f));
+      nir_def *sq = nir_fmul(&b, m, m);
+      agx_test_store_output(&b, sq, nir_imm_int(&b, 0), nir_type_float32,
+                            FRAG_RESULT_DATA0);
+      ASSERT_TRUE(agx_nir_opt_fminmax_neg(b.shader));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count(b.shader, nir_op_fmin_agx), 1u);
+      EXPECT_EQ(count(b.shader, nir_op_fmax_agx), 0u);
+      EXPECT_EQ(count(b.shader, nir_op_fneg), 0u);
+      nir_validate_shader(b.shader, "fminmax neg square");
+      ralloc_free(b.shader);
+   }
+
+   /* Every free-.neg consumer on AGX3C rewrites fmin_agx/fmax_agx and flips
+    * the constant's sign bit (+0.0 -> -0.0, 1.0 -> -1.0). */
+   const nir_op ops[] = {nir_op_fmul,        nir_op_ffma,   nir_op_fadd,
+                         nir_op_frcp,        nir_op_fexp2,  nir_op_ffloor,
+                         nir_op_fround_even, nir_op_ftrunc};
+   for (nir_op op : ops) {
+      for (bool is_max : {false, true}) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "fminmax neg fold");
+         nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+         nir_def *y = agx_test_load_preamble(&b, 1, 32, 2);
+         nir_def *c = nir_imm_float(&b, 0.0f);
+         nir_def *m = is_max ? nir_fmax_agx(&b, nir_fneg(&b, x), c)
+                             : nir_fmin_agx(&b, nir_fneg(&b, x), c);
+         nir_def *out = nullptr;
+         switch (op) {
+         case nir_op_fmul: out = nir_fmul(&b, m, y); break;
+         case nir_op_ffma: out = nir_ffma(&b, m, y, y); break;
+         case nir_op_fadd: out = nir_fadd(&b, m, y); break;
+         case nir_op_frcp: out = nir_frcp(&b, m); break;
+         case nir_op_fexp2: out = nir_fexp2(&b, m); break;
+         case nir_op_ffloor: out = nir_ffloor(&b, m); break;
+         case nir_op_fround_even: out = nir_fround_even(&b, m); break;
+         case nir_op_ftrunc: out = nir_ftrunc(&b, m); break;
+         default: UNREACHABLE("unexpected");
+         }
+         agx_test_store_output(&b, out, nir_imm_int(&b, 0), nir_type_float32,
+                               FRAG_RESULT_DATA0);
+         ASSERT_TRUE(agx_nir_opt_fminmax_neg(b.shader));
+         nir_opt_dce(b.shader);
+         EXPECT_EQ(count(b.shader, is_max ? nir_op_fmin_agx : nir_op_fmax_agx),
+                   1u);
+         EXPECT_EQ(count(b.shader, is_max ? nir_op_fmax_agx : nir_op_fmin_agx),
+                   0u);
+         /* Check constant sign bit: fexp2 keeps +0.0; all others get -0.0. */
+         uint32_t got_const = 0xdeadbeefu;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *a = nir_instr_as_alu(instr);
+               if (a->op == nir_op_fmin_agx || a->op == nir_op_fmax_agx) {
+                  nir_scalar sc =
+                     nir_scalar_chase_alu_src(nir_get_scalar(&a->def, 0), 1);
+                  ASSERT_TRUE(nir_scalar_is_const(sc));
+                  got_const = nir_scalar_as_uint(sc);
+               }
+            }
+         }
+         EXPECT_EQ(got_const, op == nir_op_fexp2 ? 0x00000000u : 0x80000000u);
+         nir_validate_shader(b.shader, "fminmax neg fold");
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* Non-foldable consumer (e.g. direct store_output) must not rewrite. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fminmax neg nofold");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *m = nir_fmax_agx(&b, nir_fneg(&b, x), nir_imm_float(&b, 1.0f));
+      agx_test_store_output(&b, m, nir_imm_int(&b, 0), nir_type_float32,
+                            FRAG_RESULT_DATA0);
+      EXPECT_FALSE(agx_nir_opt_fminmax_neg(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* In FP32 flush-to-zero mode, canceling fneg on -fmin_agx(-x, 1.0) would
+    * return unflushed 0x00000001 instead of 0x00000000 for subnormal x. */
+   {
+      auto ftz = [](uint32_t bits) -> uint32_t {
+         return ((bits & 0x7f800000u) == 0 && (bits & 0x007fffffu) != 0)
+                   ? (bits & 0x80000000u)
+                   : bits;
+      };
+      const uint32_t sub = 0x00000001u;
+      const uint32_t one = 0x3f800000u;
+      const uint32_t neg_one = 0xbf800000u;
+      const uint32_t orig_bits =
+         ftz(eval_fminmax_agx(ftz(sub) ^ 0x80000000u, one, false)) ^
+         0x80000000u;
+      const uint32_t bad_bits = eval_fminmax_agx(sub, neg_one, true);
+      EXPECT_EQ(orig_bits, 0x00000000u);
+      EXPECT_EQ(bad_bits, 0x00000001u);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fminmax neg ftz");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *m = nir_fmin_agx(&b, nir_fneg(&b, x), nir_imm_float(&b, 1.0f));
+      nir_def *neg_m = nir_fneg(&b, m);
+      nir_def *sq = nir_fmul(&b, m, m);
+      agx_test_store_output(&b, neg_m, nir_imm_int(&b, 0), nir_type_float32,
+                            FRAG_RESULT_DATA0);
+      agx_test_store_output(&b, sq, nir_imm_int(&b, 0), nir_type_float32,
+                            FRAG_RESULT_DATA1);
+      EXPECT_FALSE(agx_nir_opt_fminmax_neg(b.shader));
+      EXPECT_EQ(count(b.shader, nir_op_fmin_agx), 1u);
+      EXPECT_EQ(count(b.shader, nir_op_fmax_agx), 0u);
+      EXPECT_EQ(count(b.shader, nir_op_fneg), 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* Two back-to-back fneg(fmin_agx(fneg(x), c)) candidates in the same block
+    * must both rewrite in a single pass (leaving the dead fneg linked until
+    * DCE so nir_shader_alu_pass does not stop early). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fminmax neg consecutive");
+      nir_def *x0 = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *x1 = agx_test_load_preamble(&b, 1, 32, 2);
+      nir_def *m0 = nir_fmin_agx(&b, nir_fneg(&b, x0), nir_imm_float(&b, 1.0f));
+      nir_def *n0 = nir_fneg(&b, m0);
+      nir_def *m1 = nir_fmin_agx(&b, nir_fneg(&b, x1), nir_imm_float(&b, 2.0f));
+      nir_def *n1 = nir_fneg(&b, m1);
+      agx_test_store_output(&b, nir_fadd(&b, n0, n1), nir_imm_int(&b, 0),
+                            nir_type_float32, FRAG_RESULT_DATA0);
+      ASSERT_TRUE(agx_nir_opt_fminmax_neg(b.shader));
+      nir_opt_dce(b.shader);
+      EXPECT_EQ(count(b.shader, nir_op_fmax_agx), 2u);
+      EXPECT_EQ(count(b.shader, nir_op_fmin_agx), 0u);
+      EXPECT_EQ(count(b.shader, nir_op_fneg), 0u);
+      nir_validate_shader(b.shader, "fminmax neg consecutive");
+      ralloc_free(b.shader);
+   }
+}

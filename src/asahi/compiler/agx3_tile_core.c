@@ -9,10 +9,50 @@
 #include "agx3_sr_core.h"
 #include "agx3_m5_mrt_eot_data.h"
 
+#include <stdint.h>
 #include <string.h>
 
 #define AGX_MRT_ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define KV(f, v) {(uint16_t)(f), (uint64_t)(v)}
+
+static bool
+ranges_overlap(const void *a, size_t a_len, const void *b, size_t b_len)
+{
+   if (a == NULL || b == NULL || a_len == 0 || b_len == 0)
+      return false;
+
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   const uintptr_t a_end =
+      a_len > UINTPTR_MAX - a_start ? UINTPTR_MAX : a_start + a_len;
+   const uintptr_t b_end =
+      b_len > UINTPTR_MAX - b_start ? UINTPTR_MAX : b_start + b_len;
+   return a_start < b_end && b_start < a_end;
+}
+
+static bool
+compose_tile_staged(enum agx_isa_encoding enc, enum agx3_mnemonic mnemonic,
+                    int ep, const struct agx3_field_kv *base, unsigned nbase,
+                    const struct agx3_field_kv *ov, unsigned nov,
+                    uint8_t expected_len,
+                    uint8_t out[AGX3_TILE_MAX_LENGTH], uint8_t *len)
+{
+   if (out == NULL || len == NULL ||
+       ranges_overlap(out, AGX3_TILE_MAX_LENGTH, len, sizeof(*len)))
+      return false;
+
+   uint8_t staged[2 * AGX3_MAX_WORDS] = {0};
+   uint8_t staged_len = 0;
+   if (!agx3_bind_compose(enc, mnemonic, ep, base, nbase, ov, nov, staged,
+                          &staged_len) ||
+       staged_len == 0 || staged_len > AGX3_TILE_MAX_LENGTH ||
+       (expected_len && staged_len != expected_len))
+      return false;
+
+   memcpy(out, staged, staged_len);
+   *len = staged_len;
+   return true;
+}
 
 /* The genuine G17G EOT builtin carries the byte offset in each coordinate
  * wire and indexes the PBE array separately in IMGWBLK. Its ordinary
@@ -35,9 +75,12 @@ m5_mrt_append(uint8_t *bytes, size_t *size, enum agx3_mnemonic op,
               const struct agx3_field_kv *fields, unsigned count,
               uint8_t ep, uint8_t expected_length)
 {
-   uint8_t instruction[16], length = 0;
-   if (!agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, op, ep, fields, count,
+   uint8_t instruction[2 * AGX3_MAX_WORDS] = {0};
+   uint8_t length = 0;
+   if (*size > AGX3_M5_MRT_EOT_MAX_LENGTH ||
+       !agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, op, ep, fields, count,
                           NULL, 0, instruction, &length) ||
+       length == 0 || length > sizeof(instruction) ||
        (expected_length && length != expected_length) ||
        length > AGX3_M5_MRT_EOT_MAX_LENGTH - *size)
       return false;
@@ -106,8 +149,11 @@ m5_mrt_layer(uint8_t *bytes, size_t *size)
    const struct agx3_sr_desc layer = {
       .dest = 6, .width = AGX3_SR_W16, .sr = 12, .slot = 2,
    };
-   uint8_t sr[AGX3_SR_MAX_LENGTH], length;
-   if (!agx3_sr_encode(AGX_ISA_ENCODING_AGX3C, &layer, sr, &length) ||
+   uint8_t sr[2 * AGX3_MAX_WORDS] = {0};
+   uint8_t length = 0;
+   if (*size > AGX3_M5_MRT_EOT_MAX_LENGTH ||
+       !agx3_sr_encode(AGX_ISA_ENCODING_AGX3C, &layer, sr, &length) ||
+       length == 0 || length > AGX3_SR_MAX_LENGTH ||
        length > AGX3_M5_MRT_EOT_MAX_LENGTH - *size)
       return false;
    memcpy(bytes + *size, sr, length);
@@ -127,7 +173,8 @@ agx3_m5_mrt_eot_generate_sample_mask(unsigned targets, const uint8_t *selectors,
                                  size_t capacity, size_t *written)
 {
    if (!output || !written || !selectors || targets < 1 || targets > 8 ||
-       (multisample_mask & ~((1u << targets) - 1)))
+       (multisample_mask & ~((1u << targets) - 1)) ||
+       ranges_overlap(output, capacity, written, sizeof(*written)))
       return false;
    for (unsigned rt = 0; rt < targets; ++rt) {
       /* Reuse the RT0 store classes: F16/I16 f29=1, raw32 f29=2,
@@ -213,7 +260,7 @@ sample_ok(enum agx_isa_encoding enc, struct agx3_tile_sample s)
              (s.g17_register && enc == AGX_ISA_ENCODING_AGX3D &&
               s.value < 192);
 
-   return !s.kill && s.value <= 255;
+   return !s.kill && !s.g17_register && s.value <= 255;
 }
 
 static unsigned
@@ -274,10 +321,9 @@ agx3_pixinfo(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
              uint8_t slot, uint16_t wait_mask,
              uint8_t out[AGX3_TILE_MAX_LENGTH], uint8_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (out == NULL || len == NULL ||
+       ranges_overlap(out, AGX3_TILE_MAX_LENGTH, len, sizeof(*len)))
       return false;
-   memset(out, 0, AGX3_TILE_MAX_LENGTH);
-   *len = 0;
 
    if (!is_b(enc) || dest >= 192 || src >= 192 || slot < 1 || slot > 6 ||
        (wait_mask & ~0x3fu))
@@ -293,14 +339,8 @@ agx3_pixinfo(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
    ov[n++] = (struct agx3_field_kv)KV(12, slot);
    ov[n++] = (struct agx3_field_kv)KV(44, src);
    n = wait_overrides(enc, wait_mask, ov, n);
-   if (!agx3_bind_compose(enc, AGX3_MN_pixinfo, 0, base,
-                          AGX_MRT_ARRAY_SIZE(base), ov, n, out, len) ||
-       *len != 14) {
-      memset(out, 0, AGX3_TILE_MAX_LENGTH);
-      *len = 0;
-      return false;
-   }
-   return true;
+   return compose_tile_staged(enc, AGX3_MN_pixinfo, 0, base,
+                              AGX_MRT_ARRAY_SIZE(base), ov, n, 14, out, len);
 }
 
 bool
@@ -321,10 +361,9 @@ agx3_tile_store_f13(enum agx_isa_encoding enc, uint16_t data,
                     uint16_t wait_mask, bool f13,
                     uint8_t out[AGX3_TILE_MAX_LENGTH], uint8_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (out == NULL || len == NULL ||
+       ranges_overlap(out, AGX3_TILE_MAX_LENGTH, len, sizeof(*len)))
       return false;
-   memset(out, 0, AGX3_TILE_MAX_LENGTH);
-   *len = 0;
 
    if (!common_ok(data, width, chan_mask, sample, enc, wait_mask, tile_off))
       return false;
@@ -348,14 +387,9 @@ agx3_tile_store_f13(enum agx_isa_encoding enc, uint16_t data,
    ov[n++] = (struct agx3_field_kv)KV(57, tile_off);
    n = sample_overrides(sample, ov, n);
    n = wait_overrides(enc, wait_mask, ov, n);
-   if (!agx3_bind_compose(enc, AGX3_MN_lstcol, agx3_bind_ep(enc, 0),
-                          is_b(enc) ? base_b : base_c, is_b(enc) ? 7 : 8, ov,
-                          n, out, len)) {
-      memset(out, 0, AGX3_TILE_MAX_LENGTH);
-      *len = 0;
-      return false;
-   }
-   return true;
+   return compose_tile_staged(enc, AGX3_MN_lstcol, agx3_bind_ep(enc, 0),
+                              is_b(enc) ? base_b : base_c, is_b(enc) ? 7 : 8,
+                              ov, n, 0, out, len);
 }
 
 bool
@@ -379,10 +413,9 @@ agx3_tile_store_explicit(enum agx_isa_encoding enc, uint16_t data,
                          uint16_t tile_off, uint16_t coords, bool last,
                          uint8_t out[AGX3_TILE_MAX_LENGTH], uint8_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (out == NULL || len == NULL ||
+       ranges_overlap(out, AGX3_TILE_MAX_LENGTH, len, sizeof(*len)))
       return false;
-   memset(out, 0, AGX3_TILE_MAX_LENGTH);
-   *len = 0;
 
    /* 8-bit lanes one or four at a time, or one 32-bit word, each at an offset
     * aligned to the lane; the coordinate pair starts on a 32-bit register. */
@@ -404,14 +437,9 @@ agx3_tile_store_explicit(enum agx_isa_encoding enc, uint16_t data,
       KV(2, data),     KV(10, width), KV(26, chan_mask),
       KV(57, tile_off), KV(30, coords), KV(41, last),
    };
-   if (!agx3_bind_compose(enc, AGX3_MN_lstcol, 0, base, AGX_MRT_ARRAY_SIZE(base),
-                          ov, AGX_MRT_ARRAY_SIZE(ov), out, len) ||
-       *len != 12) {
-      memset(out, 0, AGX3_TILE_MAX_LENGTH);
-      *len = 0;
-      return false;
-   }
-   return true;
+   return compose_tile_staged(enc, AGX3_MN_lstcol, 0, base,
+                              AGX_MRT_ARRAY_SIZE(base), ov,
+                              AGX_MRT_ARRAY_SIZE(ov), 12, out, len);
 }
 
 int
@@ -431,10 +459,12 @@ block_store_append(uint8_t *out, size_t *len, enum agx3_mnemonic op,
                    const struct agx3_field_kv *fields, unsigned count,
                    uint8_t expected)
 {
-   uint8_t instruction[16], length = 0;
-   if (!agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, op, 0, fields, count, NULL,
+   uint8_t instruction[2 * AGX3_MAX_WORDS] = {0};
+   uint8_t length = 0;
+   if (*len > AGX3_BLOCK_STORE_MAX_LENGTH ||
+       !agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, op, 0, fields, count, NULL,
                           0, instruction, &length) ||
-       length != expected ||
+       length != expected || length > sizeof(instruction) ||
        length > AGX3_BLOCK_STORE_MAX_LENGTH - *len)
       return false;
    memcpy(out + *len, instruction, length);
@@ -447,15 +477,26 @@ agx3_block_store_compute(enum agx_isa_encoding enc,
                          const struct agx3_block_store_desc *d,
                          uint8_t out[AGX3_BLOCK_STORE_MAX_LENGTH], size_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (out == NULL || len == NULL || d == NULL ||
+       ranges_overlap(out, AGX3_BLOCK_STORE_MAX_LENGTH, len, sizeof(*len)))
       return false;
-   *len = 0;
-   if (!is_b(enc) || d == NULL || d->lane_class < 0 || d->lane_class > 3 ||
-       d->x >= 192 || d->y >= 192 || (d->x & 1) || (d->y & 1) ||
-       (d->base_uniform & 3) || d->base_uniform >= 512 ||
-       (d->index_kind == AGX3_BLOCK_STORE_INDEX_UNIFORM && d->index >= 512) ||
-       (d->index_kind == AGX3_BLOCK_STORE_INDEX_REGISTER && d->index >= 192))
+
+   /* Snapshot the descriptor before staging so callers may alias `d` with
+    * `out`, and stage into a local buffer so failures never partially write. */
+   const struct agx3_block_store_desc desc = *d;
+   if (!is_b(enc) || desc.lane_class < 0 || desc.lane_class > 3 ||
+       desc.x >= 192 || desc.y >= 192 || (desc.x & 1) || (desc.y & 1) ||
+       (desc.base_uniform & 3) || desc.base_uniform >= 512 ||
+       (desc.index_kill &&
+        desc.index_kind != AGX3_BLOCK_STORE_INDEX_REGISTER) ||
+       (desc.index_kind == AGX3_BLOCK_STORE_INDEX_UNIFORM &&
+        desc.index >= 512) ||
+       (desc.index_kind == AGX3_BLOCK_STORE_INDEX_REGISTER &&
+        desc.index >= 192))
       return false;
+
+   uint8_t staged[AGX3_BLOCK_STORE_MAX_LENGTH] = {0};
+   size_t staged_len = 0;
 
    /* Staging halves 4..5: the imageblock byte offset and the layer, both the
     * immediate zero of a single-layer tile at the imageblock's start. */
@@ -464,22 +505,22 @@ agx3_block_store_compute(enum agx_isa_encoding enc,
       KV(24, 1), KV(37, 1), KV(38, 1), KV(51, 1), KV(52, 2),
       KV(74, 8), KV(75, 16), KV(76, 7), KV(77, 24),
    };
-   if (!block_store_append(out, len, AGX3_MN_pack_imgwir, pack,
+   if (!block_store_append(staged, &staged_len, AGX3_MN_pack_imgwir, pack,
                            AGX_MRT_ARRAY_SIZE(pack), 12))
-      goto fail;
+      return false;
 
    /* Staging halves 0..1 and 2..3: the tile origin, one 32-bit word each. f27
     * is the source's last read, f25 keeps it. */
    for (unsigned xy = 0; xy < 2; ++xy) {
-      const bool kill = xy ? d->y_kill : d->x_kill;
+      const bool kill = xy ? desc.y_kill : desc.x_kill;
       const struct agx3_field_kv copy[] = {
          KV(5, 2 * xy), KV(9, 5),  KV(10, 2), KV(12, 1),
-         KV(16, xy ? d->y : d->x), KV(23, 2), KV(24, 2),
+         KV(16, xy ? desc.y : desc.x), KV(23, 2), KV(24, 2),
          KV(kill ? 27 : 25, 1),
       };
-      if (!block_store_append(out, len, AGX3_MN_copy, copy,
+      if (!block_store_append(staged, &staged_len, AGX3_MN_copy, copy,
                               AGX_MRT_ARRAY_SIZE(copy), 4))
-         goto fail;
+         return false;
    }
 
    /* The block store from staging half 0. f28 is the compute form; f39 the
@@ -488,43 +529,41 @@ agx3_block_store_compute(enum agx_isa_encoding enc,
     * the register's last read). */
    struct agx3_field_kv img[20] = {
       KV(9, 5),  KV(12, 1), KV(13, 1), KV(28, 1),
-      KV(29, d->lane_class), KV(30, 1), KV(32, 1), KV(45, 3),
-      KV(46, 3), KV(39, d->base_uniform), KV(73, 1),
+      KV(29, desc.lane_class), KV(30, 1), KV(32, 1), KV(45, 3),
+      KV(46, 3), KV(39, desc.base_uniform), KV(73, 1),
    };
    unsigned n = 11;
-   switch (d->index_kind) {
+   switch (desc.index_kind) {
    case AGX3_BLOCK_STORE_INDEX_IMMEDIATE:
       img[n++] = (struct agx3_field_kv)KV(59, 1);
       img[n++] = (struct agx3_field_kv)KV(60, 1);
-      img[n++] = (struct agx3_field_kv)KV(51, d->index);
+      img[n++] = (struct agx3_field_kv)KV(51, desc.index);
       img[n++] = (struct agx3_field_kv)KV(17, 1);
       break;
    case AGX3_BLOCK_STORE_INDEX_UNIFORM:
       img[n++] = (struct agx3_field_kv)KV(59, 3);
       img[n++] = (struct agx3_field_kv)KV(60, 2);
-      img[n++] = (struct agx3_field_kv)KV(53, d->index);
+      img[n++] = (struct agx3_field_kv)KV(53, desc.index);
       img[n++] = (struct agx3_field_kv)KV(17, 1);
       break;
    case AGX3_BLOCK_STORE_INDEX_REGISTER:
       img[n++] = (struct agx3_field_kv)KV(59, 2);
       img[n++] = (struct agx3_field_kv)KV(60, 2);
-      img[n++] = (struct agx3_field_kv)KV(52, d->index);
+      img[n++] = (struct agx3_field_kv)KV(52, desc.index);
       img[n++] = (struct agx3_field_kv)KV(17, 1);
       img[n++] = (struct agx3_field_kv)KV(22, 1);
-      if (d->index_kill)
+      if (desc.index_kill)
          img[n++] = (struct agx3_field_kv)KV(63, 1);
       break;
    default:
-      goto fail;
+      return false;
    }
-   if (!block_store_append(out, len, AGX3_MN_imgwblk, img, n, 12))
-      goto fail;
-   return true;
+   if (!block_store_append(staged, &staged_len, AGX3_MN_imgwblk, img, n, 12))
+      return false;
 
-fail:
-   memset(out, 0, AGX3_BLOCK_STORE_MAX_LENGTH);
-   *len = 0;
-   return false;
+   memcpy(out, staged, staged_len);
+   *len = staged_len;
+   return true;
 }
 
 bool
@@ -534,10 +573,9 @@ agx3_tile_load(enum agx_isa_encoding enc, uint16_t dest,
                uint16_t wait_mask, bool first, bool last,
                uint8_t out[AGX3_TILE_MAX_LENGTH], uint8_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (out == NULL || len == NULL ||
+       ranges_overlap(out, AGX3_TILE_MAX_LENGTH, len, sizeof(*len)))
       return false;
-   memset(out, 0, AGX3_TILE_MAX_LENGTH);
-   *len = 0;
 
    /* lldcol gains f79 on G18G (the one aligned applegpu_g18g tile load has
     * f79 = 2, its G17G twin none), which is not modelled: refuse agx3d. */
@@ -586,13 +624,9 @@ agx3_tile_load(enum agx_isa_encoding enc, uint16_t dest,
    ov[n++] = (struct agx3_field_kv)KV(78, first ? 1 : 0);
    if (!is_b(enc))
       ov[n++] = (struct agx3_field_kv)KV(74, last ? 2 : 0);
-   if (!agx3_bind_compose(enc, AGX3_MN_lldcol, 0, is_b(enc) ? base_b : base_c,
-                          is_b(enc) ? 7 : 8, ov, n, out, len)) {
-      memset(out, 0, AGX3_TILE_MAX_LENGTH);
-      *len = 0;
-      return false;
-   }
-   return true;
+   return compose_tile_staged(enc, AGX3_MN_lldcol, 0,
+                              is_b(enc) ? base_b : base_c, is_b(enc) ? 7 : 8,
+                              ov, n, 0, out, len);
 }
 
 bool
@@ -602,10 +636,9 @@ agx3_tile_store_lifetime(enum agx_isa_encoding enc, uint16_t data,
                          uint16_t wait_mask, bool last_use,
                          uint8_t out[AGX3_TILE_MAX_LENGTH], uint8_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (out == NULL || len == NULL ||
+       ranges_overlap(out, AGX3_TILE_MAX_LENGTH, len, sizeof(*len)))
       return false;
-   memset(out, 0, AGX3_TILE_MAX_LENGTH);
-   *len = 0;
 
    /* Native1130: 167 of the 169 mixed fragment stores carry f13 = 1 and the
     * two whose payload a later store reads carry f13 = 0; all other fields
@@ -629,13 +662,8 @@ agx3_tile_store_lifetime(enum agx_isa_encoding enc, uint16_t data,
    ov[n++] = (struct agx3_field_kv)KV(57, tile_off);
    n = sample_overrides(sample, ov, n);
    n = wait_overrides(enc, wait_mask, ov, n);
-   if (!agx3_bind_compose(enc, AGX3_MN_lstcol, agx3_bind_ep(enc, 0), base_c, 8, ov,
-                          n, out, len)) {
-      memset(out, 0, AGX3_TILE_MAX_LENGTH);
-      *len = 0;
-      return false;
-   }
-   return true;
+   return compose_tile_staged(enc, AGX3_MN_lstcol, agx3_bind_ep(enc, 0),
+                              base_c, 8, ov, n, 0, out, len);
 }
 
 bool
@@ -645,10 +673,9 @@ agx3_tile_load_g18_mixed(enum agx_isa_encoding enc, uint16_t dest,
                          struct agx3_tile_sample sample, bool first, bool last,
                          uint8_t out[AGX3_TILE_MAX_LENGTH], uint8_t *len)
 {
-   if (out == NULL || len == NULL)
+   if (out == NULL || len == NULL ||
+       ranges_overlap(out, AGX3_TILE_MAX_LENGTH, len, sizeof(*len)))
       return false;
-   memset(out, 0, AGX3_TILE_MAX_LENGTH);
-   *len = 0;
 
    /* Native1130: the 26 reads of the 39 mixed fragments, at offsets 0..36,
     * are these four forms with the whole-pixel immediate 1, slot f12 counting
@@ -676,10 +703,6 @@ agx3_tile_load_g18_mixed(enum agx_isa_encoding enc, uint16_t dest,
    n = sample_overrides(sample, ov, n);
    ov[n++] = (struct agx3_field_kv)KV(78, first ? 1 : 0);
    ov[n++] = (struct agx3_field_kv)KV(74, last ? 2 : 0);
-   if (!agx3_bind_compose(enc, AGX3_MN_lldcol, 0, base_c, 8, ov, n, out, len)) {
-      memset(out, 0, AGX3_TILE_MAX_LENGTH);
-      *len = 0;
-      return false;
-   }
-   return true;
+   return compose_tile_staged(enc, AGX3_MN_lldcol, 0, base_c, 8, ov, n, 0, out,
+                              len);
 }

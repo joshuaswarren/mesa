@@ -123,7 +123,7 @@ agx3_g17p_graphics_program_bound_with_preshader(
 
 static bool graphics_root_body_generate(
    const struct agx3_g17p_graphics_program_desc *desc, void *output,
-   size_t capacity, size_t *written, bool root_is_uniform);
+   size_t capacity, size_t *written);
 
 static bool
 graphics_input_body_bound(const struct agx3_g17p_graphics_program_desc *desc,
@@ -185,7 +185,7 @@ graphics_constant_suffix_replace(
 static bool
 graphics_root_body_generate(
    const struct agx3_g17p_graphics_program_desc *desc, void *output,
-   size_t capacity, size_t *written, bool root_is_uniform)
+   size_t capacity, size_t *written)
 {
    size_t bound, chunks;
    if (!desc || !output || !written || !desc->preloaded_root ||
@@ -200,212 +200,17 @@ graphics_root_body_generate(
          return false;
 
       size_t range_size = 0;
-      const uint16_t root_half =
-         root_is_uniform ? AGX3_G17P_GRAPHICS_EXTERNAL_ROOT_UNIFORM_HALF
-                         : AGX3_G17P_GRAPHICS_ROOT_BASE_HALF;
       const bool loaded = agx3_ioto_load_indirect_uniform_range_cprog(
-         AGX_CHIP_G17P, root_half, root_is_uniform, (int16_t)range->address,
-         range->start_halfs, range->size_halfs, desc->cprog_inputs,
-         (uint8_t *)output + offset, capacity - offset, &range_size);
+         AGX_CHIP_G17P, AGX3_G17P_GRAPHICS_ROOT_BASE_HALF, false,
+         (int16_t)range->address, range->start_halfs, range->size_halfs,
+         desc->cprog_inputs, (uint8_t *)output + offset, capacity - offset,
+         &range_size);
       if (!loaded)
          return false;
       offset += range_size;
    }
 
    *written = offset;
-   return true;
-}
-
-static bool
-graphics_external_root_uniform_free(
-   const struct agx3_g17p_graphics_program_desc *desc)
-{
-   const unsigned root_start =
-      AGX3_G17P_GRAPHICS_EXTERNAL_ROOT_UNIFORM_HALF;
-   const unsigned root_end = root_start + 4;
-
-   for (size_t i = 0; i < desc->uniform_range_count; ++i) {
-      const unsigned start = desc->uniform_ranges[i].start_halfs;
-      const unsigned end = start + desc->uniform_ranges[i].size_halfs;
-      if (start < root_end && end > root_start)
-         return false;
-   }
-
-   return true;
-}
-
-bool
-agx3_g17p_graphics_external_setup_suffix_generate(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   void *output, size_t capacity, size_t *written)
-{
-   if (!agx_chip_native_hal200(chip) || !desc || !output || !written ||
-       !desc->preloaded_root ||
-       (desc->writes_sample_mask && !desc->fragment) ||
-       (!desc->fragment && desc->colour_classes) ||
-       desc->uniform_range_count > AGX3_G17P_GRAPHICS_MAX_RANGES ||
-       (desc->uniform_range_count && !desc->uniform_ranges) ||
-       !graphics_external_root_uniform_free(desc))
-      return false;
-
-   uint8_t body[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
-   size_t body_size = 0;
-   if (!graphics_root_body_generate(desc, body, sizeof(body), &body_size,
-                                    true))
-      return false;
-
-   size_t size;
-   if (!agx_ioto_g17p_external_setup_suffix_compose(
-      body, body_size, desc->fragment,
-      desc->fragment && desc->writes_sample_mask, desc->colour_classes,
-      output, capacity, &size) ||
-       !graphics_constant_suffix_replace(chip, desc, output, capacity, &size))
-      return false;
-
-   *written = size;
-   return true;
-}
-
-bool
-agx3_g17p_graphics_external_launcher_generate(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   uint64_t program_va, uint64_t root_va, uint64_t setup_va, void *output,
-   size_t capacity, size_t *written)
-{
-   if (!agx_chip_native_hal200(chip) || !desc || !output || !written ||
-       !desc->preloaded_root || !graphics_external_root_uniform_free(desc))
-      return false;
-
-   struct agx3_g17p_graphics_root_prefix prefix;
-   struct agx_ioto_state_tail_output tail;
-   if (!agx3_g17p_graphics_root_prefix_generate(chip, root_va, &prefix) ||
-       !graphics_state_tail(desc, &tail))
-      return false;
-
-   uint8_t launch_prefix[AGX3_G17P_GRAPHICS_ROOT_PREFIX_MAX_SIZE +
-                         2 * AGX3_COPY_MAX_LENGTH];
-   memcpy(launch_prefix, prefix.bytes, prefix.length);
-   size_t prefix_length = prefix.length;
-   for (unsigned dword = 0; dword < 2; ++dword) {
-      uint8_t copy[AGX3_COPY_MAX_LENGTH];
-      uint8_t copy_length = 0;
-      if (!agx3_copy_encode_reg_to_uniform(
-             AGX_ISA_ENCODING_AGX3B,
-             AGX3_G17P_GRAPHICS_EXTERNAL_ROOT_UNIFORM_HALF + 2 * dword,
-             AGX3_G17P_GRAPHICS_ROOT_BASE_HALF + 2 * dword, false, 0, copy,
-             &copy_length) ||
-          copy_length > sizeof(launch_prefix) - prefix_length)
-         return false;
-      memcpy(launch_prefix + prefix_length, copy, copy_length);
-      prefix_length += copy_length;
-   }
-
-   return agx_ioto_g17p_external_setup_launcher_compose_trusted(
-      program_va, launch_prefix, prefix_length, &tail, setup_va, output,
-      capacity, written);
-}
-
-bool
-agx3_g17p_graphics_external_launcher_template_generate(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   uint64_t setup_va,
-   struct agx3_g17p_graphics_external_launcher_template *launcher)
-{
-   if (!launcher)
-      return false;
-
-   /* The command-pool root heap occupies this same compact high-dword class
-    * in production.  If that ever changes, relocation refuses and HK keeps
-    * the fully qualified inline fallback. */
-   const uint64_t template_root_va = UINT64_C(0x40a5a5a5a5);
-   struct agx3_g17p_graphics_root_prefix root;
-   struct agx3_g17p_graphics_external_launcher_template staged = {0};
-   size_t written = 0;
-   if (!agx3_g17p_graphics_root_prefix_generate(chip, template_root_va,
-                                                 &root) ||
-       !agx3_g17p_graphics_external_launcher_generate(
-          chip, desc, AGX_IOTO_PROGRAM_ALIGNMENT, template_root_va, setup_va,
-          staged.bytes, sizeof(staged.bytes), &written) ||
-       written > UINT8_MAX || written < AGX_IOTO_PRESHADER_BRANCH_SIZE)
-      return false;
-
-   staged.length = written;
-   staged.root_prefix_length = root.length;
-   staged.branch_offset = written - AGX_IOTO_PRESHADER_BRANCH_SIZE;
-   *launcher = staged;
-   return true;
-}
-
-bool
-agx3_g17p_graphics_external_launcher_template_relocate(
-   enum agx_chip chip,
-   const struct agx3_g17p_graphics_external_launcher_template *launcher,
-   uint64_t program_va, uint64_t root_va, uint64_t setup_va, void *output,
-   size_t capacity, size_t *written)
-{
-   if (!agx_chip_native_hal200(chip) || !launcher || !output || !written ||
-       launcher->length > sizeof(launcher->bytes) ||
-       launcher->length > capacity ||
-       launcher->branch_offset + AGX_IOTO_PRESHADER_BRANCH_SIZE !=
-          launcher->length ||
-       program_va == 0 || program_va >= (UINT64_C(1) << 48) ||
-       (program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
-       setup_va == 0 || setup_va >= (UINT64_C(1) << 48) ||
-       (setup_va & 1) != 0)
-      return false;
-
-   /* The command-pool heap's ordinary G17P address class packs as one full
-    * low-dword LDIMM followed by one compact high-dword LDIMM.  Deposit those
-    * exact fields directly instead of running two generic packers per draw.
-    * Any uncommon address class keeps the already-qualified inline fallback. */
-   const uint32_t root_low = (uint32_t)root_va;
-   const uint32_t root_high = (uint32_t)(root_va >> 32);
-   if (!root_va || root_va >= (UINT64_C(1) << 48) || root_low < 128 ||
-       root_high >= 128 || launcher->root_prefix_length != 10)
-      return false;
-
-   const uint64_t branch_va = program_va + launcher->branch_offset;
-   if (branch_va < program_va)
-      return false;
-   const int64_t displacement = (int64_t)setup_va - (int64_t)branch_va;
-   if (displacement < -(INT64_C(1) << 47) ||
-       displacement >= (INT64_C(1) << 47) || (displacement & 1) != 0)
-      return false;
-
-   /* Every refusal is above, so the output can be written in place: the
-    * relocation stays transactional without a staging copy (it runs once
-    * per draw). */
-   uint8_t *staged = output;
-   memcpy(staged, launcher->bytes, launcher->length);
-
-   const uint16_t root_w0 =
-      UINT16_C(0x800c) | (uint16_t)((root_low & 0x7f) << 8);
-   const uint16_t root_w1 =
-      UINT16_C(0x0002) | (uint16_t)(((root_low >> 25) & 0x7f) << 9);
-   const uint16_t root_w2 = (uint16_t)(((root_low >> 7) & 0xf) << 1) |
-                            (uint16_t)(((root_low >> 11) & 3) << 10);
-   const uint16_t root_w3 = (uint16_t)((root_low >> 13) & 0xf) |
-                            (uint16_t)(((root_low >> 17) & 0xff) << 4);
-   staged[0] = root_w0;
-   staged[1] = root_w0 >> 8;
-   staged[2] = root_w1;
-   staged[3] = root_w1 >> 8;
-   staged[4] = root_w2;
-   staged[5] = root_w2 >> 8;
-   staged[6] = root_w3;
-   staged[7] = root_w3 >> 8;
-   staged[8] = 0x1c;
-   staged[9] = root_high;
-
-   /* G17P's complete signed 48-bit byte displacement is contiguous at branch
-    * bits 24..71.  The template owns the invariant opcode/LUT bytes. */
-   const uint64_t encoded_displacement =
-      (uint64_t)displacement & ((UINT64_C(1) << 48) - 1);
-   for (unsigned byte = 0; byte < 6; ++byte)
-      staged[launcher->branch_offset + 3 + byte] =
-         encoded_displacement >> (8 * byte);
-
-   *written = launcher->length;
    return true;
 }
 
@@ -506,8 +311,7 @@ graphics_program_write_unpublished(
       };
       size_t body_size = 0, copy_offset = 0;
       const bool body_generated = desc->preloaded_root
-         ? graphics_root_body_generate(desc, body, sizeof(body), &body_size,
-                                       false)
+         ? graphics_root_body_generate(desc, body, sizeof(body), &body_size)
          : agx3_ioto_uniform_program_body_generate(
               chip, &load_desc, workspace, &body_size, &copy_offset);
       if (desc->preloaded_root) {
@@ -595,17 +399,20 @@ agx3_g17p_graphics_program_template_generate(
    if (!program)
       return false;
 
+   struct agx3_g17p_graphics_program_template staged = {0};
    size_t written, relocation_count, suffix_offset;
    if (!graphics_program_write_unpublished(
-          chip, desc, program->program.bytes,
-          sizeof(program->program.bytes), &written, program->relocations,
-          ARRAY_SIZE(program->relocations), &relocation_count, &suffix_offset) ||
-       written > UINT16_MAX || relocation_count > UINT16_MAX)
+          chip, desc, staged.program.bytes, sizeof(staged.program.bytes),
+          &written, staged.relocations, ARRAY_SIZE(staged.relocations),
+          &relocation_count, &suffix_offset) ||
+       written > UINT16_MAX || relocation_count > UINT16_MAX ||
+       suffix_offset > UINT16_MAX)
       return false;
 
-   program->program.length = (uint16_t)written;
-   program->relocation_count = (uint16_t)relocation_count;
-   program->constant_suffix_offset = (uint16_t)suffix_offset;
+   staged.program.length = (uint16_t)written;
+   staged.relocation_count = (uint16_t)relocation_count;
+   staged.constant_suffix_offset = (uint16_t)suffix_offset;
+   *program = staged;
    return true;
 }
 
@@ -615,7 +422,7 @@ agx3_g17p_vertex_inline_imm_program_generate(
    const uint16_t *uniform_halfs, const uint32_t *initial_values,
    unsigned dword_count, struct agx3_inline_imm_program *program)
 {
-   if (!agx_chip_native_hal200(chip) || !desc || !uniform_halfs || !program ||
+   if (!agx_chip_native_agx3(chip) || !desc || !uniform_halfs || !program ||
        dword_count == 0 || dword_count > AGX3_INLINE_IMM_MAX_DWORDS ||
        desc->fragment || desc->writes_sample_mask || desc->colour_classes ||
        desc->preloaded_root || desc->constant_program.code_size ||
@@ -694,6 +501,9 @@ graphics_range_components(
    const struct agx3_ioto_uniform_range *ranges, size_t count,
    unsigned parent[AGX3_G17P_GRAPHICS_MAX_RANGES])
 {
+   if (count > AGX3_G17P_GRAPHICS_MAX_RANGES || (count && !ranges))
+      return false;
+
    uint64_t ends[AGX3_G17P_GRAPHICS_MAX_RANGES];
    unsigned order[AGX3_G17P_GRAPHICS_MAX_RANGES];
    for (unsigned i = 0; i < count; ++i) {
@@ -734,9 +544,11 @@ graphics_program_shape_equal(
 {
    if (!a || !b || a->preshader || b->preshader ||
        a->uniform_range_count != b->uniform_range_count ||
+       a->uniform_range_count > AGX3_G17P_GRAPHICS_MAX_RANGES ||
        a->shader_va != b->shader_va ||
        a->shader_binary_size != b->shader_binary_size ||
        a->scratch_size != b->scratch_size || a->nr_gprs != b->nr_gprs ||
+       a->threadgroup_memory_size_B != b->threadgroup_memory_size_B ||
        a->compiler_d_valid != b->compiler_d_valid ||
        a->compiler_d != b->compiler_d || a->fragment != b->fragment ||
        a->preloaded_root != b->preloaded_root ||
@@ -762,6 +574,8 @@ graphics_program_shape_equal(
 
    if (!a->uniform_range_count)
       return true;
+   if (!a->uniform_ranges || !b->uniform_ranges)
+      return false;
 
    /* Common case: every range translates by the exact same non-wrapping delta
     * (e.g. a batch pool moving forward between draws). Translation preserves
@@ -1129,6 +943,7 @@ g18g_graphics_program_generate(
    struct agx_ioto_inflight_load loads[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    struct agx_ioto_inflight_load sort[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    struct agx_ioto_load_cache_entry cache[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
+   struct agx_ioto_load_relocation relocations[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    size_t relocation_count = 0;
    const struct agx3_ioto_uniform_program_desc load_desc = {
       .program_va = desc->program_va,
@@ -1141,8 +956,8 @@ g18g_graphics_program_generate(
       .loads = loads, .load_capacity = ARRAY_SIZE(loads),
       .sort = sort, .sort_capacity = ARRAY_SIZE(sort),
       .cache = cache, .cache_capacity = ARRAY_SIZE(cache),
-      .relocations = template ? template->relocations : NULL,
-      .relocation_capacity = template ? ARRAY_SIZE(template->relocations) : 0,
+      .relocations = template ? relocations : NULL,
+      .relocation_capacity = template ? ARRAY_SIZE(relocations) : 0,
       .relocation_count = &relocation_count,
    };
    size_t body_size, copy_offset, written;
@@ -1160,135 +975,34 @@ g18g_graphics_program_generate(
        * starts (agx_ioto_g17g_resource_program_compose_classes()): move the
        * address materializations after it past the prefix. */
       size_t suffix;
-      if (!agx_ioto_program_copy_suffix_offset(chip, body, body_size, &suffix))
+      if (relocation_count > ARRAY_SIZE(template->relocations) ||
+          relocation_count > UINT16_MAX ||
+          written < AGX_IOTO_PROGRAM_TERMINATE_SIZE ||
+          !agx_ioto_program_copy_suffix_offset(chip, body, body_size, &suffix))
          return false;
       const size_t prefix = AGX_IOTO_STATE_TAIL_TYPE0_SIZE +
                             AGX_IOTO_G17S_MINIMAL_PROFILE_LOADER_SIZE;
       for (size_t i = 0; i < relocation_count; ++i) {
-         struct agx_ioto_load_relocation *r = &template->relocations[i];
-         if (r->offset >= suffix)
+         struct agx_ioto_load_relocation *r = &relocations[i];
+         if (r->offset >= suffix) {
+            if (r->offset > SIZE_MAX - prefix)
+               return false;
             r->offset += prefix;
-         else if (r->offset + r->low_length + r->high_length > suffix)
+         } else if (r->low_length > suffix ||
+                    r->high_length > suffix - r->low_length ||
+                    r->offset > suffix - r->low_length - r->high_length) {
             return false;
+         }
       }
-      template->relocation_count = relocation_count;
-      template->constant_suffix_offset = written - AGX_IOTO_PROGRAM_TERMINATE_SIZE;
+      if (relocation_count)
+         memcpy(template->relocations, relocations,
+                relocation_count * sizeof(relocations[0]));
+      template->relocation_count = (uint16_t)relocation_count;
+      template->constant_suffix_offset =
+         (uint16_t)(written - AGX_IOTO_PROGRAM_TERMINATE_SIZE);
    }
    staged.length = written;
    *program = staged;
-   return true;
-}
-
-static bool
-graphics_measure_cprog_body(const struct agx3_g17p_graphics_program_desc *desc,
-                             size_t *size)
-{
-   /* The range-only worst case assumes a fresh address pair and round for
-    * every chunk. With up to 512 input halves that loose bound can exceed
-    * capacity even though the real batched body fits. Measure the native
-    * schedule when building this persistent setup, as for root loaders. */
-   uint8_t body[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
-   struct agx_ioto_inflight_load loads[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
-   struct agx_ioto_inflight_load sort[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
-   struct agx_ioto_load_cache_entry cache[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
-   const struct agx3_ioto_uniform_program_desc load_desc = {
-      .ranges = desc->uniform_ranges, .range_count = desc->uniform_range_count,
-      .cprog_inputs = desc->cprog_inputs,
-   };
-   const struct agx3_ioto_uniform_program_workspace workspace = {
-      .body = body, .body_capacity = sizeof(body),
-      .loads = loads, .load_capacity = ARRAY_SIZE(loads),
-      .sort = sort, .sort_capacity = ARRAY_SIZE(sort),
-      .cache = cache, .cache_capacity = ARRAY_SIZE(cache),
-   };
-   size_t copies;
-   return agx3_ioto_uniform_program_body_generate(
-      AGX_CHIP_G17P, &load_desc, workspace, size, &copies);
-}
-
-bool
-agx3_g17p_graphics_program_desc_bound(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   size_t *size)
-{
-   size_t base, input_body, chunks;
-   if (!desc || !size || !agx_chip_native_hal200(chip) ||
-       desc->uniform_range_count > AGX3_G17P_GRAPHICS_MAX_RANGES ||
-       (desc->uniform_range_count && !desc->uniform_ranges) ||
-       (desc->constant_program.code_size & 1) ||
-       !graphics_input_body_bound(desc, &input_body, &chunks) ||
-       chunks > AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS)
-      return false;
-
-   if (desc->preloaded_root) {
-      /* A root range includes a dependent pointer load absent from the
-       * direct-address bound. Measure the shared encoder's exact schedule
-       * when constructing this persistent program, not per recorded draw. */
-      uint8_t body[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
-      if (!graphics_root_body_generate(desc, body, sizeof(body), &base, false) ||
-          base > AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE -
-                    AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE)
-         return false;
-      base += AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE;
-   } else {
-      if (desc->cprog_inputs && desc->cprog_inputs->count &&
-          input_body > AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE -
-                          AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE &&
-          !graphics_measure_cprog_body(desc, &input_body))
-         return false;
-      if (input_body > AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE -
-                          AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE)
-         return false;
-      base = input_body + AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE;
-   }
-
-   const struct agx_ioto_constant_program *cp = &desc->constant_program;
-   size_t suffix = AGX_IOTO_PRESHADER_ABSENT_SIZE;
-   if (cp->code_size) {
-      if (cp->force_external ||
-          cp->code_size > AGX_IOTO_PRESHADER_INLINE_LIMIT) {
-         suffix = AGX_IOTO_PRESHADER_BRANCH_SIZE +
-                  (cp->request_prelude && !cp->suppress_prelude
-                      ? AGX_IOTO_PRESHADER_PRELUDE_SIZE : 0);
-      } else {
-         if (!cp->code)
-            return false;
-         suffix = MAX2(cp->code_size, AGX_IOTO_PRESHADER_ABSENT_SIZE);
-      }
-   }
-
-   base -= AGX_IOTO_PRESHADER_ABSENT_SIZE;
-   if (suffix > AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE - base)
-      return false;
-   *size = base + suffix;
-   return true;
-}
-
-bool
-agx3_g17p_graphics_root_prefix_generate(
-   enum agx_chip chip, uint64_t root_va,
-   struct agx3_g17p_graphics_root_prefix *prefix)
-{
-   if (!prefix || !agx_chip_native_hal200(chip) || !root_va)
-      return false;
-
-   struct agx3_g17p_graphics_root_prefix staged = {0};
-   uint8_t low[AGX_IOTO_LOAD_LDIMM_MAX_SIZE];
-   uint8_t high[AGX_IOTO_LOAD_LDIMM_MAX_SIZE];
-   uint8_t low_length, high_length;
-   if (!agx_ioto_load_pack_ldimm(
-          chip, AGX3_G17P_GRAPHICS_ROOT_BASE_HALF, (uint32_t)root_va,
-          low, &low_length) ||
-       !agx_ioto_load_pack_ldimm(
-          chip, AGX3_G17P_GRAPHICS_ROOT_BASE_HALF + 2,
-          (uint32_t)(root_va >> 32), high, &high_length) ||
-       (size_t)low_length + high_length > sizeof(staged.bytes))
-      return false;
-
-   memcpy(staged.bytes, low, low_length);
-   memcpy(staged.bytes + low_length, high, high_length);
-   staged.length = low_length + high_length;
-   *prefix = staged;
    return true;
 }
 
@@ -1368,7 +1082,7 @@ agx3_g17p_fragment_blend_constant_base(enum agx_chip chip,
                                         unsigned occupied_halfs,
                                         uint16_t *base)
 {
-   if (!agx_chip_native_or_m5(chip) || !base)
+   if (!agx_chip_native_or_m5(chip) || !base || occupied_halfs > 512 - 8)
       return false;
 
    const unsigned start = ALIGN_POT(MAX2(occupied_halfs, 8), 2);

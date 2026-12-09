@@ -1,6 +1,7 @@
 #ifndef NOUVEAU_WINSYS_H
 #define NOUVEAU_WINSYS_H
 
+#include <errno.h>
 #include <stdint.h>
 #include <inttypes.h>
 
@@ -10,6 +11,16 @@
 #include "drm-uapi/drm.h"
 #include "nouveau.h"
 #include "nouveau_screen.h"
+
+struct nouveau_context;
+
+void nouveau_context_mark_device_lost(struct nouveau_context *nv);
+
+static inline bool
+nouveau_screen_is_device_lost(struct nouveau_screen *screen)
+{
+   return screen && screen->device && p_atomic_read(&screen->device->device_lost);
+}
 
 #ifndef NV04_PFIFO_MAX_PACKET_LEN
 #define NV04_PFIFO_MAX_PACKET_LEN 2047
@@ -29,9 +40,11 @@ PUSH_SPACE_EX(struct nouveau_pushbuf *push, uint32_t size, uint32_t relocs, uint
 {
    struct nouveau_pushbuf_priv *ppush = push->user_priv;
    simple_mtx_lock(&ppush->screen->fence.lock);
-   bool res = nouveau_pushbuf_space(push, size, relocs, pushes) == 0;
+   int ret = nouveau_pushbuf_space(push, size, relocs, pushes);
    simple_mtx_unlock(&ppush->screen->fence.lock);
-   return res;
+   if (unlikely(ret == -ENODEV || nouveau_screen_is_device_lost(ppush->screen)))
+      nouveau_context_mark_device_lost(ppush->context);
+   return ret == 0;
 }
 
 static inline bool
@@ -94,9 +107,10 @@ PUSH_KICK(struct nouveau_pushbuf *push)
 {
    struct nouveau_pushbuf_priv *ppush = push->user_priv;
    simple_mtx_lock(&ppush->screen->fence.lock);
-   int ASSERTED ret = nouveau_pushbuf_kick(push);
-   assert(!ret);
+   int ret = nouveau_pushbuf_kick(push);
    simple_mtx_unlock(&ppush->screen->fence.lock);
+   if (unlikely(ret == -ENODEV || nouveau_screen_is_device_lost(ppush->screen)))
+      nouveau_context_mark_device_lost(ppush->context);
 }
 
 static inline int

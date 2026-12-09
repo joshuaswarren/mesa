@@ -40,8 +40,8 @@ static struct hk_physical_device *pdev;
 
 /* The budget and the queue choice read nothing of the chip. */
 static const enum agx_chip chips[] = {
-   AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15S, AGX_CHIP_G16G,
-   AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C,
+   AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+   AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17C,
 };
 
 static void
@@ -378,6 +378,57 @@ test_serialization(void)
    mtx_destroy(&lock);
 }
 
+static void
+test_priority(void)
+{
+   const enum agx_chip chip = dev->dev.chip;
+   const bool quantizes = agx_chip_native_or_m5(chip);
+   const float rel[] = { 0.0f, 0.49f, 0.5f, 1.0f };
+   const VkDeviceQueueCreateInfo rel_info = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueCount = ARRAY_SIZE(rel),
+      .pQueuePriorities = rel,
+   };
+   CHECK(hk_queue_resolve_drm_priority(chip, &rel_info, 0) ==
+         (quantizes ? DRM_ASAHI_PRIORITY_LOW : DRM_ASAHI_PRIORITY_MEDIUM));
+   CHECK(hk_queue_resolve_drm_priority(chip, &rel_info, 1) ==
+         (quantizes ? DRM_ASAHI_PRIORITY_LOW : DRM_ASAHI_PRIORITY_MEDIUM));
+   CHECK(hk_queue_resolve_drm_priority(chip, &rel_info, 2) ==
+         DRM_ASAHI_PRIORITY_MEDIUM);
+   CHECK(hk_queue_resolve_drm_priority(chip, &rel_info, 3) ==
+         DRM_ASAHI_PRIORITY_MEDIUM);
+
+   /* Explicit global priority always takes precedence over relative priority,
+    * including kick queues where pQueuePriorities is NULL and index is huge. */
+   const struct {
+      VkQueueGlobalPriorityKHR vk;
+      enum drm_asahi_priority drm;
+      uint32_t idx;
+      const float *prios;
+   } cases[] = {
+      { VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR, DRM_ASAHI_PRIORITY_MEDIUM, 0, rel },
+      { VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR, DRM_ASAHI_PRIORITY_LOW, 3, rel },
+      { VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR, DRM_ASAHI_PRIORITY_HIGH, 0, rel },
+      { VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR, DRM_ASAHI_PRIORITY_REALTIME, 3, rel },
+      { VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR, DRM_ASAHI_PRIORITY_LOW, UINT32_MAX - 1, NULL },
+      { VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR, DRM_ASAHI_PRIORITY_MEDIUM, UINT32_MAX - 1, NULL },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const VkDeviceQueueGlobalPriorityCreateInfoKHR gp = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+         .globalPriority = cases[i].vk,
+      };
+      const VkDeviceQueueCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .pNext = &gp,
+         .queueCount = cases[i].prios ? ARRAY_SIZE(rel) : UINT32_MAX,
+         .pQueuePriorities = cases[i].prios,
+      };
+      CHECK(hk_queue_resolve_drm_priority(chip, &info, cases[i].idx) ==
+            cases[i].drm);
+   }
+}
+
 int
 main(void)
 {
@@ -393,6 +444,7 @@ main(void)
 
    for (unsigned i = 0; i < ARRAY_SIZE(chips); i++) {
       dev->dev.chip = chips[i];
+      test_priority();
       test_budget();
       test_spread();
       test_isolation();

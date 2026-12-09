@@ -291,35 +291,45 @@ mark_g18_sample_mask_tests(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
        intr->src[1].ssa->bit_size != 16)
       return false;
 
-   nir_alu_instr *target = nir_src_as_alu(intr->src[0]);
-   nir_alu_instr *live = nir_src_as_alu(intr->src[1]);
+   nir_scalar target = nir_get_scalar(intr->src[0].ssa, 0);
+   nir_scalar live = nir_get_scalar(intr->src[1].ssa, 0);
    bool subset = false;
-   if (target && target->op == nir_op_iand) {
-      unsigned constant = nir_src_is_const(target->src[0].src) ? 0 : 1;
-      if (!nir_src_is_const(target->src[constant].src))
+   if (nir_scalar_is_alu(target) && nir_scalar_alu_op(target) == nir_op_iand) {
+      nir_scalar s0 = nir_scalar_chase_alu_src(target, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(target, 1);
+      nir_scalar mask_c, rest;
+      if (nir_scalar_is_const(s0)) {
+         mask_c = s0;
+         rest = s1;
+      } else if (nir_scalar_is_const(s1)) {
+         mask_c = s1;
+         rest = s0;
+      } else {
          return false;
-      unsigned bits = nir_src_as_uint(target->src[constant].src);
+      }
+      unsigned bits = nir_scalar_as_uint(mask_c);
       if (!bits || (bits & ~ALL_SAMPLES))
          return false;
-      target = nir_src_as_alu(target->src[constant ^ 1].src);
+      target = rest;
       subset = true;
    }
-   if (!target || target->op != nir_op_ior || !live ||
-       live->op != nir_op_ixor)
+   if (!nir_scalar_is_alu(target) || nir_scalar_alu_op(target) != nir_op_ior ||
+       !nir_scalar_is_alu(live) || nir_scalar_alu_op(live) != nir_op_ixor)
       return false;
 
    for (unsigned t = 0; t < 2; ++t) {
-      nir_intrinsic_instr *testing =
-         nir_src_as_intrinsic(target->src[t].src);
+      nir_scalar ts = nir_scalar_chase_alu_src(target, t);
+      nir_intrinsic_instr *testing = nir_def_as_intrinsic_or_null(ts.def);
       if (!testing || testing->intrinsic !=
                          nir_intrinsic_load_shader_part_tests_zs_agx)
          continue;
 
-      nir_src killed = target->src[1 - t].src;
+      nir_scalar killed = nir_scalar_chase_alu_src(target, 1 - t);
       for (unsigned k = 0; k < 2; ++k) {
-         if (!nir_srcs_equal(live->src[k].src, killed) ||
-             !nir_src_is_const(live->src[1 - k].src) ||
-             nir_src_as_uint(live->src[1 - k].src) != ALL_SAMPLES)
+         nir_scalar lk = nir_scalar_chase_alu_src(live, k);
+         nir_scalar lc = nir_scalar_chase_alu_src(live, 1 - k);
+         if (!nir_scalar_equal(lk, killed) || !nir_scalar_is_const(lc) ||
+             nir_scalar_as_uint(lc) != ALL_SAMPLES)
             continue;
 
          nir_intrinsic_set_flags(intr, subset ? AGX_SAMPLE_MASK_SUBSET_FULL_OR_KILL
@@ -591,12 +601,16 @@ demoted_lanes_reach_sensitive_work(nir_shader *shader)
                   nir_def *cond = NULL;
                   bool negated = false;
                   if (sel && sel->op == nir_op_bcsel &&
+                      sel->src[0].src.ssa->num_components == 1 &&
                       sel->src[0].swizzle[0] == 0) {
-                     if (nir_src_is_const(sel->src[2].src) &&
-                         nir_src_as_uint(sel->src[2].src) == 0) {
+                     nir_scalar root = nir_get_scalar(&sel->def, 0);
+                     nir_scalar s1 = nir_scalar_chase_alu_src(root, 1);
+                     nir_scalar s2 = nir_scalar_chase_alu_src(root, 2);
+                     if (nir_scalar_is_const(s2) &&
+                         nir_scalar_as_uint(s2) == 0) {
                         cond = sel->src[0].src.ssa;
-                     } else if (nir_src_is_const(sel->src[1].src) &&
-                                nir_src_as_uint(sel->src[1].src) == 0) {
+                     } else if (nir_scalar_is_const(s1) &&
+                                nir_scalar_as_uint(s1) == 0) {
                         cond = sel->src[0].src.ssa;
                         negated = true;
                      }
@@ -1070,16 +1084,14 @@ kill_alpha_coverage_at_update(nir_function_impl *impl, nir_def *slot,
 }
 
 /*
- * Native G16G variant. A MOVMSK coverage update takes the killed lanes out of
- * the quad: derivatives and quad operations after a demote then read stale
- * neighbours and helperInvocationEXT() lanes stop contributing
+ * Native AGX3 deferred demote lowering. A kill-only MOVMSK coverage update
+ * removes killed lanes from helper-state / quadgroup / subgroup operations
  * (dEQP-VK.glsl.demote.*_deriv, draw.renderpass.shader_invocation.helper_*).
  * Demote only needs the fragment's coverage gone by the time its colour is
  * stored, so accumulate every demote into one killed mask and issue a single
- * coverage update at the end of the shader. With early tests the tests still
- * run at the start; otherwise the final update also runs the tests, which is
- * the fused form run_tests_after_last_discard() builds for an unconditional
- * last discard.
+ * testing coverage update. With early tests the tests still run at the start;
+ * otherwise the single testing update also runs the tests, which is the fused
+ * form run_tests_after_last_discard() builds for an unconditional last discard.
  */
 static bool
 lower_sample_mask_deferred(nir_shader *shader, bool uniform_tests,
@@ -1149,11 +1161,13 @@ lower_sample_mask_deferred(nir_shader *shader, bool uniform_tests,
 
    /* The update ends a SIMD group once its lanes are killed or have failed
     * the tests the update runs, and until it runs a discarding shader has no
-    * early tests at all, however rarely it discards. On G17P the lanes it
-    * kills keep feeding their quad's derivatives while the quad lives. It
-    * would drop the side effects of fragments that fail the tests, though,
-    * and change the lanes that helper state and subgroup operations see.
-    * Depth-writing and forced-early shaders stay on the update at the end. */
+    * early tests at all, however rarely it discards. Across native AGX3B
+    * (G15/G16/G17P) and M5 (AGX3C), the single testing update keeps killed
+    * lanes feeding their quad's derivatives while the quad lives. It would
+    * drop the side effects of fragments that fail the tests, though, and
+    * change the lanes that helper state, quadgroup, and subgroup operations
+    * see (guarded by lane_state_instr()). Depth-writing and forced-early
+    * shaders stay on the update at the end. */
    early_update &= !early && !writes_zs && !shader->info.writes_memory &&
                    !shader->info.fs.uses_sample_shading &&
                    !cf_list_has(&impl->body, lane_state_instr) &&
@@ -1255,8 +1269,8 @@ agx_nir_lower_sample_mask_deferred(nir_shader *shader)
    return lower_sample_mask_deferred(shader, false, false, NULL, false, false);
 }
 
-/* G17P: the final coverage update right after the last demote on each path.
- * With a2c_in_main the shader's last demote is alpha-to-coverage's, and
+/* Native AGX3: the final coverage update right after the last demote on each
+ * path. With a2c_in_main the shader's last demote is alpha-to-coverage's, and
  * *a2c_in_main returns whether it stayed in the shader. */
 bool
 agx_nir_lower_sample_mask_deferred_g17p(nir_shader *shader, bool *a2c_in_main)
@@ -1343,13 +1357,12 @@ agx_nir_coalesce_sample_mask_updates(nir_shader *shader, unsigned nr_samples)
          unsigned constant = nir_src_is_const(mask->src[0].src) ? 0 : 1;
          if (!nir_src_is_const(mask->src[constant].src))
             return false;
-         unsigned bits = nir_src_as_uint(mask->src[constant].src);
          nir_def *base = mask->src[constant ^ 1].src.ssa;
          if (base->num_components != 1 ||
-             mask->src[constant].src.ssa->num_components != 1 ||
-             mask->src[constant ^ 1].swizzle[0] != 0 ||
-             mask->src[constant].swizzle[0] != 0)
+             mask->src[constant ^ 1].swizzle[0] != 0)
             return false;
+         unsigned bits = nir_src_comp_as_uint(mask->src[constant].src,
+                                              mask->src[constant].swizzle[0]);
          if (!bits || (bits & ~all) || (covered & bits) ||
              (target && target != base) ||
              (live && live != intr->src[1].ssa) ||
@@ -1399,12 +1412,11 @@ agx_nir_coalesce_sample_mask_updates(nir_shader *shader, unsigned nr_samples)
             return false;
          unsigned constant = nir_src_is_const(mask->src[0].src) ? 0 : 1;
          if (!nir_src_is_const(mask->src[constant].src) ||
-             mask->src[constant].src.ssa->num_components != 1 ||
              mask->src[constant ^ 1].src.ssa->num_components != 1 ||
-             mask->src[constant].swizzle[0] != 0 ||
              mask->src[constant ^ 1].swizzle[0] != 0)
             return false;
-         unsigned killed = nir_src_as_uint(mask->src[constant].src);
+         unsigned killed = nir_src_comp_as_uint(mask->src[constant].src,
+                                                mask->src[constant].swizzle[0]);
          if (killed & moved_samples)
             return false;
       } else if (intr->intrinsic != nir_intrinsic_export_agx &&

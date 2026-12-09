@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "asahi/lib/agx_chip.h"
 #include "hk_private.h"
 #include "vk_query_pool.h"
 
@@ -34,6 +35,7 @@ struct hk_query_pool {
    uint8_t avail_shift;
 
    unsigned oq_queries;
+   bool oq_any_allocated;
 
    /* Occlusion queries: the queue and timeline point of the latest
     * submission that ended each query, point 0 if none since the last host
@@ -48,6 +50,28 @@ struct hk_cmd_buffer;
 struct hk_cs;
 struct hk_device;
 struct hk_queue;
+struct util_dynarray;
+
+/* Whether vkCmdResetQueryPool batches consecutive resets into one trailing
+ * CDM cache flush (emit_zero_queries_g17p() + hk_flush_query_resets()). */
+static inline bool
+hk_query_reset_batch_supported(enum agx_chip chip)
+{
+   return agx_chip_native_or_m5(chip);
+}
+
+/* Whether multiview set_available query zeroing publishes availability through
+ * 32-bit hk_g17p_meta_fill_addr(). Restricted to HAL200/G15 native AGX3 with
+ * 32-bit availability slots (avail_shift == 0): 64-bit stamped availability
+ * slots (avail_shift == 1) and M5 publish inline through
+ * libagx_reset_query_struct() so the upper 32 bits remain zero (value 1, never
+ * 0x0000000100000001 which hk_GetQueryPoolResults() treats as a kernel
+ * retirement timestamp). */
+static inline bool
+hk_query_reset_publish_meta_fill(enum agx_chip chip, uint8_t avail_shift)
+{
+   return avail_shift == 0 && agx_chip_native_agx3(chip);
+}
 
 struct hk_oq_end {
    struct hk_query_pool *pool;
@@ -57,6 +81,13 @@ struct hk_oq_end {
 /* Record the queue timeline point that the submission of cmd signals. */
 void hk_query_note_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
                           uint64_t point);
+/* Forget it again when the kernel refused that submission. */
+void hk_query_forget_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
+                            uint64_t point);
+
+void hk_finish_dispatched_imm_writes(struct hk_cmd_buffer *cmd,
+                                     struct hk_cs *cs, struct hk_cs *dst,
+                                     struct util_dynarray *writes);
 
 void hk_query_stamps_init(struct hk_device *dev);
 void hk_query_stamps_finish(struct hk_device *dev);

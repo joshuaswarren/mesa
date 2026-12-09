@@ -1220,8 +1220,9 @@ st_create_fp_variant(struct st_context *st,
 
    bool need_lower_tex_src_plane = false;
 
-   if (unlikely(key->external.lower_nv12 || key->external.lower_nv21 ||
-                  key->external.lower_iyuv ||
+   if (unlikely(key->external.lower_semi_planar ||
+                  key->external.lower_semi_planar_vu ||
+                  key->external.lower_planar ||
                   key->external.lower_xy_uxvx || key->external.lower_yx_xuxv ||
                   key->external.lower_yx_xvxu || key->external.lower_xy_vxux ||
                   key->external.lower_ayuv || key->external.lower_xyuv ||
@@ -1233,9 +1234,9 @@ st_create_fp_variant(struct st_context *st,
                               fp->shader_program, fp);
 
       nir_lower_tex_options options = {0};
-      options.lower_y_uv_external = key->external.lower_nv12;
-      options.lower_y_vu_external = key->external.lower_nv21;
-      options.lower_y_u_v_external = key->external.lower_iyuv;
+      options.lower_y_uv_external = key->external.lower_semi_planar;
+      options.lower_y_vu_external = key->external.lower_semi_planar_vu;
+      options.lower_y_u_v_external = key->external.lower_planar;
       options.lower_xy_uxvx_external = key->external.lower_xy_uxvx;
       options.lower_xy_vxux_external = key->external.lower_xy_vxux;
       options.lower_yx_xuxv_external = key->external.lower_yx_xuxv;
@@ -1248,6 +1249,7 @@ st_create_fp_variant(struct st_context *st,
       options.lower_y41x_external = key->external.lower_y41x;
       options.lower_sx10_external = key->external.lower_sx10;
       options.lower_sx12_external = key->external.lower_sx12;
+      options.yuv_msb_aligned_external = key->external.yuv_msb_aligned;
       options.bt709_external = key->external.bt709;
       options.bt2020_external = key->external.bt2020;
       options.yuv_full_range_external = key->external.yuv_full_range;
@@ -1264,10 +1266,11 @@ st_create_fp_variant(struct st_context *st,
    if (unlikely(need_lower_tex_src_plane)) {
       NIR_PASS(_, state.ir.nir, st_nir_lower_tex_src_plane,
                   ~fp->SamplersUsed,
-                  key->external.lower_nv12 | key->external.lower_nv21 |
+                  key->external.lower_semi_planar |
+                     key->external.lower_semi_planar_vu |
                      key->external.lower_xy_uxvx | key->external.lower_xy_vxux |
                      key->external.lower_yx_xuxv | key->external.lower_yx_xvxu,
-                  key->external.lower_iyuv);
+                  key->external.lower_planar);
       finalize = true;
    }
 

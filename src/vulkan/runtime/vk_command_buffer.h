@@ -120,6 +120,10 @@ struct vk_command_buffer {
    /** Command buffer recording error state. */
    VkResult record_result;
 
+   /** Source location that set record_result, for drivers to report */
+   const char *record_result_file;
+   int record_result_line;
+
    /** Link in vk_command_pool::command_buffers if pool != NULL */
    struct list_head pool_link;
 
@@ -245,8 +249,11 @@ __vk_command_buffer_set_error(struct vk_command_buffer *command_buffer,
 {
    assert(error != VK_SUCCESS);
    error = __vk_errorf(command_buffer, error, file, line, NULL);
-   if (command_buffer->record_result == VK_SUCCESS)
+   if (command_buffer->record_result == VK_SUCCESS) {
        command_buffer->record_result = error;
+       command_buffer->record_result_file = file;
+       command_buffer->record_result_line = line;
+   }
    return error;
 }
 

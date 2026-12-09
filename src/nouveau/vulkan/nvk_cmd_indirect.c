@@ -1224,6 +1224,7 @@ nvk_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
 
    if (layout->set_stages != 0) {
       if (layout->stages & NVK_SHADER_STAGE_GRAPHICS_BITS) {
+         cmd->vk.last_graphics_pipeline = NULL;
          cmd->state.gfx.shaders_dirty |= NVK_SHADER_STAGE_GRAPHICS_BITS;
       }
    }

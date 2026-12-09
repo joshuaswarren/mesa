@@ -41,9 +41,20 @@ struct analysis_query {
    uint32_t result_index;
 };
 
+/* The defs one phi/bcsel walk (search_phi_bcsel()) has visited, by def index.
+ * A walk can cover a large part of a shader's phi webs; marking defs in a
+ * bitset kept for the whole analysis, and clearing only the marked bits,
+ * replaces a pointer set created, grown and destroyed for every walk. */
+struct phi_walk {
+   BITSET_WORD *visited;
+   unsigned size;
+   struct util_dynarray marked;
+};
+
 struct analysis_state {
    nir_shader *shader;
    void *range_ht;
+   struct phi_walk walk;
 
    struct util_dynarray query_stack;
    struct util_dynarray result_stack;
@@ -112,6 +123,8 @@ perform_analysis(struct analysis_state *state)
    uint32_t res = util_dynarray_top(&state->result_stack, uint32_t);
    util_dynarray_fini(&state->query_stack);
    util_dynarray_fini(&state->result_stack);
+   free(state->walk.visited);
+   util_dynarray_fini(&state->walk.marked);
 
    return res;
 }
@@ -1485,7 +1498,7 @@ nir_analyze_fp_class_slow(nir_fp_analysis_state *fp_state, const nir_def *def)
    struct fp_query query_alloc[64];
    uint32_t result_alloc[64];
 
-   struct analysis_state state;
+   struct analysis_state state = {0};
    state.range_ht = fp_state;
    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
@@ -1600,13 +1613,46 @@ mul_clamp(uint32_t a, uint32_t b)
       return a * b;
 }
 
+/* Mark def visited by this walk; return whether it already was. */
+static bool
+phi_walk_visit(struct phi_walk *walk, const nir_def *def)
+{
+   /* Only defs inserted in an impl, which have an index, are analyzed. */
+   assert(def->index != UINT_MAX);
+   if (def->index >= walk->size) {
+      const unsigned words = BITSET_WORDS(walk->size);
+      const unsigned size = MAX2(def->index + 1, walk->size * 2);
+      BITSET_WORD *visited =
+         realloc(walk->visited, BITSET_WORDS(size) * sizeof(BITSET_WORD));
+      if (!visited)
+         abort();
+      memset(visited + words, 0, (BITSET_WORDS(size) - words) * sizeof(BITSET_WORD));
+      walk->visited = visited;
+      walk->size = size;
+   }
+
+   if (BITSET_TEST(walk->visited, def->index))
+      return true;
+
+   BITSET_SET(walk->visited, def->index);
+   util_dynarray_append_typed(&walk->marked, unsigned, def->index);
+   return false;
+}
+
+static void
+phi_walk_reset(struct phi_walk *walk)
+{
+   util_dynarray_foreach(&walk->marked, unsigned, index)
+      BITSET_CLEAR(walk->visited, *index);
+   util_dynarray_clear(&walk->marked);
+}
+
 /* recursively gather at most "buf_size" phi/bcsel sources */
 static unsigned
-search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct set *visited)
+search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct phi_walk *visited)
 {
-   if (_mesa_set_search(visited, scalar.def))
+   if (phi_walk_visit(visited, scalar.def))
       return 0;
-   _mesa_set_add(visited, scalar.def);
 
    if (nir_def_instr_type(scalar.def) == nir_instr_type_phi) {
       nir_phi_instr *phi = nir_def_as_phi(scalar.def);
@@ -1740,12 +1786,11 @@ get_phi_query(struct analysis_state *state, struct scalar_query q, uint32_t *res
    nir_cf_node *prev = nir_cf_node_prev(&phi->instr.block->cf_node);
    if (!prev || prev->type == nir_cf_node_block) {
       /* Resolve cycles by inserting safe_value into range_ht. */
-      scalar_insert(state->range_ht, get_scalar_key(&q.head), safe_value);
+      state->insert(state->range_ht, get_scalar_key(&q.head), safe_value);
 
-      struct set *visited = _mesa_pointer_set_create(NULL);
       nir_scalar *defs = alloca(sizeof(nir_scalar) * 64);
-      unsigned def_count = search_phi_bcsel(q.scalar, defs, 64, visited);
-      _mesa_set_destroy(visited, NULL);
+      unsigned def_count = search_phi_bcsel(q.scalar, defs, 64, &state->walk);
+      phi_walk_reset(&state->walk);
 
       for (unsigned i = 0; i < def_count; i++)
          push_scalar_query(state, defs[i]);
@@ -2332,7 +2377,7 @@ nir_unsigned_upper_bound(nir_shader *shader, struct hash_table *range_ht,
    struct scalar_query query_alloc[16];
    uint32_t result_alloc[16];
 
-   struct analysis_state state;
+   struct analysis_state state = {0};
    state.shader = shader;
    state.range_ht = range_ht;
    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
@@ -2852,26 +2897,121 @@ process_num_lsb_query(struct analysis_state *state, struct analysis_query *aq, u
    }
 }
 
-unsigned
-nir_def_num_lsb_zero(struct hash_table *numlsb_ht, nir_scalar def)
+static unsigned
+num_lsb_zero(void *table, bool (*lookup)(void *table, uint32_t key, uint32_t *value),
+             void (*insert)(void *table, uint32_t key, uint32_t value), nir_scalar def)
 {
    struct scalar_query query_alloc[16];
    uint32_t result_alloc[16];
 
-   struct analysis_state state;
+   struct analysis_state state = {0};
    state.shader = NULL;
-   state.range_ht = numlsb_ht;
+   state.range_ht = table;
    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
    state.query_size = sizeof(struct scalar_query);
    state.get_key = &get_scalar_key;
-   state.lookup = &scalar_lookup,
-   state.insert = &scalar_insert,
+   state.lookup = lookup;
+   state.insert = insert;
    state.process_query = &process_num_lsb_query;
 
    push_scalar_query(&state, nir_scalar_chase_movs(def));
 
    return perform_analysis(&state);
+}
+
+unsigned
+nir_def_num_lsb_zero(struct hash_table *numlsb_ht, nir_scalar def)
+{
+   return num_lsb_zero(numlsb_ht, scalar_lookup, scalar_insert, def);
+}
+
+/* get_scalar_key() is (def index + 1) << shift | component. */
+#define NUM_LSB_KEY_SHIFT (ffs(NIR_MAX_VEC_COMPONENTS) - 1)
+
+static bool
+num_lsb_cache_slot(uint32_t key, uint32_t *slot)
+{
+   const uint32_t comp = key & BITFIELD_MASK(NUM_LSB_KEY_SHIFT);
+   *slot = ((key >> NUM_LSB_KEY_SHIFT) - 1) * 4 + comp;
+   return comp < 4;
+}
+
+static bool
+num_lsb_cache_lookup(void *table, uint32_t key, uint32_t *value)
+{
+   nir_num_lsb_cache *cache = table;
+   uint32_t slot;
+   if (!num_lsb_cache_slot(key, &slot))
+      return cache->wide.table && scalar_lookup(&cache->wide, key, value);
+
+   if (slot >= cache->size || !BITSET_TEST(cache->valid, slot))
+      return false;
+   *value = cache->value[slot];
+   return true;
+}
+
+static void
+num_lsb_cache_insert(void *table, uint32_t key, uint32_t value)
+{
+   nir_num_lsb_cache *cache = table;
+   uint32_t slot;
+   if (!num_lsb_cache_slot(key, &slot)) {
+      if (!cache->wide.table)
+         _mesa_pointer_hash_table_init(&cache->wide, NULL);
+      scalar_insert(&cache->wide, key, value);
+      return;
+   }
+
+   if (slot >= cache->size) {
+      const uint32_t size = MAX2(slot + 1, cache->size * 2);
+      const uint32_t words = BITSET_WORDS(cache->size);
+      uint8_t *values = realloc(cache->value, size);
+      BITSET_WORD *valid =
+         realloc(cache->valid, BITSET_WORDS(size) * sizeof(BITSET_WORD));
+      if (values)
+         cache->value = values;
+      if (valid)
+         cache->valid = valid;
+      if (!values || !valid)
+         abort();
+      memset(valid + words, 0, (BITSET_WORDS(size) - words) * sizeof(BITSET_WORD));
+      cache->size = size;
+   }
+
+   /* A loop header phi's cycle-resolving value is replaced once it is done. */
+   assert(value <= UINT8_MAX);
+   cache->value[slot] = value;
+   if (!BITSET_TEST(cache->valid, slot)) {
+      BITSET_SET(cache->valid, slot);
+      util_dynarray_append_typed(&cache->set_slots, uint32_t, slot);
+   }
+}
+
+unsigned
+nir_def_num_lsb_zero_cached(nir_num_lsb_cache *cache, nir_scalar def)
+{
+   return num_lsb_zero(cache, num_lsb_cache_lookup, num_lsb_cache_insert, def);
+}
+
+void
+nir_num_lsb_cache_clear(nir_num_lsb_cache *cache)
+{
+   util_dynarray_foreach(&cache->set_slots, uint32_t, slot)
+      BITSET_CLEAR(cache->valid, *slot);
+   util_dynarray_clear(&cache->set_slots);
+   if (cache->wide.table && cache->wide.entries)
+      _mesa_hash_table_clear(&cache->wide, NULL);
+}
+
+void
+nir_num_lsb_cache_fini(nir_num_lsb_cache *cache)
+{
+   free(cache->value);
+   free(cache->valid);
+   util_dynarray_fini(&cache->set_slots);
+   if (cache->wide.table)
+      _mesa_hash_table_fini(&cache->wide, NULL);
 }
 
 /* Return the following:

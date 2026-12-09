@@ -19,6 +19,22 @@ hk_g17p_build_mip_axis(uint32_t src_extent, uint32_t dst_extent,
    return agx_build_mip_axis(src_extent, dst_extent, entries);
 }
 
+unsigned
+hk_copy_image_width_variant(uint32_t block_B,
+                            uint64_t src, uint32_t src_pitch_B,
+                            uint64_t dst, uint32_t dst_pitch_B)
+{
+   if (block_B == 0 || block_B > 16 || !util_is_power_of_two_nonzero(block_B))
+      return 0;
+
+   /* The element X and tiled offsets are multiples of block_B. For linear
+    * copies, the row pitches must preserve alignment at every Y as well. */
+   if ((src | dst | src_pitch_B | dst_pitch_B) & (block_B - 1))
+      return 0;
+
+   return util_logbase2(block_B) + 1;
+}
+
 bool
 hk_g17p_tile_address_config_init(
    uint32_t stride_el, uint32_t tile_width_el, uint32_t tile_height_el,
@@ -87,6 +103,10 @@ hk_g17p_image_copy_element_plan(
        !src_block_w || !src_block_h || !dst_block_w || !dst_block_h ||
        region->srcOffset.x < 0 || region->srcOffset.y < 0 ||
        region->dstOffset.x < 0 || region->dstOffset.y < 0 ||
+       ((uint32_t)region->srcOffset.x % src_block_w) ||
+       ((uint32_t)region->srcOffset.y % src_block_h) ||
+       ((uint32_t)region->dstOffset.x % dst_block_w) ||
+       ((uint32_t)region->dstOffset.y % dst_block_h) ||
        !region->extent.width || !region->extent.height)
       return false;
 
@@ -96,8 +116,11 @@ hk_g17p_image_copy_element_plan(
       .src_y_el = (uint32_t)region->srcOffset.y / src_block_h,
       .dst_x_el = (uint32_t)region->dstOffset.x / dst_block_w,
       .dst_y_el = (uint32_t)region->dstOffset.y / dst_block_h,
-      .width_el = DIV_ROUND_UP(region->extent.width, src_block_w),
-      .height_el = DIV_ROUND_UP(region->extent.height, src_block_h),
+      .width_el = (uint32_t)(((uint64_t)region->extent.width + src_block_w - 1) /
+                             src_block_w),
+      .height_el =
+         (uint32_t)(((uint64_t)region->extent.height + src_block_h - 1) /
+                    src_block_h),
    };
    return true;
 }
@@ -413,8 +436,12 @@ hk_g17p_uncompressed_buffer_to_image_copy_plan(
    const uint32_t block_h = vk_format_get_blockheight(copy->format);
    if (!block_w || !block_h ||
        (copy->image_offset.x % block_w) || (copy->image_offset.y % block_h) ||
-       (copy->buffer_row_length && copy->buffer_row_length % block_w) ||
-       (copy->buffer_image_height && copy->buffer_image_height % block_h))
+       (copy->buffer_row_length &&
+        (copy->buffer_row_length < width ||
+         copy->buffer_row_length % block_w)) ||
+       (copy->buffer_image_height &&
+        (copy->buffer_image_height < height ||
+         copy->buffer_image_height % block_h)))
       return false;
 
    const uint32_t row_px =
@@ -765,6 +792,9 @@ uint32_t
 hk_g17p_metadata_tile_index(const struct hk_g17p_metadata_grid *grid,
                             uint32_t x_tl, uint32_t y_tl)
 {
+   if (!grid || grid->interleave_bits > 16)
+      return 0;
+
    const uint32_t mask = (1u << grid->interleave_bits) - 1;
    const uint32_t major = grid->major_is_x ? x_tl : y_tl;
 
@@ -831,7 +861,8 @@ hk_g17p_linear_tiled_slice_bytes(
    if (desc->src_type == VK_IMAGE_TYPE_3D || desc->dst_type == VK_IMAGE_TYPE_3D)
       return 0;
 
-   if (desc->src_samples != desc->dst_samples || !desc->raw_block_size_B)
+   if (!desc->src_samples || desc->src_samples != desc->dst_samples ||
+       !desc->raw_block_size_B)
       return 0;
 
    if (!desc->src_tile_w_el || !desc->src_tile_h_el ||
@@ -853,15 +884,24 @@ hk_g17p_linear_tiled_slice_bytes(
        desc->dst_level >= desc->dst_levels)
       return 0;
 
-   const uint64_t tile_bytes =
-      (uint64_t)desc->src_tile_w_el * desc->src_tile_h_el *
-      desc->raw_block_size_B;
-   const uint64_t tiles_y = DIV_ROUND_UP(desc->plan.height_el, desc->src_tile_h_el);
-   const uint64_t tiles = tiles_y * desc->src_tiles_per_row;
-   if (!tile_bytes || !tiles || tiles > UINT64_MAX / tile_bytes)
+   const uint64_t min_tiles_x =
+      ((uint64_t)desc->plan.width_el + desc->src_tile_w_el - 1) /
+      desc->src_tile_w_el;
+   if (desc->src_tiles_per_row < min_tiles_x)
       return 0;
 
-   const uint64_t slice_B = tiles * tile_bytes;
+   uint64_t tile_bytes = 0;
+   if (!hk_u64_mul((uint64_t)desc->src_tile_w_el * desc->src_tile_h_el,
+                   desc->raw_block_size_B, &tile_bytes))
+      return 0;
+
+   const uint64_t tiles_y =
+      ((uint64_t)desc->plan.height_el + desc->src_tile_h_el - 1) /
+      desc->src_tile_h_el;
+   uint64_t tiles = 0, slice_B = 0;
+   if (!tile_bytes || !hk_u64_mul(tiles_y, desc->src_tiles_per_row, &tiles) ||
+       !tiles || !hk_u64_mul(tiles, tile_bytes, &slice_B))
+      return 0;
    if ((slice_B & 15) != 0)
       return 0;
 
@@ -886,7 +926,8 @@ hk_g17p_linear_tiled_slice_addrs_valid(uint64_t dst_addr, uint64_t dst_off,
                                        uint64_t src_layout_size_B,
                                        uint64_t slice_B)
 {
-   if (!slice_B || (dst_addr & 15) != 0 || (src_addr & 15) != 0)
+   if (!dst_addr || !src_addr || !slice_B || (dst_addr & 15) != 0 ||
+       (src_addr & 15) != 0)
       return false;
 
    if (dst_off > dst_layout_size_B || slice_B > dst_layout_size_B - dst_off ||
@@ -985,5 +1026,9 @@ hk_g17p_block_upload_use_vec4(uint64_t src_addr, uint32_t row_pitch_B,
    if (!hk_u64_add(last_row, row_vec4 - 1u, &last_idx))
       return false;
 
-   return last_idx <= UINT32_MAX;
+   if (last_idx > UINT32_MAX)
+      return false;
+
+   const uint64_t last_byte_off = (last_idx << 4) + 15u;
+   return src_addr <= UINT64_MAX - last_byte_off;
 }

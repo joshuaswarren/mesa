@@ -23,6 +23,13 @@
 #define AGX_PBE_LAYOUT_INTERCHANGE 3u
 
 static bool
+layout_is_strided(uint8_t layout)
+{
+   return layout == AGX_PBE_LAYOUT_LINEAR ||
+          layout == AGX_PBE_LAYOUT_INTERCHANGE;
+}
+
+static bool
 channel_is_uncompressed(uint8_t channels)
 {
    switch (channels) {
@@ -273,7 +280,7 @@ pack_layered(uint32_t generation, const struct agx_pbe_agx3_2d_fields *fields,
            (dimension == AGX_PBE_DIMENSION_2D_ARRAY ||
             (level == 0 && levels == 1))) ||
           gen10_compressed_layered)) ||
-       fields->layout == AGX_PBE_LAYOUT_LINEAR || layers < 1 ||
+       layout_is_strided(fields->layout) || layers < 1 ||
        layers > UINT16_MAX + 1u || !levels || levels > 16 ||
        level >= levels)
       return false;
@@ -446,7 +453,7 @@ agx_pbe_agx3_2d_multisample_pack(
           fields->layout == AGX_PBE_LAYOUT_GPU)) ||
        (samples != 2 && samples != 4 &&
         !(generation == AGX_PBE_AGX3_GENERATION_10 && samples == 8)) ||
-       fields->layout == AGX_PBE_LAYOUT_LINEAR ||
+       layout_is_strided(fields->layout) ||
        !agx_pbe_agx3_2d_pack(generation, fields, out))
       return false;
 
@@ -501,7 +508,7 @@ agx_pbe_agx3_2d_mip_pack(
     * fields; both surface and metadata addresses remain at level 0. */
    if ((generation != AGX_PBE_AGX3_GENERATION_9 &&
         generation != AGX_PBE_AGX3_GENERATION_10) || !levels || levels > 16 ||
-       (fields && fields->layout == AGX_PBE_LAYOUT_LINEAR &&
+       (fields && layout_is_strided(fields->layout) &&
         (level || levels != 1)) ||
        level >= levels || !agx_pbe_agx3_2d_pack(generation, fields, out))
       return false;
@@ -579,6 +586,7 @@ agx_pbe_agx3_2d_unpack(uint32_t generation, const void *bytes, size_t size,
       word0_mask | (compressed ? UINT64_C(1) << compression_bit : 0);
    if ((word0 & 0xf) != AGX_PBE_DIMENSION_2D ||
        (word0 & ~permitted_word0) || (word1 & ~word1_mask) ||
+       (compressed && !(word1 & (UINT64_C(1) << 63))) ||
        (compressed ? (word2 & ~((UINT64_C(1) << 44) - 1)) : word2) ||
        word3)
       return false;

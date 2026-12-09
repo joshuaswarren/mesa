@@ -10,6 +10,17 @@
    fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); return 1; \
 } } while (0)
 
+/* Member by member: the packer writes only the members, never the struct's
+ * trailing padding byte. */
+static bool
+core_equal(const struct agx_ppp_hal300_graphics_core *a,
+           const struct agx_ppp_hal300_graphics_core *b)
+{
+   return !memcmp(a->bytes, b->bytes, sizeof(a->bytes)) &&
+          !memcmp(a->offsets, b->offsets, sizeof(a->offsets)) &&
+          !memcmp(a->lengths, b->lengths, sizeof(a->lengths));
+}
+
 int
 main(void)
 {
@@ -62,7 +73,7 @@ main(void)
    for (unsigned pass = 4; pass < 8; ++pass) {
       f.fragment_pass = pass;
       CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
-      CHECK(memcmp(&out, &translucent, sizeof(out)) == 0);
+      CHECK(core_equal(&out, &translucent));
    }
    f.fragment_pass = 0;
    CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
@@ -83,7 +94,7 @@ main(void)
    const struct agx_ppp_hal300_graphics_core before = out;
    f.fragment_program++;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
-   CHECK(memcmp(&out, &before, sizeof(out)) == 0);
+   CHECK(core_equal(&out, &before));
    f.fragment_program = UINT64_C(1) << 48;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
    f.fragment_program = 0;
@@ -92,7 +103,7 @@ main(void)
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G17P, &f, &out));
    f.cull_mode = 4;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
-   CHECK(memcmp(&out, &before, sizeof(out)) == 0);
+   CHECK(core_equal(&out, &before));
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, NULL, &out));
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, NULL));
 
@@ -316,7 +327,7 @@ main(void)
    f.cf_binding_count = 1;
    f.fragment_varying_components = 0;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
-   CHECK(memcmp(&out, &color_before, sizeof(out)) == 0);
+   CHECK(core_equal(&out, &color_before));
 
    /* A constant fragment shader has no CF bindings even when a reusable
     * vertex shader exports float4 color. Preserve its nine UVS words and
@@ -367,7 +378,7 @@ main(void)
    f.varying_table = UINT64_C(0x10000000480);
    f.cf_binding_count = 1;
    CHECK(!agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &f, &out));
-   CHECK(memcmp(&out, &unused_before, sizeof(out)) == 0);
+   CHECK(core_equal(&out, &unused_before));
 
    /* The Varying Counts ABI counts scalar coefficients: smooth occupies
     * byte 0 and flat byte 1. Changing vector width also changes the UVS
@@ -445,7 +456,7 @@ main(void)
             CHECK(agx_ppp_hal300_graphics_core_pack(chip, &pf, &packed));
             CHECK(agx_ppp_hal300_graphics_core_patch_program(chip, &patched,
                                                              new_addrs[i]));
-            CHECK(memcmp(&packed, &patched, sizeof(packed)) == 0);
+            CHECK(core_equal(&packed, &patched));
          }
 
          const struct agx_ppp_hal300_graphics_core saved = patched;
@@ -458,8 +469,122 @@ main(void)
             AGX_CHIP_G13G, &patched, UINT64_C(0x100001b8700)));
          CHECK(!agx_ppp_hal300_graphics_core_patch_program(
             chip, NULL, UINT64_C(0x100001b8700)));
-         CHECK(memcmp(&saved, &patched, sizeof(saved)) == 0);
+         /* HAL200 chips use the same pair codec but do not carry HAL300 PPP
+          * records, so patch_program must refuse them without mutation. */
+         CHECK(!agx_ppp_hal300_graphics_core_patch_program(
+            AGX_CHIP_G15G, &patched, UINT64_C(0x100001b8700)));
+         CHECK(!agx_ppp_hal300_graphics_core_patch_program(
+            AGX_CHIP_G16G, &patched, UINT64_C(0x100001b8700)));
+         CHECK(!agx_ppp_hal300_graphics_core_patch_program(
+            AGX_CHIP_G17P, &patched, UINT64_C(0x100001b8700)));
+         CHECK(core_equal(&saved, &patched));
+
+         /* Uninitialized, truncated, out-of-bounds, or zero-program cores must
+          * be refused without reading out of bounds or mutating the buffer. */
+         struct agx_ppp_hal300_graphics_core bad = {0};
+         const struct agx_ppp_hal300_graphics_core zero = {0};
+         CHECK(!agx_ppp_hal300_graphics_core_patch_program(
+            chip, &bad, UINT64_C(0x100001b8700)));
+         CHECK(core_equal(&bad, &zero));
+
+         bad = saved;
+         bad.lengths[AGX_PPP_HAL300_PROGRAM_RECORD] =
+            AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET +
+            AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE - 1;
+         struct agx_ppp_hal300_graphics_core bad_saved = bad;
+         CHECK(!agx_ppp_hal300_graphics_core_patch_program(
+            chip, &bad, UINT64_C(0x100001b8700)));
+         CHECK(core_equal(&bad, &bad_saved));
+
+         const struct {
+            uint16_t off;
+            uint8_t len;
+         } oob_slices[] = {
+            {AGX_PPP_HAL300_GRAPHICS_BYTES -
+                (AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET +
+                 AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE) + 1,
+             AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET +
+                AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE},
+            {150, 28},
+            {AGX_PPP_HAL300_GRAPHICS_BYTES, 28},
+            {UINT16_MAX, 28},
+         };
+         for (unsigned k = 0; k < sizeof(oob_slices) / sizeof(oob_slices[0]);
+              ++k) {
+            bad = saved;
+            bad.offsets[AGX_PPP_HAL300_PROGRAM_RECORD] = oob_slices[k].off;
+            bad.lengths[AGX_PPP_HAL300_PROGRAM_RECORD] = oob_slices[k].len;
+            bad_saved = bad;
+            CHECK(!agx_ppp_hal300_graphics_core_patch_program(
+               chip, &bad, UINT64_C(0x100001b8700)));
+            CHECK(core_equal(&bad, &bad_saved));
+         }
+
+         /* A validly-sized record with a zeroed pair slot has no packed
+          * fragment program and must be refused without mutation. */
+         bad = saved;
+         memset(bad.bytes + bad.offsets[AGX_PPP_HAL300_PROGRAM_RECORD] +
+                   AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET,
+                0, AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE);
+         bad_saved = bad;
+         CHECK(!agx_ppp_hal300_graphics_core_patch_program(
+            chip, &bad, UINT64_C(0x100001b8700)));
+         CHECK(core_equal(&bad, &bad_saved));
+
+         /* Exact upper-boundary slice ending at sizeof(core->bytes) succeeds. */
+         struct agx_ppp_hal300_graphics_core edge = {0};
+         const uint16_t max_off =
+            AGX_PPP_HAL300_GRAPHICS_BYTES -
+            (AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET +
+             AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE);
+         edge.offsets[AGX_PPP_HAL300_PROGRAM_RECORD] = max_off;
+         edge.lengths[AGX_PPP_HAL300_PROGRAM_RECORD] =
+            AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET +
+            AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE;
+         memcpy(edge.bytes + max_off + AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET,
+                saved.bytes + saved.offsets[AGX_PPP_HAL300_PROGRAM_RECORD] +
+                   AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET,
+                AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE);
+         CHECK(agx_ppp_hal300_graphics_core_patch_program(
+            chip, &edge, UINT64_C(0x100001b8700)));
+         uint64_t edge_addr = 0;
+         uint32_t edge_tmpl = 0;
+         CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(
+            chip,
+            edge.bytes + max_off + AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET,
+            AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE, &edge_addr, &edge_tmpl));
+         CHECK(edge_addr == UINT64_C(0x100001b8700));
       }
+   }
+
+   /* G18G occlusion query slot must be cleared when occlusion_query_mode is 0
+    * (matching M5 visibility_query), and encoded in bits 17..31 when active. */
+   {
+      struct agx_ppp_hal300_graphics_fields oq = {
+         .fragment_program = UINT64_C(0x10000170700),
+         .occlusion_query_mode = 0,
+         .occlusion_query_index = 42,
+      };
+      struct agx_ppp_hal300_graphics_core oq_out;
+      CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &oq, &oq_out));
+      const uint8_t *r4 = oq_out.bytes + oq_out.offsets[4];
+      const uint32_t qword_off =
+         r4[24] | ((uint32_t)r4[25] << 8) | ((uint32_t)r4[26] << 16) |
+         ((uint32_t)r4[27] << 24);
+      CHECK(qword_off == 0u);
+
+      oq.occlusion_query_mode = 2;
+      oq.occlusion_query_index = 32767;
+      CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &oq, &oq_out));
+      r4 = oq_out.bytes + oq_out.offsets[4];
+      const uint32_t ctrl_on =
+         r4[4] | ((uint32_t)r4[5] << 8) | ((uint32_t)r4[6] << 16) |
+         ((uint32_t)r4[7] << 24);
+      const uint32_t qword_on =
+         r4[24] | ((uint32_t)r4[25] << 8) | ((uint32_t)r4[26] << 16) |
+         ((uint32_t)r4[27] << 24);
+      CHECK(((ctrl_on >> 14) & 3u) == 2u);
+      CHECK(qword_on == (UINT32_C(32767) << 17));
    }
 
    /* G18G carries depth_clip_disable, polygon_mode, viewport_count,

@@ -12,6 +12,8 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_serialize.h"
+#include "util/blob.h"
 #include "hk_nir_tensor_ops.h"
 #include "hk_nir_eval_test.h"
 
@@ -671,14 +673,240 @@ test_gemm_fadd_postpass(void)
    }
 }
 
+static void
+check_concat_x_unaligned_strided(void)
+{
+   nir_shader *orig = build_concat_x_orig(1, true, true, false);
+   struct hk_tensor_op_info info = {0};
+   nir_shader *p = NULL, *s = NULL;
+   HK_EVAL_CHECK(hk_nir_match_and_build_tensor_op(orig, &info, &p, &s));
+   HK_EVAL_CHECK(info.kind == HK_TENSOR_OP_CONCAT_X && p && s);
+   nir_validate_shader(p, "concat_x_primary_unaligned");
+
+   /* Primary 2D strided dim_c == 4 with odd / 2-aligned offsets (both take
+    * the scalar fallback because !is_v4 && !is_v2). */
+   check_concat_x_case(orig, p, false, 1, 2, 3, 5, 4, 42, 1, 6);
+   check_concat_x_case(orig, p, false, 1, 1, 4, 6, 4, 46, 2, 6);
+   /* Primary 2D strided dim_c == 2 with odd offsets/strides. */
+   check_concat_x_case(orig, p, false, 1, 2, 3, 5, 2, 31, 1, 5);
+
+   ralloc_free(p);
+   ralloc_free(s);
+   ralloc_free(orig);
+}
+
+static void
+check_push_base_wrap(void)
+{
+   /* Negative load_push_constant base (-4) sign-extends to uint64_t and wraps
+    * (off + 4) to 0 if not guarded before the upper-bound check. */
+   nir_shader *bad = build_concat_x_orig(1, false, false, false);
+   bool patched = false;
+   nir_foreach_function_impl(impl, bad) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_push_constant &&
+                nir_src_is_const(intr->src[0]) &&
+                nir_src_as_uint(intr->src[0]) == 20u) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_intrinsic_set_base(intr, -4);
+               nir_src_rewrite(&intr->src[0], nir_imm_int(&b, 0));
+               patched = true;
+               break;
+            }
+         }
+      }
+   }
+   HK_EVAL_CHECK(patched);
+
+   struct hk_tensor_op_info info = {0};
+   nir_shader *p = NULL, *s = NULL;
+   HK_EVAL_CHECK(!hk_nir_match_and_build_tensor_op(bad, &info, &p, &s));
+   HK_EVAL_CHECK(!p && !s);
+   ralloc_free(bad);
+}
+
+static void
+assert_gemm_fadd_fails_unchanged(nir_shader *s,
+                                 const struct hk_nir_gemm_output *info,
+                                 enum hk_compute_pair_dual_write mode)
+{
+   struct blob before, after;
+   blob_init(&before);
+   blob_init(&after);
+   nir_serialize(&before, s, false);
+
+   HK_EVAL_CHECK(!hk_nir_apply_gemm_fadd(s, info, mode));
+   nir_validate_shader(s, "gemm_fadd_failed_unchanged");
+
+   nir_serialize(&after, s, false);
+   HK_EVAL_CHECK(before.size == after.size);
+   HK_EVAL_CHECK(memcmp(before.data, after.data, before.size) == 0);
+
+   blob_finish(&before);
+   blob_finish(&after);
+}
+
+static void
+check_gemm_fadd_fail_clean(void)
+{
+   const uint16_t base_pb = 16;
+   struct hk_nir_gemm_output info = {
+      .output = { .set = 0, .binding = 3, .offset_B = 0 },
+      .push_bytes = base_pb,
+   };
+
+   /* Case 1: Block 0 has a valid output store_global, but a later block stores
+    * to a different binding. Must return false without mutating block 0 or
+    * inserting push_u64 loads. */
+   nir_shader *s = build_mock_gemm_cmat(base_pb);
+   unsigned store_idx = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
+            if (st->intrinsic != nir_intrinsic_store_global)
+               continue;
+            if (++store_idx == 2) {
+               nir_builder sb = nir_builder_at(nir_before_instr(instr));
+               const struct glsl_type *arr_t =
+                  glsl_array_type(glsl_float_type(), 0, 4);
+               nir_intrinsic_instr *ba = nir_src_as_intrinsic(st->src[1]);
+               nir_deref_instr *el = nir_src_as_deref(ba->src[0]);
+               nir_def *r_other = nir_vulkan_resource_index(
+                  &sb, 3, 32, nir_imm_int(&sb, 0),
+                  .desc_set = 0, .binding = 2,
+                  .desc_type = nir_descriptor_type_storage_buffer,
+                  .resource_type = nir_resource_type_read_write_storage_buffer);
+               nir_def *d_other = nir_load_vulkan_descriptor(
+                  &sb, 3, 32, r_other,
+                  .desc_type = nir_descriptor_type_storage_buffer);
+               nir_deref_instr *a_other = nir_build_deref_cast_with_alignment(
+                  &sb, d_other, nir_var_mem_ssbo, arr_t, 0, 4, 0);
+               nir_deref_instr *e_other =
+                  nir_build_deref_array(&sb, a_other, el->arr.index.ssa);
+               nir_def *addr_other = nir_deref_buffer_address(
+                  &sb, 1, 64, &e_other->def, .access = ACCESS_NON_READABLE);
+               nir_src_rewrite(&st->src[1], addr_other);
+            }
+         }
+      }
+   }
+   HK_EVAL_CHECK(store_idx == 2);
+   nir_validate_shader(s, "mock_gemm_mixed_binding");
+   assert_gemm_fadd_fails_unchanged(s, &info, HK_COMPUTE_PAIR_DUAL_FADD_INPLACE);
+   assert_gemm_fadd_fails_unchanged(s, &info, HK_COMPUTE_PAIR_DUAL_FADD_COPY_OUT);
+   ralloc_free(s);
+
+   /* Case 2: Shader with zero store_global instructions must fail without
+    * leaving dead load_push_constant instructions behind. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "mock_gemm_no_stores");
+   b.shader->num_uniforms = base_pb;
+   nir_validate_shader(b.shader, "mock_gemm_no_stores");
+   assert_gemm_fadd_fails_unchanged(b.shader, &info,
+                                    HK_COMPUTE_PAIR_DUAL_FADD_OUT);
+   ralloc_free(b.shader);
+}
+
+static void
+check_gemm_fadd_push_overflow(void)
+{
+   /* push_bytes = 0xfffffffc wraps ALIGN_POT(push_bytes, 8u) to 0u. */
+   nir_shader *s = build_mock_gemm_cmat(16);
+   struct hk_nir_gemm_output info = {
+      .output = { .set = 0, .binding = 3, .offset_B = 0 },
+      .push_bytes = 0xfffffffcu,
+   };
+   assert_gemm_fadd_fails_unchanged(s, &info, HK_COMPUTE_PAIR_DUAL_FADD_INPLACE);
+   ralloc_free(s);
+}
+
+static void
+check_gemm_fadd_nonzero_res_idx(void)
+{
+   /* Output store targeting descriptor array element 1 (not 0) must be
+    * rejected cleanly without mutating the shader. */
+   nir_shader *s = build_mock_gemm_cmat(16);
+   bool patched = false;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *res = nir_instr_as_intrinsic(instr);
+            if (res->intrinsic == nir_intrinsic_vulkan_resource_index &&
+                nir_intrinsic_binding(res) == 3) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_src_rewrite(&res->src[0], nir_imm_int(&b, 1));
+               patched = true;
+            }
+         }
+      }
+   }
+   HK_EVAL_CHECK(patched);
+   nir_validate_shader(s, "mock_gemm_nonzero_res_idx");
+
+   struct hk_nir_gemm_output info = {
+      .output = { .set = 0, .binding = 3, .offset_B = 0 },
+      .push_bytes = 16,
+   };
+   assert_gemm_fadd_fails_unchanged(s, &info, HK_COMPUTE_PAIR_DUAL_FADD_OUT);
+   ralloc_free(s);
+}
+
+static void
+check_gemm_fadd_null_impl(void)
+{
+   nir_shader *s = nir_shader_create(NULL, MESA_SHADER_COMPUTE, &agx_nir_options);
+   struct hk_nir_gemm_output info = {
+      .output = { .set = 0, .binding = 3, .offset_B = 0 },
+      .push_bytes = 16,
+   };
+   HK_EVAL_CHECK(!hk_nir_apply_gemm_fadd(s, &info, HK_COMPUTE_PAIR_DUAL_FADD_INPLACE));
+   ralloc_free(s);
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
    glsl_type_singleton_init_or_ref();
+   if (argc > 1) {
+      if (!strcmp(argv[1], "--check-concat-x-unaligned-strided")) {
+         check_concat_x_unaligned_strided();
+      } else if (!strcmp(argv[1], "--check-push-base-wrap")) {
+         check_push_base_wrap();
+      } else if (!strcmp(argv[1], "--check-gemm-fadd-fail-clean")) {
+         check_gemm_fadd_fail_clean();
+      } else if (!strcmp(argv[1], "--check-gemm-fadd-push-overflow")) {
+         check_gemm_fadd_push_overflow();
+      } else if (!strcmp(argv[1], "--check-gemm-fadd-nonzero-res-idx")) {
+         check_gemm_fadd_nonzero_res_idx();
+      } else if (!strcmp(argv[1], "--check-gemm-fadd-null-impl")) {
+         check_gemm_fadd_null_impl();
+      } else {
+         fprintf(stderr, "unknown option: %s\n", argv[1]);
+         return 2;
+      }
+      glsl_type_singleton_decref();
+      return 0;
+   }
+
    test_concat_x();
    test_concat_y();
    test_resample_nearest();
    test_gemm_fadd_postpass();
+   check_concat_x_unaligned_strided();
+   check_push_base_wrap();
+   check_gemm_fadd_fail_clean();
+   check_gemm_fadd_push_overflow();
+   check_gemm_fadd_nonzero_res_idx();
+   check_gemm_fadd_null_impl();
    glsl_type_singleton_decref();
    printf("PASS: hk_tensor_ops\n");
    return 0;

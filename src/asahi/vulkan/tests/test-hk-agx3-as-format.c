@@ -10,11 +10,14 @@
 #undef NDEBUG
 #include "hk_acceleration_structure.h"
 #include "hk_agx3_as_layout.h"
+#include "hk_m5_acceleration_structure.h"
 #include "hk_device.h"
 #include "hk_m5_acceleration_structure.h"
 #include "bvh/hk_build_interface.h"
 #include "bvh/vk_bvh_defines.h"
 #include <assert.h>
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -70,6 +73,108 @@ check_leaf_slots(unsigned records_first)
 }
 
 static void
+check_m5_qtb_layout(void)
+{
+   for (unsigned count = 1; count <= 8; ++count) {
+      const unsigned capacity = MIN2(count, 4);
+      const unsigned blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
+      assert(blocks == DIV_ROUND_UP(count, capacity));
+      for (unsigned lane = 0; lane < count; ++lane) {
+         assert(HK_AGX3_M5_QTB_BLOCK(lane) == lane / capacity);
+         assert(HK_AGX3_M5_QTB_LANE(lane) == lane % capacity);
+      }
+      for (unsigned block = 0; block < blocks; ++block) {
+         unsigned present = MIN2(4, count - 4 * block);
+         assert(present == MIN2(capacity, count - capacity * block));
+         assert(16 + present * 12 <= 64);
+      }
+   }
+
+   const uint32_t v[4][3] = {
+      {0xff, 0x00, 0x97}, {0x05, 0x83, 0x49},
+      {0x14, 0xff, 0x01}, {0x82, 0x00, 0x2b},
+   };
+   for (unsigned paired = 0; paired <= 1; ++paired) {
+      const uint32_t *v3 = v[paired ? 3 : 2];
+      const uint32_t words[] = {
+         HK_AGX3_M5_QTB_WORD0(v3, v[2]),
+         HK_AGX3_M5_QTB_WORD1(v[2], v[1]),
+         HK_AGX3_M5_QTB_WORD2(v[1], v[0]),
+      };
+      for (unsigned i = 0; i < 12; ++i) {
+         unsigned vertex = 3 - i / 3;
+         unsigned axis = 2 - i % 3;
+         const uint32_t *coords = vertex == 3 ? v3 : v[vertex];
+         assert(((words[i / 4] >> (8 * (i % 4))) & 0xff) == coords[axis]);
+      }
+   }
+}
+
+static void
+check_m5_root_bounds_words(void)
+{
+   /* Vary each coordinate through its full range, including the Y maximum
+    * that crosses the word boundary. Dense values exercise overlapping bits. */
+   for (unsigned axis = 0; axis < 6; ++axis) {
+      for (unsigned value = 0; value < 128; ++value) {
+         uint32_t lo[] = {0x7f, 0x11, 0x19}, hi[] = {0x6b, 0x7d, 0x4d};
+         if (axis < 3)
+            lo[axis] = value;
+         else
+            hi[axis - 3] = value;
+
+         const uint64_t old = ((uint64_t)lo[0] << 57) |
+                              ((uint64_t)lo[1] << 50) |
+                              ((uint64_t)lo[2] << 43) |
+                              ((uint64_t)hi[0] << 36) |
+                              ((uint64_t)hi[1] << 29) |
+                              ((uint64_t)hi[2] << 22);
+         const uint64_t words =
+            ((uint64_t)HK_AGX3_M5_ROOT_BOUNDS_HI(lo, hi) << 32) |
+            HK_AGX3_M5_ROOT_BOUNDS_LO(hi);
+         assert(words == old);
+      }
+   }
+}
+
+static void
+check_m5_quantization_scale(void)
+{
+   for (unsigned e = 0; e <= 254; ++e) {
+      const unsigned qtb_exp = HK_AGX3_M5_QTB_EXPONENT(e);
+      const float inv_step = uif(HK_AGX3_M5_QTB_INV_STEP_BITS(qtb_exp));
+      assert(isnormal(inv_step));
+
+      /* Include subnormal deltas, exact grid lines and the adjacent
+       * representable floats. Exercise underflow and overflow as well. */
+      const float step = uif(qtb_exp << 23);
+      const float deltas[] = {
+         0.0f, FLT_TRUE_MIN, FLT_MIN, FLT_MAX,
+         nextafterf(step, 0.0f), step, nextafterf(step, INFINITY),
+         127.0f * step, 255.0f * step,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(deltas); ++i) {
+         const float delta = deltas[i];
+         assert(fui(delta * inv_step) == fui(ldexpf(delta, 127 - (int)qtb_exp)));
+      }
+
+      if (e == 0)
+         continue;
+      const float root_step = uif(e << 23);
+      const float limit = 127.0f * root_step;
+      const float extents[] = {
+         0.0f, FLT_TRUE_MIN, nextafterf(limit, 0.0f), limit,
+         nextafterf(limit, INFINITY), FLT_MAX,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(extents); ++i) {
+         const float extent = extents[i];
+         if (isfinite(extent))
+            assert((extent > limit) == (ceilf(extent / root_step) > 127.0f));
+      }
+   }
+}
+
+static void
 check_program(const struct hk_gen1_program *a, const struct hk_gen1_program *b)
 {
    assert(a->code && b->code && a->code != b->code && strcmp(a->name, b->name));
@@ -114,6 +219,21 @@ probe_m5_as_size(VkDevice _device,
                  const struct vk_acceleration_structure_build_state *state)
 {
    m5_build_config_probe = state->config;
+   if (state->leaf_node_count == 65536 &&
+       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
+      /* A legacy 64-workgroup sort writes its seventh pass to the odd
+       * buffer. Neither key format may truncate the leaf count or shrink
+       * either scratch buffer at the 16-bit boundary. */
+      assert(!state->config.packed_u64_keys);
+      assert(state->morton_sort_dispatch_size == 64);
+      assert(state->morton_sort_passes == 7);
+      const unsigned key_size = state->config.u64_keys
+         ? sizeof(struct key64_id_pair) : sizeof(struct key32_id_pair);
+      assert(state->scratch.sort_buffer_offset[1] -
+             state->scratch.sort_buffer_offset[0] == 65536 * key_size);
+      assert(state->scratch.sort_internal_offset -
+             state->scratch.sort_buffer_offset[1] == 65536 * key_size);
+   }
    return hk_m5_get_as_size(_device, state);
 }
 
@@ -266,6 +386,69 @@ check_m5_updateable_hploc_config(void)
       assert(m5_build_config_probe.updateable == cases[i].expect_updateable);
       assert(((m5_build_config_probe.build_flags &
                VK_BUILD_FLAG_ALWAYS_ACTIVE) != 0) == cases[i].expect_updateable);
+      /* Top-level builds use packed 64-bit Morton keys up to
+       * VK_PACKED64_MAX_LEAVES (65534) and fall back to 12-byte u64 keys
+       * above that; updates and bottom-level builds keep 32-bit keys. */
+      const bool expect_tlas_build =
+         cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+         cases[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+      assert(m5_build_config_probe.packed_u64_keys ==
+             (expect_tlas_build && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
+      assert(m5_build_config_probe.u64_keys ==
+             (expect_tlas_build && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
+   }
+
+   /* Top-level builds select packed 64-bit keys for <= 65534 leaves (both
+    * LBVH and H-PLOC) and fall back cleanly to 12-byte u64 keys for > 65534.
+    * A size query ignores mode, so a top-level query that names UPDATE must
+    * still cover the build, and one that names BUILD must cover a later
+    * update. */
+   static const uint32_t tlas_leaves[] = {
+      0, 1, 2, 4, 5, 16, 64, 300, 512, 513, 1024, 1600, 6000, 8191, 8192, 8193,
+      65534, 65535, 65536, 100000
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(tlas_leaves); ++i) {
+      const bool expect_packed = tlas_leaves[i] <= VK_PACKED64_MAX_LEAVES;
+      for (unsigned u = 0; u < 2; ++u) {
+         const VkBuildAccelerationStructureFlagsKHR f = u ? upd : 0;
+         const VkAccelerationStructureBuildSizesInfoKHR build =
+            run_m5_build_config_probe(&dev,
+                                      VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                                      VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                                      f, tlas_leaves[i]);
+         assert(m5_build_config_probe.packed_u64_keys == expect_packed);
+         assert(m5_build_config_probe.u64_keys == !expect_packed);
+         assert(((m5_build_config_probe.build_flags &
+                  VK_BUILD_FLAG_PACKED_64BIT_KEYS) != 0) == expect_packed);
+         assert(((m5_build_config_probe.build_flags &
+                  VK_BUILD_FLAG_64BIT_KEYS) != 0) == !expect_packed);
+         assert(((m5_build_config_probe.build_flags &
+                  VK_BUILD_FLAG_PACKED_64BIT_MORTON17) != 0) ==
+                (tlas_leaves[i] <= 8192));
+         assert(m5_build_config_probe.internal_type ==
+                (tlas_leaves[i] <= 4 ? VK_INTERNAL_BUILD_TYPE_LBVH
+                                     : VK_INTERNAL_BUILD_TYPE_HPLOC));
+         const VkAccelerationStructureBuildSizesInfoKHR as_update =
+            run_m5_build_config_probe(&dev,
+                                      VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                                      VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+                                      f, tlas_leaves[i]);
+         assert(!m5_build_config_probe.packed_u64_keys);
+         assert(!m5_build_config_probe.u64_keys);
+         assert(!(m5_build_config_probe.build_flags &
+                  (VK_BUILD_FLAG_64BIT_KEYS | VK_PACKED_64BIT_BUILD_FLAGS)));
+         assert(build.accelerationStructureSize ==
+                as_update.accelerationStructureSize);
+         assert(as_update.buildScratchSize >= build.buildScratchSize);
+         if (u)
+            assert(build.updateScratchSize >= as_update.updateScratchSize);
+      }
+      run_m5_build_config_probe(&dev,
+                                VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                                VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+                                0, tlas_leaves[i]);
+      assert(!m5_build_config_probe.packed_u64_keys);
+      assert(!m5_build_config_probe.u64_keys);
    }
 
    /* Scratch-size compatibility: H-PLOC initial builds and subsequent LBVH
@@ -304,9 +487,127 @@ check_m5_updateable_hploc_config(void)
    }
 }
 
+static void
+check_m5_retained_arrivals(void)
+{
+   const uint32_t leaves[] = {1, 2, 3, 1024, 1025, 65536};
+   for (unsigned i = 0; i < ARRAY_SIZE(leaves); ++i) {
+      struct hk_agx3_as_layout layout;
+      assert(hk_agx3_as_layout_init(leaves[i], &layout));
+      const uint32_t nodes = layout.node_bound;
+      const uint32_t counters = nodes - leaves[i];
+      const uint32_t arrivals = HK_M5_PLAN_ARRIVALS(nodes);
+      const uint32_t bytes = HK_M5_PLAN_BYTES(nodes, leaves[i]);
+
+      assert(arrivals == HK_M5_PLAN_JOBS(nodes) +
+                         nodes * sizeof(struct hk_agx3_leaf_job));
+      assert(bytes == ALIGN_POT(arrivals + counters * sizeof(uint32_t), 8));
+      /* SAVE_PLAN uses one invocation per node, including the padding word. */
+      assert((bytes - arrivals) / sizeof(uint32_t) <= nodes);
+   }
+}
+
+static void
+check_m5_direct_refit_batches(void)
+{
+   static const struct {
+      VkFormat format;
+      uint32_t stride;
+      uint32_t vertex_offset;
+      uint32_t primitive_offset;
+      bool transform;
+   } cases[] = {
+      {VK_FORMAT_R32G32B32_SFLOAT,       12, 0, 0, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT,    20, 0, 0, false},
+      {VK_FORMAT_R16G16B16A16_SFLOAT,    10, 2, 0, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT,    17, 0, 0, false},
+      {VK_FORMAT_R16G16B16A16_SFLOAT,     9, 0, 0, false},
+      {VK_FORMAT_R16G16B16A16_SFLOAT,     8, 0, 1, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT,    16, 0, 0, true},
+      {VK_FORMAT_R16G16B16A16_SNORM,      8, 0, 0, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT,    16, 0, 0, false},
+      {VK_FORMAT_UNDEFINED,              0, 0, 0, false},
+   };
+   enum { N = ARRAY_SIZE(cases) };
+   VkAccelerationStructureGeometryKHR geoms[N];
+   VkAccelerationStructureBuildGeometryInfoKHR infos[N];
+   VkAccelerationStructureBuildRangeInfoKHR ranges[N];
+   struct vk_acceleration_structure_build_state states[N];
+   uint32_t order[N];
+   uint32_t grouped[HK_M5_DIRECT_REFIT_MODE_COUNT][N];
+   struct hk_m5_direct_refit_batch direct[HK_M5_DIRECT_REFIT_MODE_COUNT] = {0};
+   struct vk_acceleration_structure handles[N + 1] = {0};
+
+   for (unsigned i = 0; i < N; ++i) {
+      handles[i].base.type = VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR;
+      VkAccelerationStructureKHR handle = vk_acceleration_structure_to_handle(&handles[i]);
+      geoms[i] = (VkAccelerationStructureGeometryKHR){
+         .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+         .geometry.triangles = {
+            .vertexFormat = cases[i].format,
+            .vertexStride = cases[i].stride,
+            .vertexData.deviceAddress = 0x1000 + cases[i].vertex_offset,
+            .indexType = VK_INDEX_TYPE_NONE_KHR,
+            .transformData.deviceAddress = cases[i].transform ? 0x2000 : 0,
+         },
+      };
+      ranges[i] = (VkAccelerationStructureBuildRangeInfoKHR){
+         .primitiveCount = 1,
+         .primitiveOffset = cases[i].primitive_offset,
+         .firstVertex = 3,
+      };
+      infos[i] = (VkAccelerationStructureBuildGeometryInfoKHR){
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR,
+         .flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR,
+         .srcAccelerationStructure = handle,
+         .dstAccelerationStructure = handle,
+         .geometryCount = 1,
+         .pGeometries = &geoms[i],
+      };
+      states[i] = (struct vk_acceleration_structure_build_state){
+         .build_info = &infos[i],
+         .build_range_infos = &ranges[i],
+         .leaf_node_count = 1,
+         .config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE,
+         .config.updateable = true,
+      };
+      order[i] = i;
+   }
+   handles[N].base.type = VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR;
+   infos[8].dstAccelerationStructure = vk_acceleration_structure_to_handle(&handles[N]);
+   infos[9].type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+   geoms[9].geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+
+   /* Empty geometries must not downgrade a pointer-array build. */
+   const VkAccelerationStructureGeometryKHR *f16_geoms[] = {&geoms[7], &geoms[2]};
+   const VkAccelerationStructureBuildRangeInfoKHR f16_ranges[] = {{0}, ranges[2]};
+   infos[2].geometryCount = ARRAY_SIZE(f16_geoms);
+   infos[2].pGeometries = NULL;
+   infos[2].ppGeometries = f16_geoms;
+   states[2].build_range_infos = f16_ranges;
+
+   for (unsigned mode = 0; mode < ARRAY_SIZE(direct); ++mode)
+      direct[mode].order = grouped[mode];
+
+   uint32_t bottom = N - 1;
+   assert(hk_m5_partition_updates(states, order, N, &bottom, direct) == 2);
+   assert(bottom == 1 && order[0] == 8 && order[1] == 9);
+   assert(direct[HK_M5_DIRECT_REFIT_F32].count == 2);
+   assert(grouped[HK_M5_DIRECT_REFIT_F32][0] == 0);
+   assert(grouped[HK_M5_DIRECT_REFIT_F32][1] == 1);
+   assert(direct[HK_M5_DIRECT_REFIT_F16].count == 1);
+   assert(grouped[HK_M5_DIRECT_REFIT_F16][0] == 2);
+   assert(direct[HK_M5_DIRECT_REFIT_GENERIC].count == 5);
+   for (unsigned i = 0; i < 5; ++i)
+      assert(grouped[HK_M5_DIRECT_REFIT_GENERIC][i] == i + 3);
+}
+
 int
 main(void)
 {
+   check_m5_retained_arrivals();
+   check_m5_direct_refit_batches();
    unsigned m5 = 0, gen1 = 0;
    for (enum agx_chip chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip) {
       const enum hk_agx3_as_format format = hk_agx3_as_format_for_chip(chip);
@@ -372,6 +673,31 @@ main(void)
    assert(spirv_local_size_x(refit_direct, refit_direct_B) ==
           HK_AGX3_GEN1_NODE_GROUP_LANES);
 
+   /* GEN1 planner variants: fused single-workgroup builds run 256-lane
+    * workgroups and omit DRAW_INDIRECT barriers when no unfused build is
+    * present in the batch. */
+   size_t plan_B, plan_pairs_B, plan_fused_B, plan_fused_pairs_B;
+   const uint32_t *plan = hk_gen1_agx3_plan_spirv(false, false, &plan_B);
+   const uint32_t *plan_pairs =
+      hk_gen1_agx3_plan_spirv(false, true, &plan_pairs_B);
+   const uint32_t *plan_fused =
+      hk_gen1_agx3_plan_spirv(true, false, &plan_fused_B);
+   const uint32_t *plan_fused_pairs =
+      hk_gen1_agx3_plan_spirv(true, true, &plan_fused_pairs_B);
+   assert(plan && plan_pairs && plan_fused && plan_fused_pairs);
+   assert(plan != plan_pairs && plan_fused != plan_fused_pairs &&
+          plan != plan_fused);
+   assert(spirv_local_size_x(plan, plan_B) == 64u);
+   assert(spirv_local_size_x(plan_pairs, plan_pairs_B) == 64u);
+   assert(spirv_local_size_x(plan_fused, plan_fused_B) ==
+          HK_AGX3_PLAN_FUSED_GROUP_SIZE);
+   assert(spirv_local_size_x(plan_fused_pairs, plan_fused_pairs_B) ==
+          HK_AGX3_PLAN_FUSED_GROUP_SIZE);
+   assert(!hk_agx3_plan_barrier_needs_indirect(false, false));
+   assert(!hk_agx3_plan_barrier_needs_indirect(true, false));
+   assert(!hk_agx3_plan_barrier_needs_indirect(false, true));
+   assert(hk_agx3_plan_barrier_needs_indirect(true, true));
+
    /* GEN1 refit scheduling policy: small/medium updates fuse every inner level
     * and envelope into one direct workgroup; larger updates fuse the top three
     * levels plus envelope and keep aligned prepare grids. */
@@ -425,6 +751,42 @@ main(void)
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 1024, 2048));
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 0, 0));
    assert(!hk_agx3_refit_uses_direct_triangles(true, true, 1, 8193, 8193));
+   static_assert(sizeof(struct hk_agx3_envelope_args) == 64,
+                 "batched envelope task ABI");
+   static_assert(sizeof(struct hk_agx3_envelope_batch_args) == 16,
+                 "batched envelope push-constant ABI");
+   static_assert(sizeof(struct hk_agx3_refit_args) == 152,
+                 "batched refit-save task ABI");
+   static_assert(sizeof(struct hk_agx3_refit_save_batch_args) == 24,
+                 "batched refit-save push-constant ABI");
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 2048, 2048));
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 4, 6000, 6000));
+   assert(hk_agx3_refit_uses_direct_multi_triangles(true, true, 8, 8192, 8192));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 0, 0, 0));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(false, true, 2, 2048, 2048));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, false, 2, 2048, 2048));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 1024, 2048));
+   assert(!hk_agx3_refit_uses_direct_multi_triangles(true, true, 2, 8193, 8193));
+   /* Single update with two raw geometries [0, 128] (one non-empty):
+    * direct_single is false (raw geometryCount == 2) while direct_multi is
+    * true, so batch_direct must run to avoid falling through to the ordinary
+    * leaf encoder with skipped prepare/place scratch state. */
+   {
+      const bool single_0_128 =
+         hk_agx3_refit_uses_direct_triangles(true, true, 2, 0, 128);
+      const bool multi_0_128 =
+         hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 128, 128);
+      assert(!single_0_128 && multi_0_128);
+      assert(hk_agx3_refit_uses_batch_direct(1, !single_0_128));
+      const bool single_128 =
+         hk_agx3_refit_uses_direct_triangles(true, true, 1, 128, 128);
+      const bool multi_128 =
+         hk_agx3_refit_uses_direct_multi_triangles(true, true, 1, 128, 128);
+      assert(single_128 && multi_128);
+      assert(!hk_agx3_refit_uses_batch_direct(1, !single_128));
+      assert(hk_agx3_refit_uses_batch_direct(2, false));
+      assert(!hk_agx3_refit_uses_batch_direct(0, false));
+   }
 
    /* The layouts differ exactly where the formats do. */
    struct hk_agx3_as_layout g, m;
@@ -438,6 +800,9 @@ main(void)
     * every encoder that places leaf records has a records-first build. */
    check_leaf_slots(0);
    check_leaf_slots(1);
+   check_m5_qtb_layout();
+   check_m5_root_bounds_words();
+   check_m5_quantization_scale();
    for (uint32_t generation = 10; generation < 20; ++generation)
       assert(hk_agx3_gen1_records_first(generation) == (generation == 15));
    const struct hk_gen1_leaf_programs *blocks_first = hk_gen1_leaf_programs(false);
@@ -455,8 +820,12 @@ main(void)
    check_program(&blocks_first->refit_encode, &records_first->refit_encode);
    check_program(&blocks_first->refit_encode_triangles,
                  &records_first->refit_encode_triangles);
+   check_program(&blocks_first->refit_encode_triangles_batched,
+                 &records_first->refit_encode_triangles_batched);
    check_program(&blocks_first->refit_encode_direct,
                  &records_first->refit_encode_direct);
+   check_program(&blocks_first->refit_encode_direct_batched,
+                 &records_first->refit_encode_direct_batched);
    check_m5_updateable_hploc_config();
 
    return 0;

@@ -34,6 +34,20 @@ add_size(size_t *value, size_t add)
    return true;
 }
 
+static bool
+spans_overlap(const void *a, size_t a_size, const void *b, size_t b_size)
+{
+   if (a_size == 0 || b_size == 0)
+      return false;
+   if (a == NULL || b == NULL)
+      return true;
+
+   const uintptr_t a0 = (uintptr_t)a, b0 = (uintptr_t)b;
+   if (a0 > UINTPTR_MAX - a_size || b0 > UINTPTR_MAX - b_size)
+      return true;
+   return a0 < b0 + b_size && b0 < a0 + a_size;
+}
+
 bool
 agx3_ioto_uniform_program_body_bound_with_inputs(
    enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
@@ -41,10 +55,11 @@ agx3_ioto_uniform_program_body_bound_with_inputs(
    size_t *bytes, size_t *chunks)
 {
    if (bytes == NULL || chunks == NULL ||
+       spans_overlap(bytes, sizeof(*bytes), chunks, sizeof(*chunks)) ||
        agx_ioto_load_target_encoding(chip) ==
           AGX_IOTO_LOAD_ENCODING_UNSUPPORTED ||
        (range_count != 0 && ranges == NULL) ||
-       (inputs != NULL && (!agx_chip_native_hal200(chip) || !inputs->known)))
+       (inputs != NULL && (!agx_chip_supports_cprog(chip) || !inputs->known)))
       return false;
 
    size_t staged_bytes =
@@ -102,6 +117,7 @@ agx3_ioto_uniform_program_desc_body_bound(
 {
    size_t bound, count;
    if (!desc || !bytes || !chunks ||
+       spans_overlap(bytes, sizeof(*bytes), chunks, sizeof(*chunks)) ||
        (desc->preshader_inputs && (desc->cprog_inputs || desc->fast_path_enabled)) ||
        !agx3_ioto_uniform_program_body_bound_with_inputs(chip, desc->ranges,
           desc->range_count, desc->preshader_inputs, &bound, &count))
@@ -172,17 +188,30 @@ agx3_ioto_uniform_program_body_bound(
 }
 
 static bool
-spans_overlap(const void *a, size_t a_size, const void *b, size_t b_size)
+array_overlaps(const void *array, size_t count, size_t element_size,
+               const void *output, size_t output_size)
 {
-   if (a_size == 0 || b_size == 0)
-      return false;
-   if (a == NULL || b == NULL)
-      return true;
+   return count > SIZE_MAX / element_size ||
+          spans_overlap(array, count * element_size, output, output_size);
+}
 
-   const uintptr_t a0 = (uintptr_t)a, b0 = (uintptr_t)b;
-   if (a0 > UINTPTR_MAX - a_size || b0 > UINTPTR_MAX - b_size)
-      return true;
-   return a0 < b0 + b_size && b0 < a0 + a_size;
+static bool
+span_overlaps_workspace(struct agx3_ioto_uniform_program_workspace workspace,
+                        const void *span, size_t span_size)
+{
+   return spans_overlap(workspace.body, workspace.body_capacity, span,
+                        span_size) ||
+          array_overlaps(workspace.loads, workspace.load_capacity,
+                         sizeof(workspace.loads[0]), span, span_size) ||
+          array_overlaps(workspace.sort, workspace.sort_capacity,
+                         sizeof(workspace.sort[0]), span, span_size) ||
+          array_overlaps(workspace.cache, workspace.cache_capacity,
+                         sizeof(workspace.cache[0]), span, span_size) ||
+          array_overlaps(workspace.relocations, workspace.relocation_capacity,
+                         sizeof(workspace.relocations[0]), span, span_size) ||
+          (workspace.relocations != NULL &&
+           spans_overlap(workspace.relocation_count,
+                         sizeof(*workspace.relocation_count), span, span_size));
 }
 
 static bool
@@ -193,7 +222,9 @@ workspace_overlaps(struct agx3_ioto_uniform_program_workspace workspace)
        workspace.sort_capacity >
           SIZE_MAX / sizeof(struct agx_ioto_inflight_load) ||
        workspace.cache_capacity >
-          SIZE_MAX / sizeof(struct agx_ioto_load_cache_entry))
+          SIZE_MAX / sizeof(struct agx_ioto_load_cache_entry) ||
+       workspace.relocation_capacity >
+          SIZE_MAX / sizeof(struct agx_ioto_load_relocation))
       return true;
 
    const size_t loads_size =
@@ -202,6 +233,10 @@ workspace_overlaps(struct agx3_ioto_uniform_program_workspace workspace)
       workspace.sort_capacity * sizeof(struct agx_ioto_inflight_load);
    const size_t cache_size =
       workspace.cache_capacity * sizeof(struct agx_ioto_load_cache_entry);
+   const size_t reloc_size =
+      workspace.relocation_capacity * sizeof(struct agx_ioto_load_relocation);
+   const size_t reloc_count_size =
+      workspace.relocations != NULL ? sizeof(*workspace.relocation_count) : 0;
 
    return spans_overlap(workspace.body, workspace.body_capacity,
                         workspace.loads, loads_size) ||
@@ -209,11 +244,30 @@ workspace_overlaps(struct agx3_ioto_uniform_program_workspace workspace)
                         sort_size) ||
           spans_overlap(workspace.body, workspace.body_capacity,
                         workspace.cache, cache_size) ||
+          spans_overlap(workspace.body, workspace.body_capacity,
+                        workspace.relocations, reloc_size) ||
           spans_overlap(workspace.loads, loads_size, workspace.sort,
                         sort_size) ||
           spans_overlap(workspace.loads, loads_size, workspace.cache,
                         cache_size) ||
-          spans_overlap(workspace.sort, sort_size, workspace.cache, cache_size);
+          spans_overlap(workspace.loads, loads_size, workspace.relocations,
+                        reloc_size) ||
+          spans_overlap(workspace.sort, sort_size, workspace.cache,
+                        cache_size) ||
+          spans_overlap(workspace.sort, sort_size, workspace.relocations,
+                        reloc_size) ||
+          spans_overlap(workspace.cache, cache_size, workspace.relocations,
+                        reloc_size) ||
+          spans_overlap(workspace.relocation_count, reloc_count_size,
+                        workspace.body, workspace.body_capacity) ||
+          spans_overlap(workspace.relocation_count, reloc_count_size,
+                        workspace.loads, loads_size) ||
+          spans_overlap(workspace.relocation_count, reloc_count_size,
+                        workspace.sort, sort_size) ||
+          spans_overlap(workspace.relocation_count, reloc_count_size,
+                        workspace.cache, cache_size) ||
+          spans_overlap(workspace.relocation_count, reloc_count_size,
+                        workspace.relocations, reloc_size);
 }
 
 bool
@@ -224,14 +278,18 @@ agx3_ioto_uniform_program_body_generate(
 {
    size_t body_bound, chunk_count;
    if (desc == NULL || written == NULL || copy_offset == NULL ||
+       spans_overlap(written, sizeof(*written), copy_offset,
+                     sizeof(*copy_offset)) ||
        !agx3_ioto_uniform_program_desc_body_bound(
           chip, desc, &body_bound, &chunk_count) ||
        (body_bound > workspace.body_capacity &&
         !(desc->cprog_inputs && desc->cprog_inputs->count)) ||
        (workspace.body_capacity != 0 && workspace.body == NULL) ||
-       workspace_overlaps(workspace) ||
        (workspace.relocation_capacity && !workspace.relocations) ||
-       (workspace.relocations && !workspace.relocation_count))
+       (workspace.relocations && !workspace.relocation_count) ||
+       workspace_overlaps(workspace) ||
+       span_overlaps_workspace(workspace, written, sizeof(*written)) ||
+       span_overlaps_workspace(workspace, copy_offset, sizeof(*copy_offset)))
       return false;
 
    (void)chunk_count;
@@ -326,14 +384,6 @@ agx3_ioto_uniform_program_body_generate(
    return true;
 }
 
-static bool
-array_overlaps(const void *array, size_t count, size_t element_size,
-               const void *output, size_t output_size)
-{
-   return count > SIZE_MAX / element_size ||
-          spans_overlap(array, count * element_size, output, output_size);
-}
-
 bool
 agx3_ioto_uniform_program_generate(
    enum agx_chip chip, const struct agx3_ioto_uniform_program_desc *desc,
@@ -342,26 +392,26 @@ agx3_ioto_uniform_program_generate(
 {
    size_t body_bound, chunk_count;
    if (desc == NULL || output == NULL || written == NULL ||
+       spans_overlap(output, capacity, written, sizeof(*written)) ||
        !agx3_ioto_uniform_program_desc_body_bound(
           chip, desc, &body_bound, &chunk_count) ||
        (body_bound > workspace.body_capacity &&
         !(desc->cprog_inputs && desc->cprog_inputs->count)) ||
        (workspace.body_capacity != 0 && workspace.body == NULL) ||
+       (workspace.relocation_capacity && !workspace.relocations) ||
+       (workspace.relocations && !workspace.relocation_count) ||
        workspace_overlaps(workspace) ||
-       spans_overlap(workspace.body, workspace.body_capacity, output,
-                     capacity) ||
-       array_overlaps(workspace.loads, workspace.load_capacity,
-                      sizeof(workspace.loads[0]), output, capacity) ||
-       array_overlaps(workspace.sort, workspace.sort_capacity,
-                      sizeof(workspace.sort[0]), output, capacity) ||
-       array_overlaps(workspace.cache, workspace.cache_capacity,
-                      sizeof(workspace.cache[0]), output, capacity))
+       span_overlaps_workspace(workspace, output, capacity) ||
+       span_overlaps_workspace(workspace, written, sizeof(*written)))
       return false;
 
    (void)body_bound;
    (void)chunk_count;
-   size_t body_size, copy_offset;
-   if (!agx3_ioto_uniform_program_body_generate(chip, desc, workspace,
+   size_t body_size, copy_offset, staged_relocation_count = 0;
+   struct agx3_ioto_uniform_program_workspace staged_ws = workspace;
+   if (staged_ws.relocations != NULL)
+      staged_ws.relocation_count = &staged_relocation_count;
+   if (!agx3_ioto_uniform_program_body_generate(chip, desc, staged_ws,
                                                 &body_size, &copy_offset))
       return false;
    (void)copy_offset;
@@ -371,7 +421,14 @@ agx3_ioto_uniform_program_generate(
       .payload0 = desc->profile_payload0,
       .payload1 = desc->profile_payload1,
    };
-   return agx_ioto_program_compose_no_pixrel(
-      chip, desc->program_va, workspace.body, body_size, &desc->tail, &profile,
-      &desc->preshader, output, capacity, written);
+   size_t staged_written = 0;
+   if (!agx_ioto_program_compose_no_pixrel(
+          chip, desc->program_va, workspace.body, body_size, &desc->tail,
+          &profile, &desc->preshader, output, capacity, &staged_written))
+      return false;
+
+   *written = staged_written;
+   if (workspace.relocations != NULL)
+      *workspace.relocation_count = staged_relocation_count;
+   return true;
 }

@@ -39,6 +39,7 @@
 
 #include "util/compress.h"
 #include "util/crc32.h"
+#include "util/hash_table.h"
 #include "util/u_debug.h"
 #include "util/rand_xor.h"
 #include "util/u_atomic.h"
@@ -70,6 +71,131 @@ do {                                       \
    memcpy(_dst, _src, _src_size);          \
    _dst += _src_size;                      \
 } while (0);
+
+static uint32_t
+disk_cache_key_hash(const void *key)
+{
+   uint32_t h;
+   memcpy(&h, key, sizeof(h));
+   return h;
+}
+
+static bool
+disk_cache_key_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(cache_key)) == 0;
+}
+
+static void
+disk_cache_in_flight_init(struct disk_cache *cache)
+{
+   simple_mtx_init(&cache->in_flight_lock, mtx_plain);
+   cache->in_flight_lock_initialized = true;
+}
+
+static void
+disk_cache_in_flight_fini(struct disk_cache *cache)
+{
+   if (!cache->in_flight_lock_initialized)
+      return;
+
+   simple_mtx_lock(&cache->in_flight_lock);
+   if (cache->in_flight_table) {
+      _mesa_hash_table_destroy(cache->in_flight_table, NULL);
+      cache->in_flight_table = NULL;
+   }
+   simple_mtx_unlock(&cache->in_flight_lock);
+   simple_mtx_destroy(&cache->in_flight_lock);
+   cache->in_flight_lock_initialized = false;
+}
+
+static void
+disk_cache_in_flight_add(struct disk_cache *cache,
+                         struct disk_cache_put_job *dc_job)
+{
+   if (!cache->in_flight_lock_initialized || cache->blob_put_cb ||
+       !dc_job->data || dc_job->size == 0)
+      return;
+
+   simple_mtx_lock(&cache->in_flight_lock);
+   if (!cache->in_flight_table) {
+      cache->in_flight_table =
+         _mesa_hash_table_create(NULL, disk_cache_key_hash,
+                                 disk_cache_key_equal);
+   }
+   if (cache->in_flight_table) {
+      struct hash_entry *he =
+         _mesa_hash_table_search(cache->in_flight_table, dc_job->key);
+      if (he) {
+         struct disk_cache_put_job *prev = he->data;
+         p_atomic_set(&prev->cancelled, true);
+      }
+      _mesa_hash_table_insert(cache->in_flight_table, dc_job->key, dc_job);
+   }
+   simple_mtx_unlock(&cache->in_flight_lock);
+}
+
+static void
+disk_cache_in_flight_remove_job(struct disk_cache *cache,
+                                struct disk_cache_put_job *dc_job)
+{
+   if (!cache->in_flight_lock_initialized)
+      return;
+
+   simple_mtx_lock(&cache->in_flight_lock);
+   if (cache->in_flight_table) {
+      struct hash_entry *he =
+         _mesa_hash_table_search(cache->in_flight_table, dc_job->key);
+      if (he && he->data == dc_job)
+         _mesa_hash_table_remove(cache->in_flight_table, he);
+   }
+   simple_mtx_unlock(&cache->in_flight_lock);
+}
+
+static void
+disk_cache_in_flight_remove_key(struct disk_cache *cache, const cache_key key)
+{
+   if (!cache->in_flight_lock_initialized)
+      return;
+
+   simple_mtx_lock(&cache->in_flight_lock);
+   if (cache->in_flight_table) {
+      struct hash_entry *he =
+         _mesa_hash_table_search(cache->in_flight_table, key);
+      if (he) {
+         struct disk_cache_put_job *dc_job = he->data;
+         p_atomic_set(&dc_job->cancelled, true);
+         _mesa_hash_table_remove(cache->in_flight_table, he);
+      }
+   }
+   simple_mtx_unlock(&cache->in_flight_lock);
+}
+
+static void *
+disk_cache_in_flight_get(struct disk_cache *cache, const cache_key key,
+                         size_t *size)
+{
+   if (!cache->in_flight_lock_initialized || cache->blob_get_cb)
+      return NULL;
+
+   void *buf = NULL;
+   simple_mtx_lock(&cache->in_flight_lock);
+   if (cache->in_flight_table) {
+      struct hash_entry *he =
+         _mesa_hash_table_search(cache->in_flight_table, key);
+      if (he) {
+         struct disk_cache_put_job *dc_job = he->data;
+         buf = malloc(dc_job->size);
+         if (buf) {
+            memcpy(buf, dc_job->data, dc_job->size);
+            if (size)
+               *size = dc_job->size;
+         }
+      }
+   }
+   simple_mtx_unlock(&cache->in_flight_lock);
+   return buf;
+}
 
 static bool
 disk_cache_init_queue(struct disk_cache *cache)
@@ -166,6 +292,8 @@ disk_cache_type_create(const char *gpu_name,
    if (!disk_cache_init_queue(cache))
       goto fail;
 
+   disk_cache_in_flight_init(cache);
+
    cache->path_init_failed = false;
 
  path_fail:
@@ -208,6 +336,8 @@ disk_cache_type_create(const char *gpu_name,
    return cache;
 
  fail:
+   if (cache)
+      disk_cache_in_flight_fini(cache);
    ralloc_free(cache);
    ralloc_free(local);
 
@@ -346,6 +476,9 @@ disk_cache_destroy(struct disk_cache *cache)
       disk_cache_destroy_mmap(cache);
    }
 
+   if (cache)
+      disk_cache_in_flight_fini(cache);
+
    ralloc_free(cache);
 }
 
@@ -358,6 +491,8 @@ disk_cache_wait_for_idle(struct disk_cache *cache)
 void
 disk_cache_remove(struct disk_cache *cache, const cache_key key)
 {
+   disk_cache_in_flight_remove_key(cache, key);
+
    if (cache->type == DISK_CACHE_DATABASE) {
       mesa_cache_db_multipart_entry_remove(&cache->cache_db, key);
       return;
@@ -390,6 +525,7 @@ create_put_job(struct disk_cache *cache, const cache_key key,
          memcpy(dc_job->data, data, size);
       }
       dc_job->size = size;
+      dc_job->cancelled = false;
 
       /* Copy the cache item metadata */
       if (cache_item_metadata) {
@@ -426,6 +562,7 @@ destroy_put_job(void *job, void *gdata, int thread_index)
 {
    if (job) {
       struct disk_cache_put_job *dc_job = (struct disk_cache_put_job *) job;
+      disk_cache_in_flight_remove_job(dc_job->cache, dc_job);
       free(dc_job->cache_item_metadata.keys);
       free(job);
    }
@@ -434,9 +571,12 @@ destroy_put_job(void *job, void *gdata, int thread_index)
 static void
 destroy_put_job_nocopy(void *job, void *gdata, int thread_index)
 {
-   struct disk_cache_put_job *dc_job = (struct disk_cache_put_job *) job;
-   free(dc_job->data);
-   destroy_put_job(job, gdata, thread_index);
+   if (job) {
+      struct disk_cache_put_job *dc_job = (struct disk_cache_put_job *) job;
+      void *data = dc_job->data;
+      destroy_put_job(job, gdata, thread_index);
+      free(data);
+   }
 }
 
 static void
@@ -451,6 +591,9 @@ cache_put(void *job, void *gdata, int thread_index)
    unsigned i = 0;
    char *filename = NULL;
    struct disk_cache_put_job *dc_job = (struct disk_cache_put_job *) job;
+
+   if (p_atomic_read(&dc_job->cancelled))
+      return;
 
    if (dc_job->cache->blob_put_cb) {
       blob_put_compressed(dc_job->cache, dc_job->key, dc_job->data, dc_job->size);
@@ -572,6 +715,7 @@ disk_cache_put(struct disk_cache *cache, const cache_key key,
       create_put_job(cache, key, (void*)data, size, cache_item_metadata, false);
 
    if (dc_job) {
+      disk_cache_in_flight_add(cache, dc_job);
       util_queue_fence_init(&dc_job->fence);
       util_queue_add_job(&cache->cache_queue, dc_job, &dc_job->fence,
                          cache_put, destroy_put_job, dc_job->size);
@@ -592,9 +736,12 @@ disk_cache_put_nocopy(struct disk_cache *cache, const cache_key key,
       create_put_job(cache, key, data, size, cache_item_metadata, true);
 
    if (dc_job) {
+      disk_cache_in_flight_add(cache, dc_job);
       util_queue_fence_init(&dc_job->fence);
       util_queue_add_job(&cache->cache_queue, dc_job, &dc_job->fence,
                          cache_put, destroy_put_job_nocopy, dc_job->size);
+   } else {
+      free(data);
    }
 }
 
@@ -612,14 +759,19 @@ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
    if (!buf) {
       if (cache->blob_get_cb) {
          buf = blob_get_compressed(cache, key, size);
-      } else if (cache->type == DISK_CACHE_SINGLE_FILE) {
-         buf = disk_cache_load_item_foz(cache, key, size);
-      } else if (cache->type == DISK_CACHE_DATABASE) {
-         buf = disk_cache_db_load_item(cache, key, size);
-      } else if (cache->type == DISK_CACHE_MULTI_FILE) {
-         char *filename = disk_cache_get_cache_filename(cache, key);
-         if (filename)
-            buf = disk_cache_load_item(cache, filename, size);
+      } else {
+         buf = disk_cache_in_flight_get(cache, key, size);
+         if (!buf) {
+            if (cache->type == DISK_CACHE_SINGLE_FILE) {
+               buf = disk_cache_load_item_foz(cache, key, size);
+            } else if (cache->type == DISK_CACHE_DATABASE) {
+               buf = disk_cache_db_load_item(cache, key, size);
+            } else if (cache->type == DISK_CACHE_MULTI_FILE) {
+               char *filename = disk_cache_get_cache_filename(cache, key);
+               if (filename)
+                  buf = disk_cache_load_item(cache, filename, size);
+            }
+         }
       }
    }
 

@@ -27,9 +27,11 @@ agx_vdm_m5_mesh_set_output_limits(struct agx_vdm_mesh_state_info *info,
                                   uint32_t max_primitives,
                                   uint32_t uvs_words)
 {
+   /* raw_prefix[0] packs uvs_words in byte 0 and (uvs_words + 1) in byte 1, so
+    * uvs_words == 255 would carry into byte 2. */
    if (!info || !max_vertices || max_vertices > 256 ||
        !max_primitives || max_primitives > 256 ||
-       uvs_words < 4 || uvs_words > 255)
+       uvs_words < 4 || uvs_words > 254)
       return false;
 
    const uint32_t last_primitive = max_primitives - 1;
@@ -59,50 +61,76 @@ agx_vdm_mesh_state_pack(enum agx_chip chip,
                         const struct agx_vdm_mesh_state_info *info,
                         uint8_t out[AGX_VDM_MESH_STATE_LENGTH])
 {
-   if (out)
-      memset(out, 0, AGX_VDM_MESH_STATE_LENGTH);
-   struct agx_vdm_state_vertex_pipeline_pair object, mesh;
-   if (!out || !info || !supported(chip) || !info->object_pipeline ||
-       (agx_chip_gen1_mesh(chip) && !(info->raw_prefix[1] & 0x10)) ||
-       !info->mesh_pipeline ||
-       !agx_vdm_state_vertex_pipeline_pair_pack(
-          chip, info->object_pipeline, info->raw_object_template, &object) ||
-       !agx_vdm_state_vertex_pipeline_pair_pack(chip, info->mesh_pipeline,
-                                                info->raw_mesh_template, &mesh))
+   if (!out)
       return false;
-   agx_store_le32(out, AGX_VDM_MESH_STATE_HEADER);
+   if (!info) {
+      memset(out, 0, AGX_VDM_MESH_STATE_LENGTH);
+      return false;
+   }
+
+   /* Snapshot input and stage output locally so overlapping/in-place buffers
+    * remain alias-safe and fail closed with a zeroed output. */
+   const struct agx_vdm_mesh_state_info in = *info;
+   struct agx_vdm_state_vertex_pipeline_pair object, mesh;
+   if (!supported(chip) || !in.object_pipeline ||
+       (agx_chip_gen1_mesh(chip) && !(in.raw_prefix[1] & 0x10)) ||
+       !in.mesh_pipeline ||
+       !agx_vdm_state_vertex_pipeline_pair_pack(
+          chip, in.object_pipeline, in.raw_object_template, &object) ||
+       !agx_vdm_state_vertex_pipeline_pair_pack(chip, in.mesh_pipeline,
+                                                in.raw_mesh_template, &mesh)) {
+      memset(out, 0, AGX_VDM_MESH_STATE_LENGTH);
+      return false;
+   }
+
+   uint8_t staged[AGX_VDM_MESH_STATE_LENGTH];
+   agx_store_le32(staged, AGX_VDM_MESH_STATE_HEADER);
    for (unsigned i = 0; i < 4; i++)
-      agx_store_le32(out + 4 + 4 * i, info->raw_prefix[i]);
-   memcpy(out + 20, object.bytes, 8);
-   memcpy(out + 28, mesh.bytes, 8);
+      agx_store_le32(staged + 4 + 4 * i, in.raw_prefix[i]);
+   memcpy(staged + 20, object.bytes, 8);
+   memcpy(staged + 28, mesh.bytes, 8);
    for (unsigned i = 0; i < 5; i++)
-      agx_store_le32(out + 36 + 4 * i, info->raw_tail[i]);
+      agx_store_le32(staged + 36 + 4 * i, in.raw_tail[i]);
+   memcpy(out, staged, sizeof(staged));
    return true;
 }
+
 bool
 agx_vdm_mesh_state_unpack(enum agx_chip chip, const void *bytes, size_t size,
                           struct agx_vdm_mesh_state_info *info)
 {
-   if (info)
-      memset(info, 0, sizeof(*info));
-   if (!bytes || !info || !supported(chip) || size != AGX_VDM_MESH_STATE_LENGTH)
+   if (!info)
       return false;
-   const uint8_t *raw = bytes;
+   if (!bytes || !supported(chip) || size != AGX_VDM_MESH_STATE_LENGTH) {
+      memset(info, 0, sizeof(*info));
+      return false;
+   }
+
+   uint8_t raw[AGX_VDM_MESH_STATE_LENGTH];
+   memcpy(raw, bytes, sizeof(raw));
+
    struct agx_vdm_mesh_state_info tmp = {0};
    if (agx_load_le32(raw) != AGX_VDM_MESH_STATE_HEADER ||
        !agx_vdm_state_vertex_pipeline_pair_unpack(
           chip, raw + 20, 8, &tmp.object_pipeline, &tmp.raw_object_template) ||
        !agx_vdm_state_vertex_pipeline_pair_unpack(
           chip, raw + 28, 8, &tmp.mesh_pipeline, &tmp.raw_mesh_template) ||
-       !tmp.object_pipeline || !tmp.mesh_pipeline)
+       !tmp.object_pipeline || !tmp.mesh_pipeline) {
+      memset(info, 0, sizeof(*info));
       return false;
+   }
    for (unsigned i = 0; i < 4; i++)
       tmp.raw_prefix[i] = agx_load_le32(raw + 4 + 4 * i);
+   if (agx_chip_gen1_mesh(chip) && !(tmp.raw_prefix[1] & 0x10)) {
+      memset(info, 0, sizeof(*info));
+      return false;
+   }
    for (unsigned i = 0; i < 5; i++)
       tmp.raw_tail[i] = agx_load_le32(raw + 36 + 4 * i);
    *info = tmp;
    return true;
 }
+
 static bool
 valid_grid(const struct agx_vdm_mesh_dispatch_info *info)
 {
@@ -117,45 +145,68 @@ valid_grid(const struct agx_vdm_mesh_dispatch_info *info)
    }
    return total <= 1024;
 }
+
 bool
 agx_vdm_mesh_dispatch_pack(enum agx_chip chip,
                            const struct agx_vdm_mesh_dispatch_info *info,
                            uint8_t out[AGX_VDM_MESH_DISPATCH_LENGTH])
 {
-   if (out)
-      memset(out, 0, AGX_VDM_MESH_DISPATCH_LENGTH);
-   if (!out || !supported(chip) || !valid_grid(info) ||
-       (info->primitive != 0 && info->primitive != 1 && info->primitive != 6))
+   if (!out)
       return false;
-   agx_store_le32(out, AGX_VDM_MESH_DISPATCH_BASE | (info->primitive << 8));
-   for (unsigned i = 0; i < 3; i++) {
-      agx_store_le32(out + 4 + 4 * i, info->threads[i]);
-      agx_store_le32(out + 16 + 4 * i, info->local_size[i]);
+   if (!info) {
+      memset(out, 0, AGX_VDM_MESH_DISPATCH_LENGTH);
+      return false;
    }
+
+   const struct agx_vdm_mesh_dispatch_info in = *info;
+   if (!supported(chip) || !valid_grid(&in) ||
+       (in.primitive != 0 && in.primitive != 1 && in.primitive != 6)) {
+      memset(out, 0, AGX_VDM_MESH_DISPATCH_LENGTH);
+      return false;
+   }
+
+   uint8_t staged[AGX_VDM_MESH_DISPATCH_LENGTH];
+   agx_store_le32(staged,
+                  AGX_VDM_MESH_DISPATCH_BASE | ((uint32_t)in.primitive << 8));
+   for (unsigned i = 0; i < 3; i++) {
+      agx_store_le32(staged + 4 + 4 * i, in.threads[i]);
+      agx_store_le32(staged + 16 + 4 * i, in.local_size[i]);
+   }
+   memcpy(out, staged, sizeof(staged));
    return true;
 }
+
 bool
 agx_vdm_mesh_dispatch_unpack(enum agx_chip chip, const void *bytes, size_t size,
                              struct agx_vdm_mesh_dispatch_info *info)
 {
-   if (info)
-      memset(info, 0, sizeof(*info));
-   if (!bytes || !info || !supported(chip) ||
-       size != AGX_VDM_MESH_DISPATCH_LENGTH)
+   if (!info)
       return false;
-   const uint8_t *raw = bytes;
+   if (!bytes || !supported(chip) ||
+       size != AGX_VDM_MESH_DISPATCH_LENGTH) {
+      memset(info, 0, sizeof(*info));
+      return false;
+   }
+
+   uint8_t raw[AGX_VDM_MESH_DISPATCH_LENGTH];
+   memcpy(raw, bytes, sizeof(raw));
+
    struct agx_vdm_mesh_dispatch_info tmp = {0};
    const uint32_t header = agx_load_le32(raw);
    tmp.primitive = (header >> 8) & 0xff;
    if ((header & ~UINT32_C(0xff00)) != AGX_VDM_MESH_DISPATCH_BASE ||
-       (tmp.primitive != 0 && tmp.primitive != 1 && tmp.primitive != 6))
+       (tmp.primitive != 0 && tmp.primitive != 1 && tmp.primitive != 6)) {
+      memset(info, 0, sizeof(*info));
       return false;
+   }
    for (unsigned i = 0; i < 3; i++) {
       tmp.threads[i] = agx_load_le32(raw + 4 + 4 * i);
       tmp.local_size[i] = agx_load_le32(raw + 16 + 4 * i);
    }
-   if (!valid_grid(&tmp))
+   if (!valid_grid(&tmp)) {
+      memset(info, 0, sizeof(*info));
       return false;
+   }
    *info = tmp;
    return true;
 }

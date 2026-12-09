@@ -43,12 +43,17 @@
  */
 #pragma once
 
+#include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "vulkan/vulkan_core.h"
 
 struct hk_cmd_buffer;
+struct vk_image;
+struct list_head;
 struct hk_cs;
 struct hk_device;
 struct hk_queue;
@@ -179,7 +184,20 @@ hk_sync_submit_stream_count_fits(const uint64_t sq_count[HK_SYNC_NUM_SQ])
 struct hk_sync_dep {
    struct hk_cs *cut;
    uint8_t prior;
+   /* Image bloom for attachment-only VDM->CDM/FRG barriers (0 or UINT64_MAX = all). */
+   uint64_t rpack_vdm_img_bloom;
 };
+
+static inline void
+hk_sync_dep_merge_prior(struct hk_sync_dep *dst, uint8_t prior, uint64_t bloom)
+{
+   if (prior & HK_SYNC_GFX) {
+      if ((dst->prior & HK_SYNC_GFX) && !dst->rpack_vdm_img_bloom)
+         dst->rpack_vdm_img_bloom = UINT64_MAX;
+      dst->rpack_vdm_img_bloom |= bloom ?: UINT64_MAX;
+   }
+   dst->prior |= prior;
+}
 
 /*
  * Represents a firmware timestamp request.  Handle is a kernel timestamp object
@@ -234,7 +252,16 @@ struct hk_stamp_copy {
  * inactive layers. A full X/Y area does not make those writes independent.
  * Record every attachment footprint, including complete writes that a later
  * pass may preserve. Order overlapping footprints when either pass preserves
- * pixels or layers. Complete independent writes retain no extra dependency.
+ * pixels or layers. Complete independent writes retain no extra dependency:
+ * the kernel runs the fragment work of this queue's renders in order, so the
+ * later of two complete writes lands last.
+ *
+ * That holds between renders only. An empty clear-only instance can be done
+ * as a compute fill instead (hk_optimize_empty_vdm()), and nothing orders a
+ * compute job against a render but a wait. Such an instance is ordered
+ * against every instance it shares a tile with, complete writes included:
+ * the footprints of the layers it fills are recorded as preserving
+ * (hk_sync_pass_fill()).
  * Footprints use 32x32-pixel cells, the largest tile (agx_select_tile_size); smaller tiles
  * nest inside them, so the test is conservative for every layout.
  *
@@ -248,7 +275,9 @@ struct hk_stamp_copy {
 #define HK_SYNC_RECENT_FOOTPRINTS 256
 
 struct hk_sync_footprint {
-   /* The hardware preserves pixels or inactive layers outside the API writes. */
+   /* The hardware preserves pixels or inactive layers outside the API writes,
+    * or the write is not a render (a clear done as a compute fill): either
+    * way the instance needs an order against every other writer of a tile. */
    bool preserve;
    /* It does so for the area or the layers: a partly covered tile, or layers
     * a sparse view mask skips. A footprint that preserves only because it
@@ -309,8 +338,10 @@ struct hk_sync_xfer_write {
 /* The destination of the transfer command being recorded. */
 struct hk_sync_xfer_dst {
    uint64_t lo, hi;
+   uint64_t img_bloom;
    bool valid;
    bool device_address;
+   bool img_bloom_known;
 };
 
 #define HK_SYNC_RECENT_VDM_ATT 64
@@ -385,9 +416,11 @@ struct hk_sync_stream {
    bool vtx_images;
    bool vtx_img_unsafe;
    uint8_t dep_ta_img_prior;
+   uint8_t dep_ta_cdm_img_prior;
    uint32_t vtx_images_epoch;
    uint64_t att_bloom;
    uint64_t vtx_img_bloom;
+   uint64_t xfer_img_bloom;
 
    /* A layout transition the driver records as work
     * (brl_sync_transition_begin()), or a stream one was merged into: a
@@ -398,11 +431,39 @@ struct hk_sync_stream {
     * what earlier dependencies ask of later transfer work. */
    bool brl_transition;
    uint8_t brl_carry;
+   /* Pre-rasterization helpers in a depth-only render do not access
+    * spilled color attachments on behalf of the fragment stages. */
+   bool depth_only_pre_gfx;
    /* 1..HK_HEAP_SLOTS when this stream belongs to a geometry-heap slot pass. */
    uint8_t heap_slot;
+   /* Pure ring-heap-slot reset post-graphics stream: carries no application
+    * work, queries, markers, or timestamps, so barriers do not wait on it and
+    * submission can defer it behind disjoint-slot CDM work. */
+   bool heap_reset_only;
+   /* A render packet can use several disjoint slots in one VDM stream. */
+   uint8_t packed_heap_slots;
 };
 
+static inline uint8_t
+hk_sync_stream_carry(const struct hk_sync_stream *stream, uint8_t kind)
+{
+   if (stream->brl_transition)
+      return stream->brl_carry;
+
+   uint8_t carry = hk_sync_full_kinds(kind);
+   if (stream->depth_only_pre_gfx)
+      carry &= ~HK_SYNC_GFX_FRAG;
+   return carry;
+}
+
 #define HK_HEAP_SLOTS 8u
+
+static inline uint8_t
+hk_sync_heap_slots(const struct hk_sync_stream *sync)
+{
+   return sync->packed_heap_slots |
+          (sync->heap_slot ? (1u << (sync->heap_slot - 1)) : 0);
+}
 
 /* Per-command-buffer state. */
 struct hk_sync_state {
@@ -424,6 +485,13 @@ struct hk_sync_state {
     * too, without becoming a requirement on work after the pass. */
    struct hk_sync_dep pass_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint32_t pass_start_seq;
+
+   /* Union of image-barrier blooms that raised req[HK_SYNC_GFX_IMG][CDM] (and
+    * pass_req[HK_SYNC_GFX_IMG][CDM]). Zero if none, UINT64_MAX if unclassified
+    * or unsafe. Used by hk_sync_vertex_images_bloom() to avoid stalling TA on
+    * compute/transfer image barriers targeting disjoint images. */
+   uint64_t cdm_img_bloom;
+   uint64_t pass_cdm_img_bloom;
 
    /* Dependencies added to every stream created while set. Used for the
     * driver's own passes that continue a render (resolves). */
@@ -451,18 +519,26 @@ struct hk_sync_state {
 
    /* Kind for streams created now. 0 infers from the recording context. */
    uint8_t kind_override;
+   bool oq_single_render_post_gfx;
+   bool heap_reset_recording;
 
    /* Depth of transfer entry points on the stack. */
    uint16_t xfer_depth;
 
    /* G17P transfer writes not yet ordered before graphics (see
     * hk_sync_xfer_write): the destination of the transfer being recorded,
-    * the noted writes, and the latest stream with a write any graphics work
-    * may access. xfer_version changes whenever the notes do. */
+    * the count of noted writes (stored in xfer_writes[] at the tail), and the
+    * latest stream with a write any graphics work may access. xfer_version
+    * changes whenever the notes do. */
    struct hk_sync_xfer_dst xfer_dst;
-   struct hk_sync_xfer_write xfer_writes[HK_SYNC_XFER_WRITES];
    uint8_t xfer_write_count;
    struct hk_cs *xfer_any;
+   /* Bounding VA range [xfer_min_lo, xfer_max_hi) across xfer_writes[] (0..0
+    * when xfer_write_count == 0) and the latest stream across all pending
+    * transfer writes (both xfer_writes[] and xfer_any). */
+   uint64_t xfer_min_lo;
+   uint64_t xfer_max_hi;
+   struct hk_cs *xfer_latest_cs;
    uint32_t xfer_version;
 
    /* Draw-state slices the last draw-time check found no noted write in:
@@ -502,22 +578,28 @@ struct hk_sync_state {
     * carrier (hk_sync_flush_lead_timestamp()). */
    struct agx_timestamp_req lead_ts;
    uint8_t lead_scope;
+   /* A first render stream that took a graphics-scoped leading timestamp
+    * (lead_scope & HK_SYNC_GFX): its vertex-half wait is deferred until the
+    * render closes (hk_sync_resolve_lead_ts()), when a heavy geometry render
+    * detaches lead_ts onto a preceding timestamp-only compute carrier so TA
+    * can overlap earlier fragment work while FRAG remains ordered after it. */
+   struct hk_cs *lead_ts_vdm;
+   struct hk_sync_dep lead_ts_dep[HK_SYNC_NUM_SQ];
    bool has_unordered_start_ts;
    bool has_gpu_query_reset;
 
    /* Recording the commands of an acceleration-structure build
     * (hk_sync_barrier()). */
    bool as_build;
+   /* The compute stream the latest acceleration-structure build ended in,
+    * and its launch count then (hk_sync_note_as_build_end()). */
+   struct hk_cs *as_build_end_cs;
+   uint32_t as_build_end_cmds;
 
    /* Timestamps written as copies of an earlier end stamp
     * (hk_sync_write_timestamp()), and the latest stream on each subqueue
-    * whose stamp they read. They are recorded in one launch in a
-    * timestamp-only compute stream ordered after those streams: the next
-    * timestamp carrier that follows them anyway, or a command of their own
-    * before the next query command or event write, at the end of the
-    * command buffer, or when the batch is full
-    * (hk_sync_flush_stamp_copies()). */
-   struct hk_stamp_copy stamp_copies[HK_SYNC_STAMP_COPIES];
+    * whose stamp they read. Entries live in stamp_copies[] at the tail,
+    * bounded by stamp_copy_count. */
    uint8_t stamp_copy_count;
    /* A later timestamp was placed on a stream without flushing the pending
     * copies first (for example inside a render pass, or on a pass-merge
@@ -532,10 +614,10 @@ struct hk_sync_state {
     * after this submission's work (hk_sync_host_flush_prefix()). */
    uint8_t host_flush_kinds;
 
-   /* Tile hazards: attachment footprints of the open pass instance and
-    * the latest earlier render stream it shares a tile with. The command
-    * buffer keeps the recorded instances (hk_cmd_buffer::sync_pass_records). */
-   struct hk_sync_footprint pass_fp[HK_SYNC_MAX_PASS_FOOTPRINTS];
+   /* Tile hazards: attachment footprints of the open pass instance (stored in
+    * pass_fp[] at the tail, bounded by pass_fp_count) and the latest earlier
+    * render stream it shares a tile with. The command buffer keeps the
+    * recorded instances (hk_cmd_buffer::sync_pass_records). */
    uint8_t pass_fp_count;
    struct hk_cs *pass_tile_wait[HK_SYNC_NUM_SQ];
    /* The latest earlier render that only the fragment half waits for: it
@@ -572,10 +654,30 @@ struct hk_sync_state {
     * HK_SYNC_GFX_MEM. */
    bool has_alias_image_render;
    uint32_t buffer_alias_mem_gen;
+
+   /* Count-guarded tail arrays skipped by hk_sync_reset(): every entry is
+    * overwritten via a full struct assignment before its count advances, and
+    * every reader stays below *_count. */
+   struct hk_stamp_copy stamp_copies[HK_SYNC_STAMP_COPIES];
+   struct hk_sync_footprint pass_fp[HK_SYNC_MAX_PASS_FOOTPRINTS];
+   struct hk_sync_xfer_write xfer_writes[HK_SYNC_XFER_WRITES];
 };
 
+#define HK_SYNC_RETIRED_RING 64
+
+struct hk_sync_retired {
+   uint64_t point;
+   uint64_t ord[HK_SYNC_NUM_SQ];
+};
+
+struct hk_sync_queue_undo;
+
 /* Per-queue state: kinds of streams ever submitted on each subqueue. A
- * dependency on earlier submits of a kind that never ran is no dependency. */
+ * dependency on earlier submits of a kind that never ran is no dependency.
+ *
+ * All scalar fields precede `undo` so submission rollback snapshots only the
+ * compact scalar prefix and logs individual writes to the three tail ring
+ * buffers instead of copying the entire ~19 KiB struct on every submit. */
 struct hk_sync_queue {
    uint8_t ever[HK_SYNC_NUM_SQ];
    uint8_t heap_slot_ever[HK_SYNC_NUM_SQ];
@@ -586,27 +688,9 @@ struct hk_sync_queue {
     * vertex half depends on no earlier render can order only its fragment
     * half after the serialized prefix. */
    bool stage_overlap;
-   uint64_t submitted[HK_SYNC_NUM_SQ];
-   /* Exact priors: every command of the submission being resolved waits
-    * through these ordinals (same-queue semaphore waits, hk_gpu_waits.h).
-    * Set by the submitter around hk_sync_resolve_submit_ex() and
-    * hk_sync_host_flush_prefix(), zero otherwise. */
-   uint64_t wait_floor[HK_SYNC_NUM_SQ];
-   uint64_t last_absolute[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
-   uint64_t tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
-   uint64_t last_heap_slot[HK_HEAP_SLOTS][HK_SYNC_NUM_SQ];
-   /* G17P: the largest whole render prefix of a render submitted without
-    * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS (hk_drm_g17p_tiling_ordered()). */
-   uint64_t ta_cover;
-
-   /* Tile hazards across submissions: a ring of the footprints recently
-    * submitted on this queue. An entry is live until the queue timeline
-    * reaches its point. `evicted` is the latest point of an entry the ring
-    * dropped, which keeps the check conservative while that point is live. */
-   struct hk_sync_recent recent[HK_SYNC_RECENT_FOOTPRINTS];
-   uint32_t recent_next, recent_count;
-   uint64_t recent_max, evicted;
-   uint64_t recent_last_point;
+   /* Union of image-barrier blooms carried by tail[HK_SYNC_GFX_IMG][CDM];
+    * cleared when that tail retires. */
+   uint64_t tail_cdm_img_bloom;
    bool recent_non_monotonic;
    /* Complete writes need no preservation query against other complete
     * writes, including entries evicted from the bounded ring: only a
@@ -622,26 +706,139 @@ struct hk_sync_queue {
     * tiles an earlier render stores waits for it in its fragment half alone
     * (hk_sync.h, tile hazards). */
    bool load_hazard_frag;
+
+   uint32_t recent_next, recent_count;
+   uint32_t recent_vdm_att_next, recent_vdm_att_count;
+   uint32_t retired_next, retired_count;
+
+   uint64_t submitted[HK_SYNC_NUM_SQ];
+   /* Exact priors: every command of the submission being resolved waits
+    * through these ordinals (same-queue semaphore waits, hk_gpu_waits.h).
+    * Set by the submitter around hk_sync_resolve_submit_ex() and
+    * hk_sync_host_flush_prefix(), zero otherwise. */
+   uint64_t wait_floor[HK_SYNC_NUM_SQ];
+   uint64_t last_absolute[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   uint64_t tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
+   uint64_t last_heap_slot[HK_HEAP_SLOTS][HK_SYNC_NUM_SQ];
+   /* G17P: the largest whole render prefix of a render submitted without
+    * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS (hk_drm_g17p_tiling_ordered()). */
+   uint64_t ta_cover;
+   uint64_t recent_max, evicted;
+   uint64_t recent_last_point;
    uint64_t last_preserve, evicted_preserve;
+   uint64_t recent_vdm_att_evicted;
+   uint64_t retired_ord[HK_SYNC_NUM_SQ];
+   uint64_t retired_checked_completed;
+
+   /* Active per-submit undo log while hk_sync_resolve_submit_ex() mutates
+    * the tail rings below; NULL at all other times. */
+   struct hk_sync_queue_undo *undo;
+
+   /* Tile hazards across submissions: a ring of the footprints recently
+    * submitted on this queue. An entry is live until the queue timeline
+    * reaches its point. `evicted` is the latest point of an entry the ring
+    * dropped, which keeps the check conservative while that point is live. */
+   struct hk_sync_recent recent[HK_SYNC_RECENT_FOOTPRINTS];
    /* Recent VDM renders' attachment blooms for exact-image HK_SYNC_GFX_IMG
     * narrowing across submissions. */
    struct hk_sync_vdm_att recent_vdm_att[HK_SYNC_RECENT_VDM_ATT];
-   uint32_t recent_vdm_att_next, recent_vdm_att_count;
-   uint64_t recent_vdm_att_evicted;
-
    /* Retired-ordinal map for exact priors: each entry pairs a queue timeline
     * point with the submitted VDM/CDM ordinals through that submission. Once
     * `completed >= point`, every ordinal up to `ord[sq]` has retired and can
     * be pruned to 0. */
-#define HK_SYNC_RETIRED_RING 64
-   struct {
-      uint64_t point;
-      uint64_t ord[HK_SYNC_NUM_SQ];
-   } retired[HK_SYNC_RETIRED_RING];
-   uint32_t retired_next, retired_count;
-   uint64_t retired_ord[HK_SYNC_NUM_SQ];
-   uint64_t retired_checked_completed;
+   struct hk_sync_retired retired[HK_SYNC_RETIRED_RING];
 };
+
+static_assert(
+   offsetof(struct hk_sync_queue, undo) +
+         sizeof(((struct hk_sync_queue *)0)->undo) ==
+      offsetof(struct hk_sync_queue, recent) &&
+   offsetof(struct hk_sync_queue, recent) +
+         sizeof(((struct hk_sync_queue *)0)->recent) ==
+      offsetof(struct hk_sync_queue, recent_vdm_att) &&
+   offsetof(struct hk_sync_queue, recent_vdm_att) +
+         sizeof(((struct hk_sync_queue *)0)->recent_vdm_att) ==
+      offsetof(struct hk_sync_queue, retired) &&
+   offsetof(struct hk_sync_queue, retired) +
+         sizeof(((struct hk_sync_queue *)0)->retired) ==
+      sizeof(struct hk_sync_queue),
+   "hk_sync_queue tail must contain only the logged ring buffers");
+
+#define HK_SYNC_UNDO_RECENT_INLINE 32
+#define HK_SYNC_UNDO_VDM_ATT_INLINE 32
+#define HK_SYNC_UNDO_RETIRED_INLINE 4
+
+struct hk_sync_undo_recent {
+   uint16_t idx;
+   struct hk_sync_recent val;
+};
+
+struct hk_sync_undo_vdm_att {
+   uint8_t idx;
+   struct hk_sync_vdm_att val;
+};
+
+struct hk_sync_undo_retired {
+   uint8_t idx;
+   struct hk_sync_retired val;
+};
+
+/* Per-queue rollback record for submissions the kernel may refuse without
+ * touching outputs (DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED). Common
+ * submissions snapshot only the scalar prefix and log the few ring slots
+ * mutated during hk_sync_resolve_submit_ex(); giant submissions lazily
+ * reconstruct a full-ring backup in the embedded fallback buffers without
+ * allocating. */
+struct hk_sync_queue_undo {
+   /* Rounded up to whole uint64_t slots so ABIs where alignof(uint64_t) == 4
+    * (e.g. 32-bit x86 FEX guest builds) still cover the entire scalar prefix
+    * when offsetof(struct hk_sync_queue, undo) is 4 mod 8. */
+   uint64_t scalars[(offsetof(struct hk_sync_queue, undo) +
+                     sizeof(uint64_t) - 1) /
+                    sizeof(uint64_t)];
+
+   uint8_t recent_count;
+   uint8_t vdm_att_count;
+   uint8_t retired_count;
+   bool recent_full_saved;
+   bool vdm_att_full_saved;
+   bool retired_full_saved;
+
+   struct hk_sync_undo_recent recent_saved[HK_SYNC_UNDO_RECENT_INLINE];
+   struct hk_sync_undo_vdm_att vdm_att_saved[HK_SYNC_UNDO_VDM_ATT_INLINE];
+   struct hk_sync_undo_retired retired_saved[HK_SYNC_UNDO_RETIRED_INLINE];
+
+   struct hk_sync_recent recent_full[HK_SYNC_RECENT_FOOTPRINTS];
+   struct hk_sync_vdm_att vdm_att_full[HK_SYNC_RECENT_VDM_ATT];
+   struct hk_sync_retired retired_full[HK_SYNC_RETIRED_RING];
+};
+
+static_assert(sizeof(((struct hk_sync_queue_undo *)0)->scalars) >=
+                 offsetof(struct hk_sync_queue, undo),
+              "hk_sync_queue_undo scalar buffer must cover the scalar prefix");
+
+static inline void
+hk_sync_queue_undo_begin(struct hk_sync_queue *q, struct hk_sync_queue_undo *u)
+{
+   assert(!q->undo);
+   memcpy(u->scalars, q, offsetof(struct hk_sync_queue, undo));
+   u->recent_count = 0;
+   u->vdm_att_count = 0;
+   u->retired_count = 0;
+   u->recent_full_saved = false;
+   u->vdm_att_full_saved = false;
+   u->retired_full_saved = false;
+   q->undo = u;
+}
+
+static inline void
+hk_sync_queue_undo_end(struct hk_sync_queue *q)
+{
+   q->undo = NULL;
+}
+
+void hk_sync_queue_undo_rollback(struct hk_sync_queue *q,
+                                 const struct hk_sync_queue_undo *u);
 
 void hk_sync_reset(struct hk_cmd_buffer *cmd);
 
@@ -741,6 +938,13 @@ uint8_t hk_sync_take_host_flush(struct hk_cmd_buffer *cmd);
  * complete before any later stream of the destination kinds starts. */
 void hk_sync_barrier(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
                      uint8_t dst_kinds);
+uint64_t hk_image_att_bloom(const struct vk_image *image);
+void hk_sync_pipeline_barrier_info(struct hk_cmd_buffer *cmd,
+                                   const VkDependencyInfo *info,
+                                   bool image_class);
+void hk_sync_pass_pipeline_barrier(struct hk_cmd_buffer *cmd,
+                                   const VkDependencyInfo *info,
+                                   bool image_class);
 void hk_sync_pass_barrier(struct hk_cmd_buffer *cmd, uint8_t src_kinds,
                          uint8_t dst_kinds);
 
@@ -802,6 +1006,7 @@ struct hk_cs *hk_sync_get_cs_after(struct hk_cmd_buffer *cmd,
  * command that follows cannot run before the stamp is taken. */
 void hk_sync_end_cs_if_timestamped(struct hk_cmd_buffer *cmd);
 void hk_sync_end_cs_if_gfx_waits(struct hk_cmd_buffer *cmd);
+void hk_sync_note_as_build_end(struct hk_cmd_buffer *cmd);
 
 /* Timestamps. */
 void hk_sync_write_timestamp(struct hk_cmd_buffer *cmd,
@@ -841,14 +1046,11 @@ hk_sync_xfer_pending(const struct hk_sync_state *st)
    return st->xfer_write_count || st->xfer_any;
 }
 
-/* The latest stream of best and the noted streams that write [lo, hi). */
-struct hk_cs *hk_sync_xfer_match(const struct hk_cmd_buffer *cmd,
-                                 uint64_t lo, uint64_t hi, struct hk_cs *best);
-
-/* The latest stream of best and every noted stream: graphics work that may
- * access memory this command buffer cannot see. */
-struct hk_cs *hk_sync_xfer_match_all(const struct hk_cmd_buffer *cmd,
-                                     struct hk_cs *best);
+/* Out-of-line scan of xfer_writes[]; callers use inline hk_sync_xfer_match()
+ * and hk_sync_xfer_match_all() in hk_cmd_buffer.h. */
+struct hk_cs *hk_sync_xfer_match_slow(const struct hk_cmd_buffer *cmd,
+                                      uint64_t lo, uint64_t hi,
+                                      struct hk_cs *best);
 
 /* Order the prefix of the compute subqueue up to cs before every graphics
  * stream from now on, including the open render and its pre-graphics stream.
@@ -869,6 +1071,9 @@ void hk_sync_end_rendering(struct hk_cmd_buffer *cmd, bool suspending);
 void hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_heap_used(struct hk_cmd_buffer *cmd);
 void hk_sync_heap_slot_used(struct hk_cmd_buffer *cmd, uint8_t slot);
+void hk_sync_promote_heap_reset(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+bool hk_sync_cs_is_deferrable_heap_reset(const struct hk_queue *queue,
+                                         const struct hk_cs *cs);
 
 /* Tile hazards: a written attachment of the pass instance being begun, then
  * the end of the list, before the instance creates its first stream. */
@@ -878,11 +1083,26 @@ void hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
                             VkRect2D area, bool preserve_layers,
                             bool preserve_load);
 void hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd);
+/* The open pass instance's clear of the layers [layer0, layer1) of this
+ * attachment level is done as a compute fill, before
+ * hk_sync_replace_render(). */
+void hk_sync_pass_fill(struct hk_cmd_buffer *cmd, const void *image,
+                       uint32_t level, uint32_t layer0, uint32_t layer1);
 
 /* hk_device::load_hazard_frag, false without a device (unit fixtures). */
 bool hk_sync_load_hazard_frag(const struct hk_device *dev);
+/* An empty render `from` of the open pass instance is replaced by the compute
+ * fills recorded after the position `after` of the control stream list: they
+ * take over its waits and its place in the instance's footprints. */
 void hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
-                            struct hk_cs *into);
+                            const struct list_head *after);
+/* The compute fills recorded after the position `after` of the control
+ * stream list write the whole of a single-level, single-layer image for a
+ * clear-only pass instance that has ended (a deferred clear recorded as a
+ * fill). Orders them against the other writers of the image's tiles. */
+void hk_sync_flushed_fill(struct hk_cmd_buffer *cmd,
+                          const struct list_head *after, const void *image,
+                          uint32_t width, uint32_t height);
 void hk_sync_apply_dep(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                        const struct hk_sync_dep dep[HK_SYNC_NUM_SQ]);
 /* Whether a submission records tile-hazard footprints, and whether the
@@ -925,6 +1145,8 @@ void hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * resolve differently at each occurrence. Unless out is NULL, it receives
  * one entry per stream occurrence in submission order. Simultaneous-use
  * command buffers require out and keep their recorded streams immutable.
+ * *tail_raised_out says whether the queue tail rose where it orders a later
+ * submission's leading top-of-pipe timestamp (hk_queue::drm.last_tail_point).
  */
 bool hk_sync_resolve_submit_ex(struct hk_queue *queue,
                                struct hk_cmd_buffer *const *cmdbufs,

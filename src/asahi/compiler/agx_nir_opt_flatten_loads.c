@@ -10,6 +10,8 @@
 #include "nir_intrinsics.h"
 #include "nir_intrinsics_indices.h"
 #include "util/hash_table.h"
+#include "util/set.h"
+#include "util/sparse_bitset.h"
 
 /*
  * Flatten small uniform ifs whose arms load from memory.
@@ -48,10 +50,19 @@
  * condition), so the result is unchanged; what the untaken arm's loads return
  * is discarded by the selects.
  *
- * Only ifs with a uniform condition whose arms are single blocks of at most
- * `limit` counted instructions and `max_loads` memory reads, both arms
- * together, are flattened: the untaken arm's work is executed too, and a
- * large arm costs more than the branch saves.
+ * Flattening handles two cases:
+ *  - Uniform ifs whose arms are single blocks of at most `limit` counted
+ *    instructions and `max_loads` memory reads, both arms together: the
+ *    untaken arm's work is executed too, so a large arm costs more than the
+ *    branch saves. Uniform 4/2/1 binary-tail cascades emitted by
+ *    agx_nir_unroll_runtime_loops() are skipped locally so redirected
+ *    dummy-page loads do not undo exact-tail optimization.
+ *  - Bursts of at least 4 sibling single-load divergent ifs in the same CF
+ *    list (each with one empty arm, one non-constant-buffer data load, at
+ *    most MIN2(limit, 24) counted ops, and bounded live divergent register
+ *    pressure entering the burst), where flattening replaces >= 4 serial
+ *    control-flow load-wait barriers with back-to-back overlapping loads
+ *    without pushing register-heavy kernels past AGX3 occupancy cliffs.
  *
  * agx_nir_opt_flatten_short_circuit_uniform_loads() handles one divergent
  * shape too, the second operand of a short-circuit && or || that reads
@@ -317,8 +328,28 @@ reads_memory(nir_intrinsic_instr *intr)
 }
 
 struct arm_cost {
-   unsigned count, loads, redirects;
+   unsigned count, loads, redirects, data_loads;
+   bool has_const_global;
 };
+
+/* Whether an ALU op may be speculated across an untaken branch or hoisted out
+ * of conditional arms. Integer division/modulo can trap or produce UB on a
+ * zero divisor (or INT_MIN / -1), and nir_instr_can_speculate() admits all ALU
+ * ops unconditionally. */
+static bool
+alu_op_can_speculate(nir_op op)
+{
+   switch (op) {
+   case nir_op_idiv:
+   case nir_op_udiv:
+   case nir_op_imod:
+   case nir_op_umod:
+   case nir_op_irem:
+      return false;
+   default:
+      return true;
+   }
+}
 
 /* Whether every instruction of `block` may run with its if's condition false
  * once its loads are redirected. Adds its instructions, memory reads and
@@ -333,6 +364,8 @@ arm_is_flattenable(nir_shader *shader, nir_block *block, struct arm_cost *cost)
          break;
 
       case nir_instr_type_alu:
+         if (!alu_op_can_speculate(nir_instr_as_alu(instr)->op))
+            return false;
          cost->count++;
          break;
 
@@ -341,6 +374,13 @@ arm_is_flattenable(nir_shader *shader, nir_block *block, struct arm_cost *cost)
          if (nir_intrinsic_has_access(intr) &&
              (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
             return false;
+
+         if (is_redirectable_load(intr) &&
+             intr->intrinsic != nir_intrinsic_load_global_constant)
+            cost->data_loads++;
+
+         if (intr->intrinsic == nir_intrinsic_load_global_constant)
+            cost->has_const_global = true;
 
          if (load_needs_redirect(shader, intr)) {
             cost->redirects++;
@@ -427,15 +467,17 @@ alu_op_is_commutative_int(nir_op op)
 }
 
 static bool
-same_pure_expr(nir_def *a, nir_def *b, nir_block *then_block,
-               nir_block *else_block, unsigned depth, unsigned *budget)
+same_pure_expr(nir_def *a, nir_def *b, nir_block *prev_block,
+               nir_block *then_block, nir_block *else_block, unsigned depth,
+               unsigned *budget)
 {
    if (*budget == 0)
       return false;
    (*budget)--;
 
    if (a == b)
-      return def_outside_if_arms(a, then_block, else_block);
+      return def_outside_if_arms(a, then_block, else_block) &&
+             nir_block_dominates(nir_def_block(a), prev_block);
 
    if (depth == 0 || a->bit_size != b->bit_size ||
        a->num_components != b->num_components)
@@ -462,7 +504,8 @@ same_pure_expr(nir_def *a, nir_def *b, nir_block *then_block,
 
    nir_alu_instr *aa = nir_instr_as_alu(ia);
    nir_alu_instr *ab = nir_instr_as_alu(ib);
-   if (aa->op != ab->op || aa->fp_math_ctrl != ab->fp_math_ctrl ||
+   if (!alu_op_can_speculate(aa->op) || aa->op != ab->op ||
+       aa->fp_math_ctrl != ab->fp_math_ctrl ||
        aa->no_signed_wrap != ab->no_signed_wrap ||
        aa->no_unsigned_wrap != ab->no_unsigned_wrap)
       return false;
@@ -472,8 +515,8 @@ same_pure_expr(nir_def *a, nir_def *b, nir_block *then_block,
    for (unsigned i = 0; i < n; ++i) {
       unsigned comps = nir_ssa_alu_instr_src_components(aa, i);
       if (memcmp(aa->src[i].swizzle, ab->src[i].swizzle, comps) != 0 ||
-          !same_pure_expr(aa->src[i].src.ssa, ab->src[i].src.ssa, then_block,
-                          else_block, depth - 1, budget)) {
+          !same_pure_expr(aa->src[i].src.ssa, ab->src[i].src.ssa, prev_block,
+                          then_block, else_block, depth - 1, budget)) {
          direct = false;
          break;
       }
@@ -487,10 +530,10 @@ same_pure_expr(nir_def *a, nir_def *b, nir_block *then_block,
       if (c0 == c1 &&
           memcmp(aa->src[0].swizzle, ab->src[1].swizzle, c0) == 0 &&
           memcmp(aa->src[1].swizzle, ab->src[0].swizzle, c1) == 0 &&
-          same_pure_expr(aa->src[0].src.ssa, ab->src[1].src.ssa, then_block,
-                         else_block, depth - 1, budget) &&
-          same_pure_expr(aa->src[1].src.ssa, ab->src[0].src.ssa, then_block,
-                         else_block, depth - 1, budget))
+          same_pure_expr(aa->src[0].src.ssa, ab->src[1].src.ssa, prev_block,
+                         then_block, else_block, depth - 1, budget) &&
+          same_pure_expr(aa->src[1].src.ssa, ab->src[0].src.ssa, prev_block,
+                         then_block, else_block, depth - 1, budget))
          return true;
    }
 
@@ -552,7 +595,7 @@ sink_common_store_shared(nir_builder *b, nir_block *block)
       return false;
 
    nir_block *prev_block = nir_cf_node_as_block(nir_cf_node_prev(prev_node));
-   if (nir_block_ends_in_jump(prev_block))
+   if (!nir_block_is_reachable(prev_block) || nir_block_ends_in_jump(prev_block))
       return false;
 
    nir_if *nif = nir_cf_node_as_if(prev_node);
@@ -593,8 +636,8 @@ sink_common_store_shared(nir_builder *b, nir_block *block)
       return false;
 
    unsigned expr_budget = 64;
-   if (!same_pure_expr(ts->src[1].ssa, es->src[1].ssa, then_block, else_block,
-                       8, &expr_budget))
+   if (!same_pure_expr(ts->src[1].ssa, es->src[1].ssa, prev_block, then_block,
+                       else_block, 8, &expr_budget))
       return false;
 
    b->cursor = nir_before_cf_node(&nif->cf_node);
@@ -626,9 +669,363 @@ sink_common_store_shared(nir_builder *b, nir_block *block)
    return true;
 }
 
+/* Divergent small single-load guarded if eligible as part of a sibling
+ * tile-load burst (>= 4 in one CF list). Excludes load_global_constant so UBO
+ * reads remain intact for agx3_nir_lower_uniform_dma. */
+static bool
+is_divergent_burst_if(nir_shader *shader, nir_if *nif,
+                      const struct flatten_options *options)
+{
+   if (nif->control == nir_selection_control_dont_flatten ||
+       !nir_src_is_divergent(&nif->condition))
+      return false;
+
+   nir_block *prev_block = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+   if (!nir_block_is_reachable(prev_block) || nir_block_ends_in_jump(prev_block))
+      return false;
+
+   nir_block *then_block = nir_if_first_then_block(nif);
+   nir_block *else_block = nir_if_first_else_block(nif);
+   if (nir_if_last_then_block(nif) != then_block ||
+       nir_if_last_else_block(nif) != else_block)
+      return false;
+
+   struct arm_cost tcost = {0}, ecost = {0};
+   if (!arm_is_flattenable(shader, then_block, &tcost) ||
+       !arm_is_flattenable(shader, else_block, &ecost))
+      return false;
+
+   unsigned total_loads = tcost.loads + ecost.loads;
+   unsigned total_data_loads = tcost.data_loads + ecost.data_loads;
+   unsigned total_count = tcost.count + ecost.count;
+   bool has_const_global = tcost.has_const_global || ecost.has_const_global;
+
+   return total_data_loads == 1 && total_loads <= 2 &&
+          total_loads <= options->max_loads &&
+          total_count <= MIN2(options->limit, 24u) && !has_const_global &&
+          (tcost.count == 0 || ecost.count == 0);
+}
+
+static bool
+block_breaks_burst_run(nir_block *block)
+{
+   nir_foreach_instr(instr, block) {
+      switch (instr->type) {
+      case nir_instr_type_alu:
+      case nir_instr_type_load_const:
+      case nir_instr_type_undef:
+      case nir_instr_type_phi:
+         break;
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_shared) {
+            if (nir_intrinsic_access(intr) & ACCESS_VOLATILE)
+               return true;
+            break;
+         }
+         if (nir_intrinsic_can_reorder(intr))
+            break;
+         return true;
+      }
+      default:
+         return true;
+      }
+   }
+   return false;
+}
+
+static unsigned
+live_divergent_hgprs(const struct u_sparse_bitset *live,
+                     const uint8_t *def_hgprs, unsigned ssa_alloc)
+{
+   unsigned total = 0;
+   U_SPARSE_BITSET_FOREACH_SET(live, idx) {
+      if (idx < ssa_alloc)
+         total += def_hgprs[idx];
+   }
+   return total;
+}
+
+static bool
+collect_def_hgprs(nir_def *def, void *state)
+{
+   uint8_t *def_hgprs = state;
+   nir_instr *instr = nir_def_instr(def);
+   if (!def->divergent || instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef)
+      return true;
+   unsigned h = def->num_components * DIV_ROUND_UP(def->bit_size, 16);
+   def_hgprs[def->index] = (uint8_t)MIN2(h, 255u);
+   return true;
+}
+
+/* Cap the divergent half-register pressure live into a burst so speculative
+ * flattening never pushes a register-heavy kernel (such as cooperative-matrix
+ * GEMM) past AGX3's 104/128-GPR occupancy cliff. */
+#define AGX_BURST_MAX_LIVE_HGPRS 64u
+
+static bool
+burst_entry_pressure_ok(nir_if *first_if, const uint8_t *def_hgprs,
+                        unsigned ssa_alloc)
+{
+   nir_block *entry =
+      nir_cf_node_as_block(nir_cf_node_prev(&first_if->cf_node));
+   return live_divergent_hgprs(&entry->live_out, def_hgprs, ssa_alloc) <=
+          AGX_BURST_MAX_LIVE_HGPRS;
+}
+
+static void
+flush_burst_run(struct set *burst_ifs, nir_if **run, unsigned *run_len,
+                bool *overflow_admitted, const uint8_t *def_hgprs,
+                unsigned ssa_alloc)
+{
+   /* Require a contiguous run of >= 4 guarded loads (separated only by pure
+    * ALU or non-volatile store_shared, with no barriers or other CF nodes)
+    * before speculatively flattening divergent ifs: isolated 1-3 loads rarely
+    * amortize zero-page redirection on cold lanes, whereas >= 4 consecutive
+    * tile loads remove >= 4 serial load-wait barriers so global latencies
+    * overlap back-to-back and common tile-address ALU can hoist. */
+   if (*run_len >= 4 && !*overflow_admitted &&
+       burst_entry_pressure_ok(run[0], def_hgprs, ssa_alloc)) {
+      for (unsigned i = 0; i < *run_len; ++i)
+         _mesa_set_add(burst_ifs, run[i]);
+   }
+   *run_len = 0;
+   *overflow_admitted = false;
+}
+
+static void
+collect_burst_ifs(nir_shader *shader, struct exec_list *cf_list,
+                  const struct flatten_options *options, struct set *burst_ifs,
+                  const uint8_t *def_hgprs, unsigned ssa_alloc)
+{
+   nir_if *run[64];
+   unsigned run_len = 0;
+   bool overflow_admitted = false;
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block) {
+         if (block_breaks_burst_run(nir_cf_node_as_block(node)))
+            flush_burst_run(burst_ifs, run, &run_len, &overflow_admitted,
+                            def_hgprs, ssa_alloc);
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (is_divergent_burst_if(shader, nif, options)) {
+            if (run_len < ARRAY_SIZE(run)) {
+               run[run_len++] = nif;
+            } else {
+               if (!overflow_admitted) {
+                  if (burst_entry_pressure_ok(run[0], def_hgprs, ssa_alloc)) {
+                     for (unsigned i = 0; i < run_len; ++i)
+                        _mesa_set_add(burst_ifs, run[i]);
+                     _mesa_set_add(burst_ifs, nif);
+                  }
+                  overflow_admitted = true;
+               } else if (burst_entry_pressure_ok(run[0], def_hgprs, ssa_alloc)) {
+                  _mesa_set_add(burst_ifs, nif);
+               }
+            }
+         } else {
+            flush_burst_run(burst_ifs, run, &run_len, &overflow_admitted,
+                            def_hgprs, ssa_alloc);
+         }
+         collect_burst_ifs(shader, &nif->then_list, options, burst_ifs,
+                           def_hgprs, ssa_alloc);
+         collect_burst_ifs(shader, &nif->else_list, options, burst_ifs,
+                           def_hgprs, ssa_alloc);
+      } else if (node->type == nir_cf_node_loop) {
+         flush_burst_run(burst_ifs, run, &run_len, &overflow_admitted,
+                         def_hgprs, ssa_alloc);
+         collect_burst_ifs(shader, &nir_cf_node_as_loop(node)->body, options,
+                           burst_ifs, def_hgprs, ssa_alloc);
+      }
+   }
+   flush_burst_run(burst_ifs, run, &run_len, &overflow_admitted, def_hgprs,
+                   ssa_alloc);
+}
+
+/* Match val == base + delta via 1..4 chained constant-offset iadd ops. */
+static bool
+match_iv_step(nir_def *val, nir_def *base, int64_t *delta_out)
+{
+   int64_t total = 0;
+   nir_def *cur = val;
+   for (unsigned depth = 0; depth < 4 && cur != base; ++depth) {
+      nir_instr *instr = nir_def_instr(cur);
+      if (instr->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op != nir_op_iadd)
+         return false;
+      nir_scalar s0 =
+         nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+      nir_scalar s1 =
+         nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      if (nir_scalar_is_const(s1)) {
+         total += nir_scalar_as_int(s1);
+         cur = alu->src[0].src.ssa;
+      } else if (nir_scalar_is_const(s0)) {
+         total += nir_scalar_as_int(s0);
+         cur = alu->src[1].src.ssa;
+      } else {
+         return false;
+      }
+   }
+   if (cur != base || total == 0)
+      return false;
+   *delta_out = total;
+   return true;
+}
+
+static bool
+cond_compares_iv(nir_def *cond, nir_def *iv, unsigned depth)
+{
+   nir_instr *ci = nir_def_instr(cond);
+   if (ci->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(ci);
+   switch (alu->op) {
+   case nir_op_ilt:
+   case nir_op_ult:
+   case nir_op_ige:
+   case nir_op_uge:
+   case nir_op_ieq:
+   case nir_op_ine:
+      return alu->src[0].src.ssa == iv || alu->src[1].src.ssa == iv;
+   case nir_op_ior:
+   case nir_op_iand:
+      return depth > 0 &&
+             (cond_compares_iv(alu->src[0].src.ssa, iv, depth - 1) ||
+              cond_compares_iv(alu->src[1].src.ssa, iv, depth - 1));
+   case nir_op_inot:
+      return depth > 0 && cond_compares_iv(alu->src[0].src.ssa, iv, depth - 1);
+   default:
+      return false;
+   }
+}
+
+static bool
+is_uniform_single_then_if(nir_if *nif)
+{
+   if (nir_src_is_divergent(&nif->condition))
+      return false;
+   nir_block *tb = nir_if_first_then_block(nif);
+   nir_block *eb = nir_if_first_else_block(nif);
+   if (nir_if_last_then_block(nif) != tb || nir_if_last_else_block(nif) != eb)
+      return false;
+   return exec_list_is_empty(&eb->instr_list);
+}
+
+static bool
+match_tail_iv_step_if(nir_if *nif, nir_def *expected_iv,
+                      nir_def **iv_out_out, int64_t *delta_out)
+{
+   if (!is_uniform_single_then_if(nif))
+      return false;
+
+   nir_block *tb = nir_if_first_then_block(nif);
+   nir_block *eb = nir_if_first_else_block(nif);
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   nir_foreach_phi(phi, merge) {
+      if (phi->def.num_components != 1 || phi->def.bit_size != 32)
+         continue;
+      nir_phi_src *ts = nir_phi_get_src_from_block(phi, tb);
+      nir_phi_src *es = nir_phi_get_src_from_block(phi, eb);
+      if (!ts || !es)
+         continue;
+      nir_def *vin = es->src.ssa;
+      if (expected_iv && vin != expected_iv)
+         continue;
+      if (!cond_compares_iv(nif->condition.ssa, vin, 2))
+         continue;
+      int64_t delta = 0;
+      if (!match_iv_step(ts->src.ssa, vin, &delta))
+         continue;
+      int64_t ad = delta < 0 ? -delta : delta;
+      if (ad == 4 || ad == 2 || ad == 1) {
+         *iv_out_out = &phi->def;
+         *delta_out = delta;
+         return true;
+      }
+   }
+   return false;
+}
+
+static void
+collect_binary_tail_ifs(struct exec_list *cf_list, struct set *skip_ifs)
+{
+   struct {
+      nir_if *ifs[4];
+      unsigned nifs;
+      nir_def *iv_out;
+      int64_t last_delta;
+   } chains[8];
+   unsigned nchains = 0;
+
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         collect_binary_tail_ifs(&nif->then_list, skip_ifs);
+         collect_binary_tail_ifs(&nif->else_list, skip_ifs);
+
+         bool extended = false;
+         for (unsigned c = 0; c < nchains; ++c) {
+            if (!chains[c].iv_out || chains[c].nifs >= ARRAY_SIZE(chains[c].ifs))
+               continue;
+            int64_t abs_prev = chains[c].last_delta < 0 ? -chains[c].last_delta
+                                                        : chains[c].last_delta;
+            if (abs_prev != 4 && abs_prev != 2)
+               continue;
+            nir_def *vout = NULL;
+            int64_t delta = 0;
+            if (match_tail_iv_step_if(nif, chains[c].iv_out, &vout, &delta) &&
+                delta * 2 == chains[c].last_delta) {
+               chains[c].ifs[chains[c].nifs++] = nif;
+               chains[c].iv_out = vout;
+               chains[c].last_delta = delta;
+               extended = true;
+               break;
+            }
+            if (abs_prev == 2 && is_uniform_single_then_if(nif) &&
+                cond_compares_iv(nif->condition.ssa, chains[c].iv_out, 2)) {
+               chains[c].ifs[chains[c].nifs++] = nif;
+               chains[c].iv_out = NULL;
+               chains[c].last_delta = chains[c].last_delta / 2;
+               extended = true;
+               break;
+            }
+         }
+         if (!extended && nchains < ARRAY_SIZE(chains)) {
+            nir_def *vout = NULL;
+            int64_t delta = 0;
+            if (match_tail_iv_step_if(nif, NULL, &vout, &delta)) {
+               int64_t ad = delta < 0 ? -delta : delta;
+               if (ad == 4 || ad == 2) {
+                  chains[nchains].ifs[0] = nif;
+                  chains[nchains].nifs = 1;
+                  chains[nchains].iv_out = vout;
+                  chains[nchains].last_delta = delta;
+                  nchains++;
+               }
+            }
+         }
+      } else if (node->type == nir_cf_node_loop) {
+         collect_binary_tail_ifs(&nir_cf_node_as_loop(node)->body, skip_ifs);
+      }
+   }
+
+   for (unsigned c = 0; c < nchains; ++c) {
+      if (chains[c].nifs < 2)
+         continue;
+      for (unsigned i = 0; i < chains[c].nifs; ++i)
+         _mesa_set_add(skip_ifs, chains[c].ifs[i]);
+   }
+}
+
 static bool
 flatten_block(nir_builder *b, nir_block *block,
-              const struct flatten_options *options)
+              const struct flatten_options *options,
+              const struct set *burst_ifs, const struct set *skip_ifs)
 {
    if (nir_cf_node_is_first(&block->cf_node))
       return false;
@@ -638,16 +1035,16 @@ flatten_block(nir_builder *b, nir_block *block,
       return false;
 
    nir_block *prev_block = nir_cf_node_as_block(nir_cf_node_prev(prev_node));
-   if (nir_block_ends_in_jump(prev_block))
+   if (!nir_block_is_reachable(prev_block) || nir_block_ends_in_jump(prev_block))
       return false;
 
-   /* Only branches every lane takes the same way: a divergent if may run
-    * neither arm or one arm for a whole subgroup, and flattening it would run
-    * both every time. The one divergent shape worth that cost is
-    * agx_nir_opt_flatten_short_circuit_uniform_loads()'s. */
    nir_if *nif = nir_cf_node_as_if(prev_node);
    if (nif->control == nir_selection_control_dont_flatten ||
-       nir_src_is_divergent(&nif->condition))
+       _mesa_set_search(skip_ifs, nif) != NULL)
+      return false;
+
+   const bool in_burst = _mesa_set_search(burst_ifs, nif) != NULL;
+   if (nir_src_is_divergent(&nif->condition) && !in_burst)
       return false;
 
    nir_block *then_block = nir_if_first_then_block(nif);
@@ -661,14 +1058,14 @@ flatten_block(nir_builder *b, nir_block *block,
        !arm_is_flattenable(b->shader, else_block, &cost))
       return false;
 
-   /* Ifs without loads to redirect are peephole select's. */
-   if (cost.redirects == 0 || cost.loads > options->max_loads ||
+   if ((!in_burst && cost.redirects == 0) || cost.loads > options->max_loads ||
        cost.count > options->limit)
       return false;
 
    nir_def *cond = nif->condition.ssa;
    b->cursor = nir_after_block(prev_block);
    nir_def *not_cond = nir_inot(b, cond);
+   not_cond->divergent = cond->divergent;
    redirect_loads(b, then_block, cond);
    redirect_loads(b, else_block, not_cond);
 
@@ -693,8 +1090,11 @@ flatten_block(nir_builder *b, nir_block *block,
             else_def = src->src.ssa;
       }
 
+      const bool divergent = phi->def.divergent;
       b->cursor = nir_after_block(prev_block);
-      nir_def_replace(&phi->def, nir_bcsel(b, cond, then_def, else_def));
+      nir_def *sel = nir_bcsel(b, cond, then_def, else_def);
+      sel->divergent = divergent;
+      nir_def_replace(&phi->def, sel);
    }
 
    nir_cf_node_remove(&nif->cf_node);
@@ -709,16 +1109,40 @@ agx_nir_opt_flatten_loads(nir_shader *shader, unsigned limit,
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      nir_metadata_require(impl, nir_metadata_divergence);
+      nir_metadata_require(impl, nir_metadata_dominance);
       nir_builder b = nir_builder_create(impl);
-      bool impl_progress = false;
+      bool sunk = false;
+      nir_foreach_block_safe(block, impl)
+         sunk |= sink_common_store_shared(&b, block);
+      if (sunk)
+         nir_progress(true, impl, nir_metadata_control_flow);
 
-      nir_foreach_block_safe(block, impl) {
-         impl_progress |= sink_common_store_shared(&b, block);
-         impl_progress |= flatten_block(&b, block, &options);
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance |
+                                    nir_metadata_divergence |
+                                    nir_metadata_live_defs);
+      uint8_t *def_hgprs = calloc(impl->ssa_alloc, sizeof(*def_hgprs));
+      if (def_hgprs) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block)
+               nir_foreach_def(instr, collect_def_hgprs, def_hgprs);
+         }
       }
+      struct set *burst_ifs = _mesa_pointer_set_create(NULL);
+      struct set *skip_ifs = _mesa_pointer_set_create(NULL);
+      if (def_hgprs)
+         collect_burst_ifs(shader, &impl->body, &options, burst_ifs, def_hgprs,
+                           impl->ssa_alloc);
+      free(def_hgprs);
+      collect_binary_tail_ifs(&impl->body, skip_ifs);
 
-      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+      bool flattened = false;
+      nir_foreach_block_safe(block, impl)
+         flattened |= flatten_block(&b, block, &options, burst_ifs, skip_ifs);
+
+      _mesa_set_destroy(skip_ifs, NULL);
+      _mesa_set_destroy(burst_ifs, NULL);
+      progress |= nir_progress(sunk || flattened, impl, nir_metadata_none);
    }
 
    return progress;
@@ -777,7 +1201,7 @@ flatten_short_circuit_uniform_load_block(nir_builder *b, nir_block *block)
       return false;
 
    nir_block *prev_block = nir_cf_node_as_block(nir_cf_node_prev(prev_node));
-   if (nir_block_ends_in_jump(prev_block))
+   if (!nir_block_is_reachable(prev_block) || nir_block_ends_in_jump(prev_block))
       return false;
 
    nir_if *nif = nir_cf_node_as_if(prev_node);
@@ -875,8 +1299,11 @@ flatten_short_circuit_uniform_load_block(nir_builder *b, nir_block *block)
          else
             else_def = src->src.ssa;
       }
+      const bool divergent = phi->def.divergent;
       b->cursor = nir_after_block(prev_block);
-      nir_def_replace(&phi->def, nir_bcsel(b, cond, then_def, else_def));
+      nir_def *sel = nir_bcsel(b, cond, then_def, else_def);
+      sel->divergent = divergent;
+      nir_def_replace(&phi->def, sel);
    }
 
    nir_cf_node_remove(&nif->cf_node);
@@ -889,7 +1316,8 @@ agx_nir_opt_flatten_short_circuit_uniform_loads(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl(impl, shader) {
-      nir_metadata_require(impl, nir_metadata_divergence);
+      nir_metadata_require(impl, nir_metadata_dominance |
+                                    nir_metadata_divergence);
       nir_builder b = nir_builder_create(impl);
       bool impl_progress = false;
 

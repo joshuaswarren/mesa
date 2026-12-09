@@ -30,6 +30,43 @@ binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
    }
 }
 
+static bool
+hk_descriptor_type_valid(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+   case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+   case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+hk_binding_is_vs_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
+{
+   return (stage_flags & VK_SHADER_STAGE_VERTEX_BIT) &&
+          (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+           type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+           type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+           type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+           type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+           type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
+           type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
+}
+
 /* Converted immutable samplers reserve one native record per image plane. */
 static unsigned
 binding_plane_count(const VkDescriptorSetLayoutBinding *binding)
@@ -38,7 +75,7 @@ binding_plane_count(const VkDescriptorSetLayoutBinding *binding)
    if (binding_has_immutable_samplers(binding)) {
       for (uint32_t i = 0; i < binding->descriptorCount; i++) {
          VK_FROM_HANDLE(hk_sampler, sampler, binding->pImmutableSamplers[i]);
-         if (sampler->vk.ycbcr_conversion)
+         if (sampler && sampler->vk.ycbcr_conversion)
             planes = MAX2(planes, vk_format_get_plane_count(
                                      sampler->vk.ycbcr_conversion->state.format));
       }
@@ -46,12 +83,18 @@ binding_plane_count(const VkDescriptorSetLayoutBinding *binding)
    return planes;
 }
 
-void
+bool
 hk_descriptor_stride_align_for_type(
    const struct hk_physical_device *pdev, VkDescriptorType type,
    const VkMutableDescriptorTypeListEXT *type_list, uint32_t *stride,
    uint32_t *alignment)
 {
+   if (!pdev || !stride || !alignment)
+      return false;
+
+   *stride = 0;
+   *alignment = 0;
+
    const unsigned generation = agx_chip_descriptor_generation(pdev->dev.chip);
    const bool agx2 = hk_descriptor_generation_is_agx2(generation);
 
@@ -132,7 +175,6 @@ hk_descriptor_stride_align_for_type(
       break;
 
    case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
-      *stride = *alignment = 0;
       if (type_list == NULL || type_list->descriptorTypeCount == 0) {
          if (agx2) {
             *stride = *alignment =
@@ -143,27 +185,53 @@ hk_descriptor_stride_align_for_type(
                             ? HK_G17P_STORAGE_ALIGNMENT
                             : 8;
          }
+         break;
       }
-      for (unsigned i = 0; type_list && i < type_list->descriptorTypeCount;
-           i++) {
-         /* This shouldn't recurse */
-         assert(type_list->pDescriptorTypes[i] !=
-                VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
-         uint32_t desc_stride, desc_align;
-         hk_descriptor_stride_align_for_type(pdev,
-                                             type_list->pDescriptorTypes[i],
-                                             NULL, &desc_stride, &desc_align);
+
+      if (type_list->pDescriptorTypes == NULL)
+         return false;
+
+      for (unsigned i = 0; i < type_list->descriptorTypeCount; i++) {
+         const VkDescriptorType elem_type = type_list->pDescriptorTypes[i];
+         /* Nested MUTABLE_EXT would recurse indefinitely and dynamic buffers
+          * have zero stride/alignment (invalid in a mutable type list). */
+         if (elem_type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT ||
+             vk_descriptor_type_is_dynamic(elem_type)) {
+            *stride = 0;
+            *alignment = 0;
+            return false;
+         }
+         uint32_t desc_stride = 0, desc_align = 0;
+         if (!hk_descriptor_stride_align_for_type(pdev, elem_type, NULL,
+                                                  &desc_stride, &desc_align)) {
+            *stride = 0;
+            *alignment = 0;
+            return false;
+         }
          *stride = MAX2(*stride, desc_stride);
          *alignment = MAX2(*alignment, desc_align);
+      }
+
+      if (*stride == 0 || !util_is_power_of_two_nonzero(*alignment)) {
+         *stride = 0;
+         *alignment = 0;
+         return false;
       }
       *stride = align(*stride, *alignment);
       break;
 
    default:
-      UNREACHABLE("Invalid descriptor type");
+      return false;
    }
 
-   assert(*stride <= HK_MAX_DESCRIPTOR_SIZE);
+   if (*stride > HK_MAX_DESCRIPTOR_SIZE ||
+       (*stride > 0 && !util_is_power_of_two_nonzero(*alignment))) {
+      *stride = 0;
+      *alignment = 0;
+      return false;
+   }
+
+   return true;
 }
 
 /* Applications place descriptor buffer arrays at the reported descriptor
@@ -181,14 +249,15 @@ hk_descriptor_buffer_stride(uint32_t stride)
    return stride > 1 ? util_next_power_of_two(stride) : stride;
 }
 
-void
+bool
 hk_descriptor_stride_align_for_layout(
    const struct hk_physical_device *pdev, VkDescriptorSetLayoutCreateFlags flags,
    VkDescriptorType type, const VkMutableDescriptorTypeListEXT *type_list,
    uint32_t *stride, uint32_t *alignment)
 {
-   hk_descriptor_stride_align_for_type(pdev, type, type_list, stride,
-                                       alignment);
+   if (!hk_descriptor_stride_align_for_type(pdev, type, type_list, stride,
+                                            alignment))
+      return false;
 
    /* In a descriptor buffer, element i of a mutable binding sits at i times
     * the largest descriptor size of its types (VK_EXT_descriptor_buffer),
@@ -201,10 +270,14 @@ hk_descriptor_stride_align_for_layout(
        type_list->descriptorTypeCount > 0) {
       uint32_t max_stride = 0;
       for (unsigned i = 0; i < type_list->descriptorTypeCount; i++) {
-         uint32_t desc_stride, desc_align;
-         hk_descriptor_stride_align_for_type(pdev,
-                                             type_list->pDescriptorTypes[i],
-                                             NULL, &desc_stride, &desc_align);
+         uint32_t desc_stride = 0, desc_align = 0;
+         if (!hk_descriptor_stride_align_for_type(
+                pdev, type_list->pDescriptorTypes[i], NULL, &desc_stride,
+                &desc_align)) {
+            *stride = 0;
+            *alignment = 0;
+            return false;
+         }
          max_stride = MAX2(max_stride, desc_stride);
       }
       *stride = max_stride;
@@ -213,15 +286,22 @@ hk_descriptor_stride_align_for_layout(
    if ((flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
        !(flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR))
       *stride = hk_descriptor_buffer_stride(*stride);
+
+   return true;
 }
 
 uint32_t
 hk_descriptor_buffer_size(const struct agx_device *dev, VkDescriptorType type)
 {
+   if (!dev)
+      return 0;
+
    const struct hk_physical_device *pdev =
       container_of(dev, struct hk_physical_device, dev);
-   uint32_t stride, alignment;
-   hk_descriptor_stride_align_for_type(pdev, type, NULL, &stride, &alignment);
+   uint32_t stride = 0, alignment = 0;
+   if (!hk_descriptor_stride_align_for_type(pdev, type, NULL, &stride,
+                                            &alignment))
+      return 0;
    return hk_descriptor_buffer_stride(stride);
 }
 
@@ -256,7 +336,14 @@ hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
           binding->immutable_samplers == NULL)
          continue;
 
+      if (binding->offset > size ||
+          (uint64_t)binding->array_size * binding->stride >
+             size - binding->offset)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
       for (uint32_t i = 0; i < binding->array_size; i++) {
+         if (!binding->immutable_samplers[i])
+            continue;
          const VkSampler sampler =
             hk_sampler_to_handle(binding->immutable_samplers[i]);
          const VkDescriptorGetInfoEXT info = {
@@ -267,7 +354,7 @@ hk_descriptor_set_layout_embed_samplers(struct hk_device *dev,
          hk_GetDescriptorEXT(
             hk_device_to_handle(dev), &info, binding->stride,
             (uint8_t *)layout->embedded_samplers + binding->offset +
-               i * binding->stride);
+               (size_t)i * binding->stride);
       }
    }
    return VK_SUCCESS;
@@ -279,9 +366,9 @@ hk_descriptor_get_type_list(VkDescriptorType type,
                             const uint32_t info_idx)
 {
    const VkMutableDescriptorTypeListEXT *type_list = NULL;
-   if (type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
-      assert(info != NULL);
-      assert(info_idx < info->mutableDescriptorTypeListCount);
+   if (type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT && info != NULL &&
+       info_idx < info->mutableDescriptorTypeListCount &&
+       info->pMutableDescriptorTypeLists != NULL) {
       type_list = &info->pMutableDescriptorTypeLists[info_idx];
    }
    return type_list;
@@ -294,12 +381,24 @@ hk_CreateDescriptorSetLayout(VkDevice device,
                              VkDescriptorSetLayout *pSetLayout)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
+   if (pSetLayout)
+      *pSetLayout = VK_NULL_HANDLE;
+   if (!dev || !pCreateInfo || !pSetLayout)
+      return dev ? vk_error(dev, VK_ERROR_INITIALIZATION_FAILED)
+                 : VK_ERROR_INITIALIZATION_FAILED;
+   if (pCreateInfo->bindingCount > 0 && !pCreateInfo->pBindings)
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+
    struct hk_physical_device *pdev = hk_device_physical(dev);
 
    uint32_t num_bindings = 0;
    uint32_t immutable_sampler_count = 0;
    for (uint32_t j = 0; j < pCreateInfo->bindingCount; j++) {
       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[j];
+      if (!hk_descriptor_type_valid(binding->descriptorType))
+         return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+      if (binding->binding == UINT32_MAX)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       num_bindings = MAX2(num_bindings, binding->binding + 1);
 
       /* From the Vulkan 1.1.97 spec for VkDescriptorSetLayoutBinding:
@@ -313,8 +412,11 @@ hk_CreateDescriptorSetLayout(VkDevice device,
        * We need to be careful here and only parse pImmutableSamplers if we
        * have one of the right descriptor types.
        */
-      if (binding_has_immutable_samplers(binding))
+      if (binding_has_immutable_samplers(binding)) {
+         if (binding->descriptorCount > UINT32_MAX - immutable_sampler_count)
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          immutable_sampler_count += binding->descriptorCount;
+      }
    }
 
    VK_MULTIALLOC(ma);
@@ -326,6 +428,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
 
    if (!vk_descriptor_set_layout_multizalloc(&dev->vk, &ma, pCreateInfo))
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   layout->vk.destroy = hk_descriptor_set_layout_destroy;
 
    layout->binding_count = num_bindings;
    layout->descriptor_generation =
@@ -341,6 +445,14 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    for (uint32_t j = 0; j < pCreateInfo->bindingCount; j++) {
       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[j];
       uint32_t b = binding->binding;
+      /* Reject duplicate binding numbers rather than silently overwriting the
+       * earlier entry in the sort table. */
+      if (layout->binding[b].immutable_samplers != NULL) {
+         for (uint32_t k = 0; k < num_bindings; k++)
+            layout->binding[k].immutable_samplers = NULL;
+         vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+         return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+      }
       /* We temporarily store pCreateInfo->pBindings[] index (plus one) in the
        * immutable_samplers pointer.  This provides us with a quick-and-dirty
        * way to sort the bindings by binding number.
@@ -355,9 +467,9 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       vk_find_struct_const(pCreateInfo->pNext,
                            MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
 
-   uint32_t buffer_size = 0;
-   uint32_t max_variable_size = 0;
-   uint8_t dynamic_buffer_count = 0;
+   uint64_t buffer_size = 0;
+   uint64_t max_variable_size = 0;
+   uint32_t dynamic_buffer_count = 0;
    for (uint32_t b = 0; b < num_bindings; b++) {
       /* We stashed the pCreateInfo->pBindings[] index (plus one) in the
        * immutable_samplers pointer.  Check for NULL (empty binding) and then
@@ -372,6 +484,21 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       const VkDescriptorSetLayoutBinding *binding =
          &pCreateInfo->pBindings[info_idx];
 
+      VkDescriptorBindingFlags binding_flags = 0;
+      if (binding_flags_info && binding_flags_info->pBindingFlags &&
+          info_idx < binding_flags_info->bindingCount)
+         binding_flags = binding_flags_info->pBindingFlags[info_idx];
+
+      if ((binding_flags &
+           VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) &&
+          (b != num_bindings - 1 ||
+           vk_descriptor_type_is_dynamic(binding->descriptorType))) {
+         for (uint32_t k = b + 1; k < num_bindings; k++)
+            layout->binding[k].immutable_samplers = NULL;
+         vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+         return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+      }
+
       if (binding->descriptorCount == 0)
          continue;
 
@@ -379,23 +506,13 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       layout->binding[b].stage_flags = binding->stageFlags;
 
       const bool is_vs_image_binding =
-         (binding->stageFlags & VK_SHADER_STAGE_VERTEX_BIT) &&
-         (binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-          binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-          binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-          binding->descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
-          binding->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
-          binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
-          binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
+         hk_binding_is_vs_image(binding->stageFlags, binding->descriptorType);
 
-      if (binding_flags_info && binding_flags_info->bindingCount > 0) {
-         assert(binding_flags_info->bindingCount == pCreateInfo->bindingCount);
-         layout->binding[b].flags = binding_flags_info->pBindingFlags[info_idx];
-         if (layout->binding[b].flags & late_binding_flags) {
-            layout->has_update_after_bind = true;
-            if (is_vs_image_binding)
-               layout->has_uab_vs_images = true;
-         }
+      layout->binding[b].flags = binding_flags;
+      if (layout->binding[b].flags & late_binding_flags) {
+         layout->has_update_after_bind = true;
+         if (is_vs_image_binding)
+            layout->has_uab_vs_images = true;
       }
       if (is_vs_image_binding &&
           (pCreateInfo->flags &
@@ -405,6 +522,12 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       layout->binding[b].array_size = binding->descriptorCount;
 
       if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
+         if (binding->descriptorCount > UINT8_MAX - dynamic_buffer_count) {
+            for (uint32_t k = b + 1; k < num_bindings; k++)
+               layout->binding[k].immutable_samplers = NULL;
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
          layout->binding[b].dynamic_buffer_index = dynamic_buffer_count;
          dynamic_buffer_count += binding->descriptorCount;
       }
@@ -413,26 +536,51 @@ hk_CreateDescriptorSetLayout(VkDevice device,
          hk_descriptor_get_type_list(binding->descriptorType, mutable_info,
                                      info_idx);
 
-      uint32_t stride, alignment;
-      hk_descriptor_stride_align_for_layout(pdev, pCreateInfo->flags,
-                                            binding->descriptorType,
-                                            type_list, &stride, &alignment);
+      uint32_t stride = 0, alignment = 0;
+      if (!hk_descriptor_stride_align_for_layout(
+             pdev, pCreateInfo->flags, binding->descriptorType, type_list,
+             &stride, &alignment)) {
+         for (uint32_t k = b + 1; k < num_bindings; k++)
+            layout->binding[k].immutable_samplers = NULL;
+         vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+         return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+      }
 
       if (binding_has_immutable_samplers(binding)) {
          layout->binding[b].immutable_samplers = samplers;
          for (uint32_t i = 0; i < binding->descriptorCount; i++)
             *samplers++ = hk_sampler_from_handle(binding->pImmutableSamplers[i]);
       }
-      stride *= binding_plane_count(binding);
+      const unsigned planes = binding_plane_count(binding);
+      if (stride > 0 && planes > UINT16_MAX / stride) {
+         for (uint32_t k = b + 1; k < num_bindings; k++)
+            layout->binding[k].immutable_samplers = NULL;
+         vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      stride *= planes;
 
       if (stride > 0) {
-         assert(stride <= UINT16_MAX);
-         assert(util_is_power_of_two_nonzero(alignment));
+         if (stride > UINT16_MAX || !util_is_power_of_two_nonzero(alignment)) {
+            for (uint32_t k = b + 1; k < num_bindings; k++)
+               layout->binding[k].immutable_samplers = NULL;
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+         }
 
-         buffer_size = align64(buffer_size, alignment);
+         const uint64_t aligned_size = align64(buffer_size, alignment);
+         if (aligned_size < buffer_size || aligned_size > UINT32_MAX) {
+            for (uint32_t k = b + 1; k < num_bindings; k++)
+               layout->binding[k].immutable_samplers = NULL;
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         }
+         buffer_size = aligned_size;
          layout->binding[b].offset = buffer_size;
          layout->binding[b].stride = stride;
 
+         const uint64_t binding_size =
+            (uint64_t)stride * binding->descriptorCount;
          if (layout->binding[b].flags &
              VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) {
             /* From the Vulkan 1.3.256 spec:
@@ -444,16 +592,28 @@ hk_CreateDescriptorSetLayout(VkDevice device,
              *    VkDescriptorSetLayoutCreateInfo::pBindings must have a
              *    smaller value of binding"
              *
-             * In other words, it has to be the last binding.
+             * In other words, it has to be the last binding (checked above).
              */
-            assert(b == num_bindings - 1);
-            max_variable_size = stride * binding->descriptorCount;
+            max_variable_size = binding_size;
          } else {
             /* the allocation size will be computed at descriptor allocation,
              * but the buffer size will be already aligned as this binding will
              * be the last
              */
-            buffer_size += stride * binding->descriptorCount;
+            if (binding_size > UINT32_MAX - buffer_size) {
+               for (uint32_t k = b + 1; k < num_bindings; k++)
+                  layout->binding[k].immutable_samplers = NULL;
+               vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+               return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            }
+            buffer_size += binding_size;
+         }
+         if (buffer_size > UINT32_MAX ||
+             max_variable_size > UINT32_MAX - buffer_size) {
+            for (uint32_t k = b + 1; k < num_bindings; k++)
+               layout->binding[k].immutable_samplers = NULL;
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          }
       }
    }
@@ -461,7 +621,6 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->non_variable_descriptor_buffer_size = buffer_size;
    layout->max_buffer_size = buffer_size + max_variable_size;
    layout->vk.dynamic_descriptor_count = dynamic_buffer_count;
-   layout->vk.destroy = hk_descriptor_set_layout_destroy;
 
    hk_descriptor_set_layout_hash(layout);
 
@@ -479,12 +638,40 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    return VK_SUCCESS;
 }
 
+static void
+hk_set_variable_count_layout_support(VkDescriptorSetLayoutSupport *pSupport,
+                                     uint32_t max_var_count)
+{
+   vk_foreach_struct(sType, ext, pSupport->pNext) {
+      switch (sType) {
+      case VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT: {
+         VkDescriptorSetVariableDescriptorCountLayoutSupport *vs = ext;
+         vs->maxVariableDescriptorCount = max_var_count;
+         break;
+      }
+
+      default:
+         vk_debug_ignored_stype(sType);
+         break;
+      }
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_GetDescriptorSetLayoutSupport(
    VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
    VkDescriptorSetLayoutSupport *pSupport)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
+   if (!pSupport)
+      return;
+   if (!dev || !pCreateInfo ||
+       (pCreateInfo->bindingCount > 0 && !pCreateInfo->pBindings)) {
+      pSupport->supported = VK_FALSE;
+      hk_set_variable_count_layout_support(pSupport, 0);
+      return;
+   }
+
    struct hk_physical_device *pdev = hk_device_physical(dev);
 
    const VkMutableDescriptorTypeCreateInfoEXT *mutable_info =
@@ -499,47 +686,96 @@ hk_GetDescriptorSetLayoutSupport(
     * accumulation right.
     */
    uint32_t max_align = 0;
+   uint32_t max_binding = 0;
+   uint32_t variable_binding = 0;
+   bool has_variable_binding = false;
    for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[i];
       const VkMutableDescriptorTypeListEXT *type_list =
          hk_descriptor_get_type_list(binding->descriptorType, mutable_info, i);
 
-      uint32_t stride, alignment;
-      hk_descriptor_stride_align_for_layout(pdev, pCreateInfo->flags,
-                                            binding->descriptorType,
-                                            type_list, &stride, &alignment);
+      uint32_t stride = 0, alignment = 0;
+      if (!hk_descriptor_stride_align_for_layout(
+             pdev, pCreateInfo->flags, binding->descriptorType, type_list,
+             &stride, &alignment)) {
+         pSupport->supported = VK_FALSE;
+         hk_set_variable_count_layout_support(pSupport, 0);
+         return;
+      }
       max_align = MAX2(max_align, alignment);
+      max_binding = MAX2(max_binding, binding->binding);
+
+      VkDescriptorBindingFlags flags = 0;
+      if (binding_flags != NULL && binding_flags->pBindingFlags != NULL &&
+          i < binding_flags->bindingCount)
+         flags = binding_flags->pBindingFlags[i];
+
+      if (flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) {
+         if (has_variable_binding ||
+             vk_descriptor_type_is_dynamic(binding->descriptorType)) {
+            pSupport->supported = VK_FALSE;
+            hk_set_variable_count_layout_support(pSupport, 0);
+            return;
+         }
+         has_variable_binding = true;
+         variable_binding = binding->binding;
+      }
+   }
+
+   if (has_variable_binding && variable_binding != max_binding) {
+      pSupport->supported = VK_FALSE;
+      hk_set_variable_count_layout_support(pSupport, 0);
+      return;
    }
 
    uint64_t non_variable_size = 0;
    uint32_t variable_stride = 0;
    uint32_t variable_count = 0;
    bool variable_is_inline_uniform_block = false;
+   bool size_overflow = false;
    uint64_t dynamic_buffer_count = 0;
 
    for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[i];
 
       VkDescriptorBindingFlags flags = 0;
-      if (binding_flags != NULL && binding_flags->bindingCount > 0)
+      if (binding_flags != NULL && binding_flags->pBindingFlags != NULL &&
+          i < binding_flags->bindingCount)
          flags = binding_flags->pBindingFlags[i];
 
-      if (vk_descriptor_type_is_dynamic(binding->descriptorType))
-         dynamic_buffer_count += binding->descriptorCount;
+      if (vk_descriptor_type_is_dynamic(binding->descriptorType)) {
+         if (binding->descriptorCount > UINT64_MAX - dynamic_buffer_count)
+            dynamic_buffer_count = UINT64_MAX;
+         else
+            dynamic_buffer_count += binding->descriptorCount;
+      }
 
       const VkMutableDescriptorTypeListEXT *type_list =
          hk_descriptor_get_type_list(binding->descriptorType, mutable_info, i);
 
-      uint32_t stride, alignment;
-      hk_descriptor_stride_align_for_layout(pdev, pCreateInfo->flags,
-                                            binding->descriptorType,
-                                            type_list, &stride, &alignment);
+      uint32_t stride = 0, alignment = 0;
+      if (!hk_descriptor_stride_align_for_layout(
+             pdev, pCreateInfo->flags, binding->descriptorType, type_list,
+             &stride, &alignment)) {
+         pSupport->supported = VK_FALSE;
+         hk_set_variable_count_layout_support(pSupport, 0);
+         return;
+      }
 
-      stride *= binding_plane_count(binding);
+      const unsigned planes = binding_plane_count(binding);
+      if (stride > 0 && planes > UINT16_MAX / stride) {
+         pSupport->supported = VK_FALSE;
+         hk_set_variable_count_layout_support(pSupport, 0);
+         return;
+      }
+      stride *= planes;
 
       if (stride > 0) {
-         assert(stride <= UINT16_MAX);
-         assert(util_is_power_of_two_nonzero(alignment));
+         if (stride > UINT16_MAX || !util_is_power_of_two_nonzero(alignment)) {
+            pSupport->supported = VK_FALSE;
+            hk_set_variable_count_layout_support(pSupport, 0);
+            return;
+         }
 
          if (flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) {
             /* From the Vulkan 1.3.256 spec:
@@ -554,21 +790,44 @@ hk_GetDescriptorSetLayoutSupport(
             variable_is_inline_uniform_block =
                binding->descriptorType ==
                VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
-         } else {
+         } else if (!size_overflow) {
             /* Since we're aligning to the maximum and since this is just a
              * check for whether or not the max buffer size is big enough, we
              * keep non_variable_size aligned to max_align.
              */
-            non_variable_size += (uint64_t)stride * binding->descriptorCount;
-            non_variable_size = align64(non_variable_size, max_align);
+            const uint64_t binding_size =
+               (uint64_t)stride * binding->descriptorCount;
+            if (binding_size > UINT64_MAX - non_variable_size) {
+               size_overflow = true;
+            } else {
+               non_variable_size += binding_size;
+               if (max_align > 0) {
+                  const uint64_t aligned = align64(non_variable_size, max_align);
+                  if (aligned < non_variable_size)
+                     size_overflow = true;
+                  else
+                     non_variable_size = aligned;
+               }
+            }
          }
       }
    }
 
    uint64_t buffer_size = non_variable_size;
-   if (variable_stride > 0) {
-      buffer_size += (uint64_t)variable_stride * variable_count;
-      buffer_size = align64(buffer_size, max_align);
+   if (!size_overflow && variable_stride > 0) {
+      const uint64_t var_size = (uint64_t)variable_stride * variable_count;
+      if (var_size > UINT64_MAX - buffer_size) {
+         size_overflow = true;
+      } else {
+         buffer_size += var_size;
+         if (max_align > 0) {
+            const uint64_t aligned = align64(buffer_size, max_align);
+            if (aligned < buffer_size)
+               size_overflow = true;
+            else
+               buffer_size = aligned;
+         }
+      }
    }
 
    uint32_t max_buffer_size;
@@ -578,36 +837,19 @@ hk_GetDescriptorSetLayoutSupport(
    else
       max_buffer_size = HK_MAX_DESCRIPTOR_SET_SIZE;
 
-   pSupport->supported = dynamic_buffer_count <= HK_MAX_DYNAMIC_BUFFERS &&
+   pSupport->supported = !size_overflow &&
+                         dynamic_buffer_count <= HK_MAX_DYNAMIC_BUFFERS &&
                          buffer_size <= max_buffer_size;
 
-   vk_foreach_struct(sType, ext, pSupport->pNext) {
-      switch (sType) {
-      case VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT: {
-         VkDescriptorSetVariableDescriptorCountLayoutSupport *vs = ext;
-         uint32_t max_var_count;
-
-         if (variable_stride > 0 && non_variable_size < max_buffer_size) {
-            max_var_count =
-               (max_buffer_size - non_variable_size) / variable_stride;
-         } else {
-            max_var_count = 0;
-         }
-
-         if (variable_is_inline_uniform_block) {
-            max_var_count =
-               MIN2(max_var_count, HK_MAX_INLINE_UNIFORM_BLOCK_SIZE);
-         }
-
-         vs->maxVariableDescriptorCount = max_var_count;
-         break;
-      }
-
-      default:
-         vk_debug_ignored_stype(sType);
-         break;
-      }
+   uint32_t max_var_count = 0;
+   if (!size_overflow && variable_stride > 0 &&
+       non_variable_size < max_buffer_size) {
+      max_var_count = (max_buffer_size - non_variable_size) / variable_stride;
    }
+   if (variable_is_inline_uniform_block)
+      max_var_count = MIN2(max_var_count, HK_MAX_INLINE_UNIFORM_BLOCK_SIZE);
+
+   hk_set_variable_count_layout_support(pSupport, max_var_count);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -615,9 +857,12 @@ hk_GetDescriptorSetLayoutSizeEXT(VkDevice device,
                                  VkDescriptorSetLayout _layout,
                                  VkDeviceSize *pLayoutSizeInBytes)
 {
+   if (!pLayoutSizeInBytes)
+      return;
+
    VK_FROM_HANDLE(hk_descriptor_set_layout, layout, _layout);
 
-   *pLayoutSizeInBytes = layout->max_buffer_size;
+   *pLayoutSizeInBytes = layout ? layout->max_buffer_size : 0;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -626,7 +871,15 @@ hk_GetDescriptorSetLayoutBindingOffsetEXT(VkDevice device,
                                           uint32_t binding,
                                           VkDeviceSize *pOffset)
 {
+   if (!pOffset)
+      return;
+
    VK_FROM_HANDLE(hk_descriptor_set_layout, layout, _layout);
+
+   if (!layout || binding >= layout->binding_count) {
+      *pOffset = 0;
+      return;
+   }
 
    *pOffset = layout->binding[binding].offset;
 }
@@ -635,7 +888,7 @@ bool
 hk_descriptor_set_layout_serialize(struct blob *blob,
                                    const struct hk_descriptor_set_layout *layout)
 {
-   if (layout->embedded_samplers)
+   if (!blob || !layout || layout->embedded_samplers)
       return false;
    for (uint32_t b = 0; b < layout->binding_count; ++b) {
       if (layout->binding[b].immutable_samplers)
@@ -653,6 +906,7 @@ hk_descriptor_set_layout_serialize(struct blob *blob,
       const struct hk_descriptor_set_binding_layout *binding =
          &layout->binding[b];
       blob_write_uint32(blob, binding->type);
+      blob_write_uint32(blob, binding->stage_flags);
       blob_write_uint32(blob, binding->flags);
       blob_write_uint32(blob, binding->array_size);
       blob_write_uint32(blob, binding->offset);
@@ -663,12 +917,15 @@ hk_descriptor_set_layout_serialize(struct blob *blob,
 }
 
 /* The fewest bytes hk_descriptor_set_layout_serialize() writes per binding. */
-#define HK_SERIALIZED_BINDING_MIN_SIZE (4 * sizeof(uint32_t) + sizeof(uint16_t) + 1)
+#define HK_SERIALIZED_BINDING_MIN_SIZE (5 * sizeof(uint32_t) + sizeof(uint16_t) + 1)
 
 struct hk_descriptor_set_layout *
 hk_descriptor_set_layout_deserialize(struct hk_device *dev,
                                      struct blob_reader *blob)
 {
+   if (!dev || !blob)
+      return NULL;
+
    const enum agx_chip chip = hk_device_physical(dev)->dev.chip;
    const VkDescriptorSetLayoutCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -682,13 +939,20 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
    const uint32_t binding_count = blob_read_uint32(blob);
 
    /* Every layout of this device has the generation and sampler indices
-    * hk_CreateDescriptorSetLayout() gives it. A binding count the rest of the
-    * blob cannot hold was not written by the serializer. */
+    * hk_CreateDescriptorSetLayout() gives it. Reject header values that
+    * hk_descriptor_set_layout_serialize() can never emit or that violate
+    * layout invariants. */
    if (blob->overrun ||
+       (info.flags &
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT) ||
+       dynamic_descriptor_count > UINT8_MAX ||
+       non_variable_size > max_buffer_size ||
        descriptor_generation != agx_chip_descriptor_generation(chip) ||
        native_sampler_indices != agx_chip_agx3_path(chip) ||
-       binding_count > (size_t)(blob->end - blob->current) /
-                          HK_SERIALIZED_BINDING_MIN_SIZE)
+       (size_t)binding_count > (size_t)(blob->end - blob->current) /
+                                  HK_SERIALIZED_BINDING_MIN_SIZE ||
+       (size_t)binding_count > (SIZE_MAX - sizeof(struct hk_descriptor_set_layout)) /
+                                  sizeof(struct hk_descriptor_set_binding_layout))
       return NULL;
 
    struct hk_descriptor_set_layout *layout = vk_descriptor_set_layout_zalloc(
@@ -713,18 +977,69 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
    for (uint32_t b = 0; b < binding_count; ++b) {
       struct hk_descriptor_set_binding_layout *binding = &layout->binding[b];
       binding->type = blob_read_uint32(blob);
+      binding->stage_flags = blob_read_uint32(blob);
       binding->flags = blob_read_uint32(blob);
-      if (binding->flags & late_binding_flags)
-         layout->has_update_after_bind = true;
       binding->array_size = blob_read_uint32(blob);
       binding->offset = blob_read_uint32(blob);
       binding->stride = blob_read_uint16(blob);
       binding->dynamic_buffer_index = blob_read_uint8(blob);
-   }
+      if (blob->overrun) {
+         vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+         return NULL;
+      }
 
-   if (blob->overrun) {
-      vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
-      return NULL;
+      if (binding->array_size == 0) {
+         if (binding->type || binding->stage_flags || binding->flags ||
+             binding->offset || binding->stride || binding->dynamic_buffer_index) {
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return NULL;
+         }
+         continue;
+      }
+
+      if (!hk_descriptor_type_valid(binding->type)) {
+         vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+         return NULL;
+      }
+
+      if (vk_descriptor_type_is_dynamic(binding->type)) {
+         if (binding->stride != 0 || binding->offset != 0 ||
+             (binding->flags &
+              VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) ||
+             (uint64_t)binding->dynamic_buffer_index + binding->array_size >
+                dynamic_descriptor_count) {
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return NULL;
+         }
+      } else {
+         const bool is_variable =
+            (binding->flags &
+             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
+         if (binding->stride == 0 || (is_variable && b != binding_count - 1)) {
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return NULL;
+         }
+         const uint64_t binding_size =
+            (uint64_t)binding->stride * binding->array_size;
+         const uint32_t limit =
+            is_variable ? max_buffer_size : non_variable_size;
+         if (binding->offset > limit || binding_size > limit - binding->offset) {
+            vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
+            return NULL;
+         }
+      }
+
+      const bool is_vs_image =
+         hk_binding_is_vs_image(binding->stage_flags, binding->type);
+      if (binding->flags & late_binding_flags) {
+         layout->has_update_after_bind = true;
+         if (is_vs_image)
+            layout->has_uab_vs_images = true;
+      }
+      if (is_vs_image &&
+          (info.flags &
+           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT))
+         layout->has_uab_vs_images = true;
    }
 
    hk_descriptor_set_layout_hash(layout);

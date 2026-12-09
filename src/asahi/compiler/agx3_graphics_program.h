@@ -42,16 +42,8 @@
  * the real limits and are still enforced per program. */
 #define AGX3_G17P_GRAPHICS_MAX_RANGES 32u
 #define AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS 128u
-#define AGX3_G17P_GRAPHICS_ROOT_PREFIX_MAX_SIZE \
-   (2u * AGX_IOTO_LOAD_LDIMM_MAX_SIZE)
-#define AGX3_G17P_GRAPHICS_EXTERNAL_LAUNCHER_MAX_SIZE \
-   AGX_IOTO_G17P_EXTERNAL_LAUNCHER_MAX_SIZE
 #define AGX3_G17P_GRAPHICS_ROOT_BASE_HALF 0u
 #define AGX3_G17P_GRAPHICS_ROOT_GPR_DWORDS 2u
-/* The launcher carries its 64-bit root through LDSHDR in the final four
- * CProg halves.  External setup is used only when the linked shader does not
- * consume this range; every other shader stays on the qualified inline form. */
-#define AGX3_G17P_GRAPHICS_EXTERNAL_ROOT_UNIFORM_HALF 508u
 
 struct agx3_g17p_graphics_program_desc {
    uint64_t program_va;
@@ -361,43 +353,3 @@ bool agx3_g17p_graphics_program_write_unpublished(
 bool agx3_g17p_fragment_blend_constant_base(enum agx_chip chip,
                                              unsigned occupied_halfs,
                                              uint16_t *base);
-
-struct agx3_g17p_graphics_root_prefix {
-   uint8_t bytes[AGX3_G17P_GRAPHICS_ROOT_PREFIX_MAX_SIZE];
-   uint8_t length;
-};
-
-struct agx3_g17p_graphics_external_launcher_template {
-   uint8_t bytes[AGX3_G17P_GRAPHICS_EXTERNAL_LAUNCHER_MAX_SIZE];
-   uint8_t length;
-   uint8_t root_prefix_length;
-   uint8_t branch_offset;
-};
-
-bool agx3_g17p_graphics_program_desc_bound(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   size_t *size);
-
-bool agx3_g17p_graphics_root_prefix_generate(
-   enum agx_chip chip, uint64_t root_va,
-   struct agx3_g17p_graphics_root_prefix *prefix);
-
-bool agx3_g17p_graphics_external_setup_suffix_generate(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   void *output, size_t capacity, size_t *written);
-
-bool agx3_g17p_graphics_external_launcher_generate(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   uint64_t program_va, uint64_t root_va, uint64_t setup_va, void *output,
-   size_t capacity, size_t *written);
-
-bool agx3_g17p_graphics_external_launcher_template_generate(
-   enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,
-   uint64_t setup_va,
-   struct agx3_g17p_graphics_external_launcher_template *launcher);
-
-bool agx3_g17p_graphics_external_launcher_template_relocate(
-   enum agx_chip chip,
-   const struct agx3_g17p_graphics_external_launcher_template *launcher,
-   uint64_t program_va, uint64_t root_va, uint64_t setup_va, void *output,
-   size_t capacity, size_t *written);

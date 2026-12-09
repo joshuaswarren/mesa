@@ -31,8 +31,13 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 #include "agx3_mnemonics.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define AGX3_MAX_FIELDS 160
 #define AGX3_MAX_WORDS  16
@@ -108,7 +113,7 @@ typedef struct {
 static inline const agx3_pred *
 agx3_wide_pred(const agx3_table *t, agx3_predref r)
 {
-   return &t->preds[(r.field - AGX3_MAX_FIELDS) << 8 | r.value];
+   return &t->preds[((uint32_t)(r.field - AGX3_MAX_FIELDS) << 8) | r.value];
 }
 
 /* Predicate i of the predrefs array, in full. */
@@ -118,7 +123,8 @@ agx3_pred_at(const agx3_table *t, uint32_t i)
    const agx3_predref r = t->predrefs[i];
    if (r.field >= AGX3_MAX_FIELDS)
       return *agx3_wide_pred(t, r);
-   agx3_pred p = {0};
+   agx3_pred p;
+   memset(&p, 0, sizeof(p));
    p.field = r.field;
    p.a = r.value;
    return p;
@@ -169,5 +175,9 @@ int32_t agx3_compose_apple_order_known(const agx3_table *t,
  * and back: AGX3_MN_NONE for a name no table has. */
 const char *agx3_mnemonic_name(enum agx3_mnemonic mnemonic);
 enum agx3_mnemonic agx3_mnemonic_from_name(const char *name);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -184,8 +184,9 @@ submit_signal(struct fixture *f, struct hk_queue *queue, uint64_t vdm,
    queue->sync.submitted[HK_SYNC_VDM] = vdm;
    queue->sync.submitted[HK_SYNC_CDM] = cdm;
    const struct vk_sync_signal signal = {.sync = sync, .signal_value = value};
-   hk_gpu_waits_begin_submit(&f->dev, 1);
-   hk_gpu_waits_end_submit(&f->dev, queue, 1, &signal, result, ordered, 0);
+   const uint64_t token = hk_gpu_waits_begin_submit(&f->dev, 1, &signal);
+   hk_gpu_waits_end_submit(&f->dev, queue, token, 1, &signal, result, ordered,
+                           0);
 }
 
 static void
@@ -613,8 +614,8 @@ test_binary_unchanged(void)
    f->type->init(&f->dev.vk, &binary, 0);
    const struct vk_sync_signal signal = {.sync = &binary};
    f->q1.sync.submitted[HK_SYNC_CDM] = 12;
-   hk_gpu_waits_begin_submit(&f->dev, 1);
-   hk_gpu_waits_end_submit(&f->dev, &f->q1, 1, &signal, VK_SUCCESS,
+   uint64_t token = hk_gpu_waits_begin_submit(&f->dev, 1, &signal);
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, token, 1, &signal, VK_SUCCESS,
                            HK_GPU_WAITS_ORDERED_ALL, 0);
    uint64_t cdm = 0;
    T("a same-queue binary wait is still lowered",
@@ -622,8 +623,8 @@ test_binary_unchanged(void)
    T("a binary wait still consumes its record",
      !take(f, &f->q1, &binary, 0, NULL));
 
-   hk_gpu_waits_begin_submit(&f->dev, 1);
-   hk_gpu_waits_end_submit(&f->dev, &f->q1, 1, &signal, VK_SUCCESS,
+   token = hk_gpu_waits_begin_submit(&f->dev, 1, &signal);
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, token, 1, &signal, VK_SUCCESS,
                            HK_GPU_WAITS_ORDERED_TIMELINE, 0);
    T("a submission covering only timelines records no binary signal",
      !take(f, &f->q1, &binary, 0, NULL));
@@ -676,6 +677,90 @@ test_empty_wait_signal(void)
 }
 
 
+/* begin and end take the tracker lock only briefly (hk_gpu_waits.h): every
+ * change of the payload between them, on another thread, must still keep a
+ * timeline from being lowered on a record it can no longer describe. */
+static void
+test_between_begin_and_end(void)
+{
+   struct fixture *f = new_fixture();
+   f->q1.sync.submitted[HK_SYNC_CDM] = 4;
+
+   /* A host signal while the submission installs its payload. */
+   struct vk_sync tl;
+   init_timeline(f, &tl, 0);
+   const struct vk_sync_signal s1 = {.sync = &tl, .signal_value = 1};
+   uint64_t token = hk_gpu_waits_begin_submit(&f->dev, 1, &s1);
+   T("in flight: host signal succeeds",
+     f->type->signal(&f->dev.vk, &tl, 2) == VK_SUCCESS);
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, token, 1, &s1, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 0);
+   T("in flight: a host signal before end leaves the timeline foreign",
+     !take(f, &f->q1, &tl, 1, NULL));
+
+   /* Destroyed and initialized anew at the same address before end: the old
+    * submission's signal is not the new payload's. */
+   struct vk_sync reuse;
+   init_timeline(f, &reuse, 0);
+   const struct vk_sync_signal s2 = {.sync = &reuse, .signal_value = 5};
+   token = hk_gpu_waits_begin_submit(&f->dev, 1, &s2);
+   hk_gpu_waits_forget_destroyed(&f->dev, &reuse, NULL);
+   init_timeline(f, &reuse, 0);
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, token, 1, &s2, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 0);
+   T("in flight: a re-initialized timeline gets no stale record",
+     !take(f, &f->q1, &reuse, 1, NULL));
+   uint64_t cdm = 0;
+   T("in flight: the re-initialized timeline still lowers its own signals",
+     (signal_ok(f, &f->q1, 6, &reuse, 1), take(f, &f->q1, &reuse, 1, &cdm)) &&
+        cdm == 6);
+
+   /* A second queue signals while the first one installs, and ends first. */
+   struct vk_sync race;
+   init_timeline(f, &race, 0);
+   const struct vk_sync_signal r1 = {.sync = &race, .signal_value = 1};
+   const struct vk_sync_signal r2 = {.sync = &race, .signal_value = 2};
+   const uint64_t t1 = hk_gpu_waits_begin_submit(&f->dev, 1, &r1);
+   const uint64_t t2 = hk_gpu_waits_begin_submit(&f->dev, 1, &r2);
+   hk_gpu_waits_end_submit(&f->dev, &f->q2, t2, 1, &r2, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 0);
+   hk_gpu_waits_end_submit(&f->dev, &f->q1, t1, 1, &r1, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 0);
+   T("in flight: two queues ending out of order leave the timeline foreign",
+     !take(f, &f->q1, &race, 1, NULL) && !take(f, &f->q2, &race, 2, NULL));
+
+   /* An evicted reservation publishes nothing at its end, which could hide
+    * a signal from a second queue: the timeline stops being lowered. */
+   struct vk_sync ev;
+   init_timeline(f, &ev, 0);
+   signal_ok(f, &f->q1, 7, &ev, 1);
+   T("eviction: precondition lowered", take(f, &f->q1, &ev, 1, NULL));
+   const struct vk_sync_signal e2 = {.sync = &ev, .signal_value = 2};
+   const uint64_t te = hk_gpu_waits_begin_submit(&f->dev, 1, &e2);
+   struct vk_sync *bin = calloc(HK_GPU_WAIT_RESERVATIONS, sizeof(*bin));
+   uint64_t *tokens = calloc(HK_GPU_WAIT_RESERVATIONS, sizeof(*tokens));
+   if (!bin || !tokens)
+      abort();
+   for (unsigned i = 0; i < HK_GPU_WAIT_RESERVATIONS; ++i) {
+      bin[i].type = f->type;
+      f->type->init(&f->dev.vk, &bin[i], 0);
+      const struct vk_sync_signal b = {.sync = &bin[i]};
+      tokens[i] = hk_gpu_waits_begin_submit(&f->dev, 1, &b);
+   }
+   hk_gpu_waits_end_submit(&f->dev, &f->q2, te, 1, &e2, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_ALL, 0);
+   T("eviction: an evicted in-flight signal leaves the timeline foreign",
+     !take(f, &f->q1, &ev, 1, NULL) && !take(f, &f->q2, &ev, 2, NULL));
+   for (unsigned i = 0; i < HK_GPU_WAIT_RESERVATIONS; ++i) {
+      const struct vk_sync_signal b = {.sync = &bin[i]};
+      hk_gpu_waits_end_submit(&f->dev, &f->q1, tokens[i], 1, &b, VK_SUCCESS,
+                              HK_GPU_WAITS_ORDERED_ALL, 0);
+   }
+   free(tokens);
+   free(bin);
+   free_fixture(f);
+}
+
 int
 main(void)
 {
@@ -691,6 +776,7 @@ main(void)
    test_destroy();
    test_untracked();
    test_binary_unchanged();
+   test_between_begin_and_end();
    printf("RESULT checks=%u failures=%u\n", checks, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

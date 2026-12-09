@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define HK_DRM_MAX_FRAGMENT_ATTACHMENTS 20
 
@@ -55,10 +56,36 @@ unsigned hk_drm_submit_command_limit(bool batch_enabled,
 
 uint16_t hk_drm_render_command_size(bool native, bool exact_prior);
 
+bool hk_drm_compute_command_g18_pack(
+   uint64_t kernel_features, const struct drm_asahi_cmd_compute *base,
+   const struct drm_asahi_g18_compute_resources *resources,
+   struct drm_asahi_cmd_compute_g18 *out, uint16_t *size_out);
+
 void hk_drm_attachment_set_init(struct hk_drm_attachment_set *set);
+
+static inline void
+hk_drm_attachment_set_copy(struct hk_drm_attachment_set *dst,
+                           const struct hk_drm_attachment_set *src)
+{
+   if (!dst || !src)
+      return;
+
+   const bool overflow = src->count > HK_DRM_MAX_FRAGMENT_ATTACHMENTS;
+   const uint32_t count =
+      overflow ? HK_DRM_MAX_FRAGMENT_ATTACHMENTS : src->count;
+   const bool complete = src->complete && !overflow;
+   if (count)
+      memmove(dst->list, src->list, (size_t)count * sizeof(src->list[0]));
+   dst->count = count;
+   dst->complete = complete;
+}
 
 bool hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
                                uint64_t pointer, uint64_t size);
+
+bool hk_drm_attachment_set_can_add(const struct hk_drm_attachment_set *set,
+                                   const struct drm_asahi_attachment *attachments,
+                                   uint32_t count, uint32_t limit);
 
 bool hk_drm_next_command_span(const void *cmdbuf, size_t cmdbuf_size,
                               size_t start_offset, unsigned hardware_limit,

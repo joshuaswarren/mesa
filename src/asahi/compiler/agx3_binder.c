@@ -24,6 +24,8 @@ unsigned
 agx3_bind_form_size(enum agx_isa_encoding encoding,
                     enum agx3_mnemonic mnemonic, int ep)
 {
+   if (ep < 0 || ep > UINT8_MAX)
+      return 0;
    const agx3_table *t = agx3_bind_table(encoding);
    const int32_t form = t ? agx3_form_index(t, mnemonic, (uint8_t)ep) : -1;
    return form < 0 ? 0 : t->forms[form].size;
@@ -116,6 +118,8 @@ agx3_bind_fields_populate(const struct agx3_field_kv *baseline,
                           uint64_t fields[AGX3_MAX_FIELDS],
                           uint64_t nonzero[3])
 {
+   if ((nbaseline && !baseline) || (noverrides && !overrides))
+      return false;
    for (unsigned i = 0; i < nbaseline; ++i) {
       const unsigned field = baseline[i].field;
       if (unlikely(field >= AGX3_MAX_FIELDS)) {
@@ -163,6 +167,28 @@ agx3_bind_fields_populate(const struct agx3_field_kv *baseline,
  */
 #define AGX3_BIND_MEMO_SLOTS  1024
 #define AGX3_BIND_MEMO_FIELDS 24
+
+_Static_assert(AGX3_MAX_FIELDS <= 192 && AGX3_MAX_FIELDS <= UINT8_MAX + 1u,
+               "AGX3_MAX_FIELDS must fit nonzero[3] and uint8_t memo field ids");
+
+enum agx3_bind_memo_status {
+   AGX3_BIND_MEMO_MISS = 0,
+   AGX3_BIND_MEMO_HIT = 1,
+   AGX3_BIND_MEMO_ALIASED = 2,
+};
+
+static bool
+agx3_bind_ranges_overlap(const void *a, size_t a_len,
+                         const void *b, size_t b_len)
+{
+   if (a_len == 0 || b_len == 0)
+      return false;
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   if (a_start < b_start)
+      return (b_start - a_start) < a_len;
+   return (a_start - b_start) < b_len;
+}
 
 struct agx3_bind_memo {
    uint64_t hash;
@@ -215,7 +241,7 @@ agx3_bind_memo_key(const agx3_table *t, enum agx3_mnemonic mnemonic, int ep,
          if (key->nfields == AGX3_BIND_MEMO_FIELDS)
             return false;
          const uint64_t val = fields[field];
-         key->field[key->nfields] = field;
+         key->field[key->nfields] = (uint8_t)field;
          key->value[key->nfields++] = val;
          hash = (hash ^ ((uint64_t)field << 48) ^ val) *
                 UINT64_C(0x9e3779b97f4a7c15);
@@ -234,25 +260,30 @@ agx3_bind_memo_slot(const struct agx3_bind_memo *key)
    return &agx3_bind_memo[key->hash & (AGX3_BIND_MEMO_SLOTS - 1)];
 }
 
-static bool
+static enum agx3_bind_memo_status
 agx3_bind_memo_get(const struct agx3_bind_memo *key, uint8_t *out,
                    uint8_t *len)
 {
    if (!agx3_bind_memo_lock())
-      return false;
-   bool hit = false;
+      return AGX3_BIND_MEMO_MISS;
+   enum agx3_bind_memo_status status = AGX3_BIND_MEMO_MISS;
    const struct agx3_bind_memo *e = agx3_bind_memo_slot(key);
    if (e->len && e->hash == key->hash && e->table == key->table &&
        e->mnemonic == key->mnemonic && e->ep == key->ep &&
        e->nfields == key->nfields &&
        !memcmp(e->field, key->field, key->nfields * sizeof(key->field[0])) &&
        !memcmp(e->value, key->value, key->nfields * sizeof(key->value[0]))) {
-      memcpy(out, e->out, e->len);
-      *len = e->len;
-      hit = true;
+      if (e->len > sizeof(e->out) ||
+          agx3_bind_ranges_overlap(out, e->len, len, sizeof(*len))) {
+         status = AGX3_BIND_MEMO_ALIASED;
+      } else {
+         memcpy(out, e->out, e->len);
+         *len = e->len;
+         status = AGX3_BIND_MEMO_HIT;
+      }
    }
    agx3_bind_memo_unlock();
-   return hit;
+   return status;
 }
 
 static void
@@ -307,6 +338,8 @@ agx3_bind_compose(enum agx_isa_encoding encoding, enum agx3_mnemonic mnemonic,
 
    int32_t form = -1;
    if (ep != AGX3_BIND_APPLE_ORDER) {
+      if (ep < 0 || ep > UINT8_MAX)
+         return false;
       form = agx3_form_index(t, mnemonic, (uint8_t)ep);
       if (form < 0)
          return false;
@@ -333,20 +366,22 @@ agx3_bind_compose(enum agx_isa_encoding encoding, enum agx3_mnemonic mnemonic,
 
    struct agx3_bind_memo key;
    const bool memo = agx3_bind_memo_key(t, mnemonic, ep, fields, nonzero, &key);
-   if (memo && agx3_bind_memo_get(&key, out, len)) {
-      agx3_bind_fields_clear_nonzero(fields, nonzero);
-      return true;
+   if (memo) {
+      const enum agx3_bind_memo_status status =
+         agx3_bind_memo_get(&key, out, len);
+      if (status != AGX3_BIND_MEMO_MISS) {
+         agx3_bind_fields_clear_nonzero(fields, nonzero);
+         return status == AGX3_BIND_MEMO_HIT;
+      }
    }
 
+   uint8_t staged[2 * AGX3_MAX_WORDS];
    bool ok = true;
    if (ep == AGX3_BIND_APPLE_ORDER) {
-      form = agx3_compose_apple_order_known(t, mnemonic, fields, nonzero, out);
+      form = agx3_compose_apple_order_known(t, mnemonic, fields, nonzero, staged);
       if (form < 0)
          ok = false;
-   } else if (!agx3_compose_known(t, (uint32_t)form, fields, nonzero, out)) {
-      /* agx3_compose keeps its words invocation-local and does not touch
-       * out until every predicate, deposit and field-consumption check
-       * succeeds, so it encodes directly into the caller's buffer. */
+   } else if (!agx3_compose_known(t, (uint32_t)form, fields, nonzero, staged)) {
       ok = false;
    }
 
@@ -354,9 +389,15 @@ agx3_bind_compose(enum agx_isa_encoding encoding, enum agx3_mnemonic mnemonic,
    if (!ok)
       return false;
 
-   *len = t->forms[form].size;
+   const uint8_t fsize = t->forms[form].size;
+   if (fsize == 0 || fsize > sizeof(staged) ||
+       agx3_bind_ranges_overlap(out, fsize, len, sizeof(*len)))
+      return false;
+
+   memcpy(out, staged, fsize);
+   *len = fsize;
    if (memo)
-      agx3_bind_memo_put(&key, out, *len);
+      agx3_bind_memo_put(&key, staged, fsize);
    return true;
 }
 
@@ -371,7 +412,7 @@ agx3_bind_compose_ep_range(enum agx_isa_encoding encoding,
                            const struct agx3_field_kv *overrides,
                            unsigned noverrides, uint8_t *out, uint8_t *len)
 {
-   if (out == NULL || len == NULL || first_ep > last_ep)
+   if (out == NULL || len == NULL || first_ep > last_ep || last_ep > UINT8_MAX)
       return false;
 
    const agx3_table *t;
@@ -413,15 +454,26 @@ agx3_bind_compose_ep_range(enum agx_isa_encoding encoding,
       struct agx3_bind_memo key;
       const bool memo = agx3_bind_memo_key(t, mnemonic, (int)ep, fields,
                                            nonzero, &key);
-      if (memo && agx3_bind_memo_get(&key, out, len)) {
-         ok = true;
-         break;
+      if (memo) {
+         const enum agx3_bind_memo_status status =
+            agx3_bind_memo_get(&key, out, len);
+         if (status != AGX3_BIND_MEMO_MISS) {
+            ok = status == AGX3_BIND_MEMO_HIT;
+            break;
+         }
       }
 
-      if (agx3_compose_known(t, (uint32_t)form, fields, nonzero, out)) {
+      uint8_t staged[2 * AGX3_MAX_WORDS];
+      if (fsize > 0 && fsize <= sizeof(staged) &&
+          agx3_compose_known(t, (uint32_t)form, fields, nonzero, staged)) {
+         if (agx3_bind_ranges_overlap(out, fsize, len, sizeof(*len))) {
+            ok = false;
+            break;
+         }
+         memcpy(out, staged, fsize);
          *len = fsize;
          if (memo)
-            agx3_bind_memo_put(&key, out, fsize);
+            agx3_bind_memo_put(&key, staged, fsize);
          ok = true;
          break;
       }

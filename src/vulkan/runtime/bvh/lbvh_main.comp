@@ -42,7 +42,15 @@ longest_common_prefix(int32_t i, uint32_t key_i_lo, uint32_t key_i_hi, int32_t j
    if (j < 0 || j >= active_leaf_count)
       return -1;
 
-   if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
+   if (VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS) {
+      key_packed64_pair packed_j = DEREF(INDEX(key_packed64_pair, args.src_ids, j));
+      /* Active packed64 keys carry a unique leaf index, so
+       * distinct leaves i != j always have non-zero XOR difference. */
+      uint32_t diff_hi = key_i_hi ^ packed_j.hi;
+      uint32_t diff_lo = key_i_lo ^ packed_j.lo;
+      return diff_hi != 0u ? (31 - int32_t(findMSB(diff_hi)))
+                           : (63 - int32_t(findMSB(diff_lo)));
+   } else if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
       uint64_t key_i = packUint2x32(u32vec2(key_i_lo, key_i_hi));
       key64_id_pair key_id_j = DEREF(INDEX(key64_id_pair, args.src_ids, j));
       uint64_t key_j = packUint2x32(u32vec2(key_id_j.key_lo, key_id_j.key_hi));
@@ -102,9 +110,17 @@ main()
       REF(lbvh_node_info) dst = REF(lbvh_node_info)(args.node_info);
       DEREF(dst).parent = VK_BVH_INVALID_NODE;
       DEREF(dst).path_count = 2;
-      uint32_t id = VK_TEST_BUILD_FLAG_64BIT_KEYS ? DEREF(INDEX(key64_id_pair, args.src_ids, 0)).id
-                                                  : DEREF(INDEX(key32_id_pair, args.src_ids, 0)).id;
-      DEREF(dst).children[0] = active_leaf_count == 1 ? id : VK_BVH_INVALID_NODE;
+      uint32_t id = VK_BVH_INVALID_NODE;
+      if (active_leaf_count == 1) {
+         if (VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS)
+            id = unpack_packed64_id(DEREF(INDEX(key_packed64_pair, args.src_ids, 0)),
+                                    args.ir_leaf_stride, args.ir_leaf_type);
+         else if (VK_TEST_BUILD_FLAG_64BIT_KEYS)
+            id = DEREF(INDEX(key64_id_pair, args.src_ids, 0)).id;
+         else
+            id = DEREF(INDEX(key32_id_pair, args.src_ids, 0)).id;
+      }
+      DEREF(dst).children[0] = id;
       DEREF(dst).children[1] = VK_BVH_INVALID_NODE;
       return;
    }
@@ -116,7 +132,11 @@ main()
 
    uint32_t key_lo;
    uint32_t key_hi;
-   if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
+   if (VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS) {
+      key_packed64_pair packed = DEREF(INDEX(key_packed64_pair, args.src_ids, id));
+      key_lo = packed.lo;
+      key_hi = packed.hi;
+   } else if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
       key64_id_pair key_id = DEREF(INDEX(key64_id_pair, args.src_ids, id));
       key_lo = key_id.key_lo;
       key_hi = key_id.key_hi;
@@ -172,7 +192,14 @@ main()
 
    REF(lbvh_node_info) dst = INDEX(lbvh_node_info, args.node_info, id);
    DEREF(dst).path_count = (left_leaf ? 1 : 0) + (right_leaf ? 1 : 0);
-   if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
+   if (VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS) {
+      DEREF(dst).children[0] = unpack_packed64_id(
+         DEREF(INDEX(key_packed64_pair, args.src_ids, left)),
+         args.ir_leaf_stride, args.ir_leaf_type);
+      DEREF(dst).children[1] = unpack_packed64_id(
+         DEREF(INDEX(key_packed64_pair, args.src_ids, right)),
+         args.ir_leaf_stride, args.ir_leaf_type);
+   } else if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
       DEREF(dst).children[0] = DEREF(INDEX(key64_id_pair, args.src_ids, left)).id;
       DEREF(dst).children[1] = DEREF(INDEX(key64_id_pair, args.src_ids, right)).id;
    } else {

@@ -10,7 +10,85 @@
 #include "util/u_math.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
+
+static bool
+spans_overlap(const void *a, size_t a_size, const void *b, size_t b_size)
+{
+   if (!a || !b || !a_size || !b_size)
+      return false;
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   return a_start < b_start ? (b_start - a_start) < a_size
+                            : (a_start - b_start) < b_size;
+}
+
+static bool
+agx_texture_common_enums_valid(const struct AGX_TEXTURE *s)
+{
+   return (unsigned)s->dimension <= AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED &&
+          (unsigned)s->layout <= AGX_LAYOUT_INTERCHANGE &&
+          (unsigned)s->channels <= 0x7fu &&
+          (unsigned)s->type <= AGX_TEXTURE_TYPE_XR &&
+          (unsigned)s->swizzle_r <= AGX_CHANNEL_0 &&
+          (unsigned)s->swizzle_g <= AGX_CHANNEL_0 &&
+          (unsigned)s->swizzle_b <= AGX_CHANNEL_0 &&
+          (unsigned)s->swizzle_a <= AGX_CHANNEL_0;
+}
+
+static bool
+agx_texture_agx2_valid(const struct AGX_TEXTURE *s)
+{
+   return agx_texture_common_enums_valid(s) &&
+          s->width >= 1u && s->width <= 16384u &&
+          s->height >= 1u && s->height <= 16384u &&
+          s->first_level <= 15u && s->last_level <= 15u &&
+          (unsigned)s->samples <= AGX_SAMPLE_COUNT_4 &&
+          (s->address & 0xfu) == 0 && (s->address >> 40) == 0 &&
+          (unsigned)s->mode <= 3u && s->compression <= 3u &&
+          (s->stride & 0xfu) == 0 && (s->stride >> 4) <= 0xffffu &&
+          s->depth >= 1u && s->depth <= 0x10000u &&
+          (s->acceleration_buffer & 0xfu) == 0 &&
+          s->depth_linear >= 1u && s->depth_linear <= 0x800u &&
+          (s->layer_stride_linear & 0x7fu) == 0 &&
+          (s->layer_stride_linear >> 7) <= 0x7ffffffull;
+}
+
+static bool
+agx_pbe_agx2_valid(const struct AGX_PBE *p)
+{
+   return (unsigned)p->dimension <= AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED &&
+          (unsigned)p->layout <= AGX_LAYOUT_INTERCHANGE &&
+          (unsigned)p->channels <= 0x7fu &&
+          (unsigned)p->type <= AGX_TEXTURE_TYPE_XR &&
+          (unsigned)p->swizzle_r <= AGX_CHANNEL_A &&
+          (unsigned)p->swizzle_g <= AGX_CHANNEL_A &&
+          (unsigned)p->swizzle_b <= AGX_CHANNEL_A &&
+          (unsigned)p->swizzle_a <= AGX_CHANNEL_A &&
+          p->width >= 1u && p->width <= 16384u &&
+          p->height >= 1u && p->height <= 16384u &&
+          (unsigned)p->samples <= AGX_SAMPLE_COUNT_4 &&
+          (unsigned)p->mode <= 3u &&
+          (p->buffer & 0xfu) == 0 && (p->buffer >> 40) == 0 &&
+          p->level <= 15u && p->levels >= 1u && p->levels <= 16u &&
+          p->layers >= 1u && p->layers <= 16384u &&
+          p->stride < 0x200000u &&
+          (p->acceleration_buffer & 0xfu) == 0 &&
+          p->depth_linear >= 1u && p->depth_linear <= 0x800u &&
+          (p->layer_stride_linear & 0x7fu) == 0 &&
+          (p->layer_stride_linear >> 7) <= 0x7ffffffull &&
+          (p->level_offset_sw & 0x7fu) == 0 &&
+          (p->level_offset_sw >> 7) <= 0x7ffffffull &&
+          p->aligned_width_msaa_sw < 0x8000u &&
+          p->sample_count_log2_sw <= 3u &&
+          util_is_power_of_two_nonzero(p->tile_width_sw) &&
+          util_logbase2(p->tile_width_sw) <= 15u &&
+          util_is_power_of_two_nonzero(p->tile_height_sw) &&
+          util_logbase2(p->tile_height_sw) <= 15u &&
+          (p->layer_stride_sw & 0x7fu) == 0 &&
+          (p->layer_stride_sw >> 7) <= 0x7ffffffull;
+}
 
 bool
 agx_translate_native_texture_sample_count(
@@ -43,7 +121,9 @@ agx_pack_native_texture(enum agx_descriptor_generation generation,
 {
    const unsigned descriptor_size = agx_texture_descriptor_size(generation);
 
-   if (!out || !descriptor_size)
+   if (!out || !descriptor_size ||
+       (semantic &&
+        spans_overlap(out, descriptor_size, semantic, sizeof(*semantic))))
       return false;
 
    memset(out, 0, descriptor_size);
@@ -52,9 +132,14 @@ agx_pack_native_texture(enum agx_descriptor_generation generation,
       return false;
 
    if (agx_descriptor_generation_is_agx2(generation)) {
+      if (!agx_texture_agx2_valid(semantic))
+         return false;
       AGX_TEXTURE_pack(out->opaque, semantic);
       return true;
    }
+
+   if (!agx_texture_common_enums_valid(semantic))
+      return false;
 
    const bool multisampled =
       semantic->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
@@ -98,14 +183,25 @@ agx_pack_native_texture(enum agx_descriptor_generation generation,
    const bool extended = semantic->extended || has_levels;
 
    if ((semantic->address & 0xf) || semantic->address >> 48 ||
+       semantic->first_level > 15u || semantic->last_level > 15u ||
+       (unsigned)semantic->mode > 3u ||
        (semantic->compressed &&
         ((semantic->acceleration_buffer & 0xf) ||
          semantic->acceleration_buffer >> 48)))
       return false;
 
+   if (semantic->layout == AGX_LAYOUT_LINEAR && semantic->extended &&
+       (!semantic->depth_linear || semantic->depth_linear > 0x800u ||
+        (semantic->layer_stride_linear & 0x7f)))
+      return false;
+
    if (generation == AGX_DESCRIPTOR_GENERATION_9) {
+      if (semantic->compression > 3u)
+         return false;
+
       if (semantic->compressed &&
           (!extended || !semantic->acceleration_buffer ||
+           semantic->layout == AGX_LAYOUT_LINEAR ||
            (multisampled && semantic->samples == AGX_SAMPLE_COUNT_8)))
          return false;
 
@@ -115,14 +211,18 @@ agx_pack_native_texture(enum agx_descriptor_generation generation,
 
       /* Stride and Depth share word1[61:46], sixteen bits, and the genxml
        * modifiers put stride >> 4 and depth - 1 there. util_bitpack_uint()
-       * shifts without masking, so an out-of-range value would run into
-       * "Page-aligned layers" (126) and "Extended" (127). Refuse instead.
+       * shifts without masking, so an out-of-range or unaligned value would
+       * trip genxml assertions or clobber adjacent bits. Refuse instead.
        * On Gen9, Interchange uses the row-stride field just like Linear.
        */
       const bool strided = semantic->layout == AGX_LAYOUT_LINEAR ||
                            semantic->layout == AGX_LAYOUT_INTERCHANGE;
-      if (strided ? ((semantic->stride >> 4) > 0xffffu)
-                  : (semantic->depth > 0x10000u))
+      if (strided ? ((semantic->stride & 0xf) || (semantic->stride >> 4) > 0xffffu)
+                  : (!semantic->depth || semantic->depth > 0x10000u))
+         return false;
+
+      if (semantic->layout == AGX_LAYOUT_LINEAR && semantic->extended &&
+          (semantic->layer_stride_linear >> 7) > 0x7ffffffull)
          return false;
 
       /* Interchange images are single-layer, single-level 2D; the layered
@@ -203,8 +303,21 @@ agx_pack_native_texture(enum agx_descriptor_generation generation,
    if (generation == AGX_DESCRIPTOR_GENERATION_10) {
       if (semantic->layout == AGX_LAYOUT_INTERCHANGE)
          return false;
+      if (semantic->compressed &&
+          (!extended || !semantic->acceleration_buffer ||
+           semantic->layout == AGX_LAYOUT_LINEAR))
+         return false;
       if (!semantic->width || semantic->width > 32768 || !semantic->height ||
           semantic->height > 32768)
+         return false;
+
+      const bool linear = semantic->layout == AGX_LAYOUT_LINEAR;
+      if (linear ? ((semantic->stride & 0xf) || (semantic->stride >> 4) > 0xffffu)
+                 : (!semantic->depth || semantic->depth > 0x10000u))
+         return false;
+
+      if (linear && semantic->extended &&
+          (semantic->layer_stride_linear >> 7) > 0xfffffffull)
          return false;
 
       struct AGX_TEXTURE_GEN10 cfg = {
@@ -335,7 +448,9 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
 {
    const unsigned descriptor_size = agx_pbe_descriptor_size(generation);
 
-   if (!out || !descriptor_size)
+   if (!out || !descriptor_size ||
+       (legacy &&
+        spans_overlap(out, descriptor_size, legacy, sizeof(*legacy))))
       return false;
 
    memset(out, 0, descriptor_size);
@@ -344,6 +459,8 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
       return false;
 
    if (agx_descriptor_generation_is_agx2(generation)) {
+      if (!agx_pbe_agx2_valid(legacy))
+         return false;
       AGX_PBE_pack(out->opaque, legacy);
       return true;
    }
@@ -409,8 +526,17 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
          legacy->type == AGX_TEXTURE_TYPE_UINT ||
          legacy->type == AGX_TEXTURE_TYPE_FLOAT) && !legacy->srgb));
 
+   const uint32_t max_dimension = gen9 ? 16384u : 32768u;
    if ((!layered && !multisample &&
         legacy->dimension != AGX_TEXTURE_DIMENSION_2D) ||
+       legacy->width < 1u || legacy->width > max_dimension ||
+       legacy->height < 1u || legacy->height > max_dimension ||
+       (unsigned)legacy->channels > 0x7fu ||
+       (unsigned)legacy->type > AGX_TEXTURE_TYPE_XR ||
+       (unsigned)legacy->swizzle_r > AGX_CHANNEL_A ||
+       (unsigned)legacy->swizzle_g > AGX_CHANNEL_A ||
+       (unsigned)legacy->swizzle_b > AGX_CHANNEL_A ||
+       (unsigned)legacy->swizzle_a > AGX_CHANNEL_A ||
        (legacy->layout == AGX_LAYOUT_LINEAR &&
         (legacy->level != 0 || legacy->levels != 1 ||
          legacy->unk_mipmapped)) ||
@@ -499,7 +625,9 @@ bool
 agx_pack_g18_native_pbe(struct agx_native_pbe_descriptor *out,
                         const struct AGX_PBE *legacy)
 {
-   if (!out || !legacy)
+   if (!out || !legacy ||
+       spans_overlap(out, AGX_NATIVE_DESCRIPTOR_AGX3_SIZE, legacy,
+                     sizeof(*legacy)))
       return false;
 
    memset(out, 0, AGX_NATIVE_DESCRIPTOR_AGX3_SIZE);
@@ -516,6 +644,14 @@ agx_pack_g18_native_pbe(struct agx_native_pbe_descriptor *out,
 
    if ((!layered && !multisample &&
         legacy->dimension != AGX_TEXTURE_DIMENSION_2D) ||
+       legacy->width < 1u || legacy->width > 32768u ||
+       legacy->height < 1u || legacy->height > 32768u ||
+       (unsigned)legacy->channels > 0x7fu ||
+       (unsigned)legacy->type > AGX_TEXTURE_TYPE_XR ||
+       (unsigned)legacy->swizzle_r > AGX_CHANNEL_A ||
+       (unsigned)legacy->swizzle_g > AGX_CHANNEL_A ||
+       (unsigned)legacy->swizzle_b > AGX_CHANNEL_A ||
+       (unsigned)legacy->swizzle_a > AGX_CHANNEL_A ||
        (legacy->layout == AGX_LAYOUT_LINEAR &&
         (legacy->level != 0 || legacy->levels != 1 ||
          legacy->unk_mipmapped)) ||
@@ -587,9 +723,9 @@ agx_pack_g18_native_pbe(struct agx_native_pbe_descriptor *out,
    return true;
 }
 
-bool
-agx_set_null_native_pbe(enum agx_descriptor_generation generation,
-                        struct agx_native_pbe_descriptor *out)
+static bool
+agx_pack_null_native_pbe(enum agx_descriptor_generation generation,
+                         struct agx_native_pbe_descriptor *out)
 {
    /* AGX_PBE_header already supplies the 1s for width, height, levels,
     * layers, depth_linear and the two software tile dimensions.
@@ -615,17 +751,63 @@ agx_set_null_native_pbe(enum agx_descriptor_generation generation,
    return agx_pack_native_pbe(generation, out, &semantic);
 }
 
+struct agx_native_pbe_descriptor
+   agx_null_native_pbe_packed[AGX_NULL_NATIVE_TEXTURE_GENERATIONS];
+uint32_t agx_null_native_pbe_state[AGX_NULL_NATIVE_TEXTURE_GENERATIONS];
+
+bool
+agx_set_null_native_pbe_slow(enum agx_descriptor_generation generation,
+                             struct agx_native_pbe_descriptor *out)
+{
+   const unsigned size = agx_pbe_descriptor_size(generation);
+
+   if (!out || !size)
+      return false;
+
+   if ((unsigned)generation < AGX_NULL_NATIVE_TEXTURE_GENERATIONS &&
+       __atomic_load_n(&agx_null_native_pbe_state[generation],
+                       __ATOMIC_ACQUIRE) == 2) {
+      memcpy(out, &agx_null_native_pbe_packed[generation], size);
+      return true;
+   }
+
+   struct agx_native_pbe_descriptor tmp = {0};
+   if (!agx_pack_null_native_pbe(generation, &tmp)) {
+      memset(out, 0, size);
+      return false;
+   }
+
+   uint32_t expected = 0;
+   if ((unsigned)generation < AGX_NULL_NATIVE_TEXTURE_GENERATIONS &&
+       __atomic_compare_exchange_n(&agx_null_native_pbe_state[generation],
+                                   &expected, 1, false, __ATOMIC_ACQ_REL,
+                                   __ATOMIC_RELAXED)) {
+      agx_null_native_pbe_packed[generation] = tmp;
+      __atomic_store_n(&agx_null_native_pbe_state[generation], 2,
+                       __ATOMIC_RELEASE);
+   }
+
+   memcpy(out, &tmp, size);
+   return true;
+}
+
 bool
 agx_native_sampler_reduction_supported(
    enum agx_sampler_generation generation,
    enum agx_native_sampler_reduction_mode reduction_mode)
 {
-   if (reduction_mode == AGX_NATIVE_SAMPLER_REDUCTION_WEIGHTED_AVERAGE)
-      return generation != AGX_SAMPLER_GENERATION_UNKNOWN;
-
-   return generation == AGX_SAMPLER_GENERATION_GEN5 &&
-          (reduction_mode == AGX_NATIVE_SAMPLER_REDUCTION_MINIMUM ||
-           reduction_mode == AGX_NATIVE_SAMPLER_REDUCTION_MAXIMUM);
+   switch (generation) {
+   case AGX_SAMPLER_GENERATION_GEN4:
+   case AGX_SAMPLER_GENERATION_GEN4_HAL200:
+      return reduction_mode == AGX_NATIVE_SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
+   case AGX_SAMPLER_GENERATION_GEN5:
+      return reduction_mode == AGX_NATIVE_SAMPLER_REDUCTION_WEIGHTED_AVERAGE ||
+             reduction_mode == AGX_NATIVE_SAMPLER_REDUCTION_MINIMUM ||
+             reduction_mode == AGX_NATIVE_SAMPLER_REDUCTION_MAXIMUM;
+   case AGX_SAMPLER_GENERATION_UNKNOWN:
+   default:
+      return false;
+   }
 }
 
 static bool
@@ -650,12 +832,20 @@ agx_pack_native_sampler(enum agx_chip chip,
                         struct agx_native_sampler_descriptor *out,
                         const struct agx_native_sampler_state *state)
 {
-   if (!out)
+   if (!out || (state && spans_overlap(out, sizeof(*out), state, sizeof(*state))))
       return false;
 
    memset(out, 0, sizeof(*out));
    if (!state || !util_is_power_of_two_nonzero(state->maximum_anisotropy) ||
-       state->maximum_anisotropy > 16)
+       state->maximum_anisotropy > 16 || isnan(state->minimum_lod) ||
+       isnan(state->maximum_lod) ||
+       (unsigned)state->magnify > AGX_FILTER_BICUBIC ||
+       (unsigned)state->minify > AGX_FILTER_BICUBIC ||
+       (unsigned)state->mip_filter > AGX_MIP_FILTER_LINEAR ||
+       (unsigned)state->wrap_s > AGX_WRAP_MIRRORED_CLAMP_TO_EDGE ||
+       (unsigned)state->wrap_t > AGX_WRAP_MIRRORED_CLAMP_TO_EDGE ||
+       (unsigned)state->wrap_r > AGX_WRAP_MIRRORED_CLAMP_TO_EDGE ||
+       (unsigned)state->border_colour > AGX_BORDER_COLOUR_CUSTOM)
       return false;
 
    const enum agx_sampler_generation generation =
@@ -666,7 +856,15 @@ agx_pack_native_sampler(enum agx_chip chip,
                                                state->reduction_mode) ||
        (state->compare_enable &&
         state->reduction_mode !=
-           AGX_NATIVE_SAMPLER_REDUCTION_WEIGHTED_AVERAGE))
+           AGX_NATIVE_SAMPLER_REDUCTION_WEIGHTED_AVERAGE) ||
+       ((generation == AGX_SAMPLER_GENERATION_GEN4_HAL200 ||
+         generation == AGX_SAMPLER_GENERATION_GEN5) &&
+        isnan(state->lod_bias)) ||
+       ((state->compare_enable ||
+         (generation == AGX_SAMPLER_GENERATION_GEN5 &&
+          state->reduction_mode ==
+             AGX_NATIVE_SAMPLER_REDUCTION_WEIGHTED_AVERAGE)) &&
+        (unsigned)state->compare_func > AGX_COMPARE_FUNC_NEVER))
       return false;
 
    switch (generation) {

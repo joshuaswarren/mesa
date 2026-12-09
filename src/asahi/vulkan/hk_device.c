@@ -24,6 +24,7 @@
 #include "hk_event.h"
 #include "hk_instance.h"
 #include "hk_native_sampler.h"
+#include "hk_nir_lower_mesh.h"
 #include "hk_ray_tracing_pipeline.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -110,7 +111,7 @@ static const struct debug_named_value hk_perf_options[] = {
  *
  * TODO: This is small, don't waste a whole BO.
  */
-static VkResult
+VkResult
 hk_upload_rodata(struct hk_device *dev)
 {
    const unsigned sampler_size =
@@ -124,7 +125,10 @@ hk_upload_rodata(struct hk_device *dev)
    /* Background reloads use the same two native texel-fetch selectors as
     * ordinary shaders: staged multisample reads name entry one. */
    const unsigned sampler_count = agx_chip_native_agx3(dev->dev.chip) ? 2 : 1;
-   const size_t rodata_size = align(sampler_count * sampler_size, sizeof(uint64_t));
+   const size_t mesh_launch_offs =
+      align(sampler_count * sampler_size, sizeof(uint64_t));
+   const size_t rodata_size =
+      mesh_launch_offs + HK_MESH_LAUNCHES_MAX * sizeof(uint32_t);
    dev->rodata.bo =
       agx_bo_create(&dev->dev, rodata_size, 0, 0, "Read only data");
 
@@ -159,6 +163,14 @@ hk_upload_rodata(struct hk_device *dev)
       memcpy(map + offs + i * sampler_size, &txf, sampler_size);
    offs += sampler_count * sampler_size;
 
+   offs = align(offs, sizeof(uint64_t));
+   assert(offs == mesh_launch_offs);
+   uint32_t *launch_indices = (uint32_t *)(map + offs);
+   for (unsigned i = 0; i < HK_MESH_LAUNCHES_MAX; ++i)
+      launch_indices[i] = i;
+   dev->rodata.mesh_launch_indices = dev->rodata.bo->va->addr + offs;
+   offs += HK_MESH_LAUNCHES_MAX * sizeof(uint32_t);
+
    if (agx_chip_agx3_path(dev->dev.chip)) {
       const uint64_t pointers[2] = {
          dev->sampled_images.base_va,
@@ -184,23 +196,28 @@ hk_upload_rodata(struct hk_device *dev)
     * allocator then atomically bumps poly_heap::bottom from the GPU on every
     * such draw (src/poly/geometry.h poly_heap_alloc_offs). Keep it in its
     * own buffer object so the sampler table next to the texel-fetch sampler
-    * never changes after device creation.
+    * never changes after device creation. Map it write-back so CPU atomics on
+    * the per-slot overflow words (p_atomic_cmpxchg() in
+    * hk_device_grow_geometry_heap()) do not fault on non-cacheable memory on
+    * AArch64.
     */
    const size_t heap_descs_B = HK_HEAP_SLOTS * sizeof(struct poly_heap);
+   const size_t heap_overflow_B = HK_HEAP_SLOTS * sizeof(uint32_t);
    dev->rodata.heap_bo = agx_bo_create(&dev->dev,
-                                       heap_descs_B + sizeof(uint32_t),
-                                       0, 0, "Geometry heap descriptor");
+                                       heap_descs_B + heap_overflow_B,
+                                       0, AGX_BO_WRITEBACK,
+                                       "Geometry heap descriptor");
    if (!dev->rodata.heap_bo)
       goto fail;
 
    void *heap_map = agx_bo_map(dev->rodata.heap_bo);
    if (!heap_map)
       goto fail;
-   memset(heap_map, 0, heap_descs_B + sizeof(uint32_t));
+   memset(heap_map, 0, heap_descs_B + heap_overflow_B);
    dev->rodata.heap = dev->rodata.heap_bo->va->addr;
    dev->rodata.heap_overflow_addr = dev->rodata.heap + heap_descs_B;
    dev->rodata.heap_overflow =
-      (const uint32_t *)((const uint8_t *)heap_map + heap_descs_B);
+      (uint32_t *)((uint8_t *)heap_map + heap_descs_B);
 
    return VK_SUCCESS;
 
@@ -542,31 +559,70 @@ struct agx_bo *
 hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
 {
    struct hk_code_heap *heap = &dev->code_heap;
-   struct agx_bo *bo = NULL;
+
+   /* Oversized allocations exceed a full chunk: allocate a dedicated BO
+    * outside heap->lock so we neither stall concurrent shader uploads nor
+    * discard the active chunk's remaining USC window space. */
+   if (size > HK_CODE_CHUNK_SIZE) {
+      struct agx_bo *bo =
+         agx_bo_create(&dev->dev, size, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
+                       "Shader code");
+      if (!bo || !agx_bo_map(bo)) {
+         agx_bo_unreference(&dev->dev, bo);
+         return NULL;
+      }
+      *offset = 0;
+      return bo;
+   }
 
    simple_mtx_lock(&heap->lock);
    uint32_t at = ALIGN_POT(heap->offset, HK_CODE_ALIGNMENT);
-   if (!heap->chunk || size > heap->chunk->size ||
-       at > heap->chunk->size - size) {
-      struct agx_bo *chunk =
-         agx_bo_create(&dev->dev, MAX2(HK_CODE_CHUNK_SIZE, size), 0,
-                       AGX_BO_EXEC | AGX_BO_LOW_VA, "Shader code");
-      if (!chunk || !agx_bo_map(chunk)) {
-         agx_bo_unreference(&dev->dev, chunk);
-         goto out;
-      }
-      agx_bo_unreference(&dev->dev, heap->chunk);
-      heap->chunk = chunk;
-      at = 0;
+   if (likely(heap->chunk && size <= heap->chunk->size &&
+              at <= heap->chunk->size - size)) {
+      heap->offset = at + size;
+      *offset = at;
+      struct agx_bo *bo = heap->chunk;
+      agx_bo_reference(bo);
+      simple_mtx_unlock(&heap->lock);
+      return bo;
+   }
+   simple_mtx_unlock(&heap->lock);
+
+   /* Allocate and map a new chunk outside heap->lock so concurrent pipeline
+    * compiler and draw-time link threads never block on GEM_CREATE/VM_BIND/mmap. */
+   struct agx_bo *new_chunk =
+      agx_bo_create(&dev->dev, HK_CODE_CHUNK_SIZE, 0,
+                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Shader code");
+   if (!new_chunk || !agx_bo_map(new_chunk)) {
+      agx_bo_unreference(&dev->dev, new_chunk);
+      return NULL;
    }
 
-   heap->offset = at + size;
-   *offset = at;
-   bo = heap->chunk;
-   agx_bo_reference(bo);
-
-out:
+   struct agx_bo *drop_bo = NULL;
+   struct agx_bo *bo = NULL;
+   simple_mtx_lock(&heap->lock);
+   at = ALIGN_POT(heap->offset, HK_CODE_ALIGNMENT);
+   if (heap->chunk && size <= heap->chunk->size &&
+       at <= heap->chunk->size - size) {
+      /* Another thread installed a fresh chunk while we were allocating. */
+      heap->offset = at + size;
+      *offset = at;
+      bo = heap->chunk;
+      agx_bo_reference(bo);
+      drop_bo = new_chunk;
+   } else {
+      drop_bo = heap->chunk;
+      heap->chunk = new_chunk;
+      heap->offset = size;
+      *offset = 0;
+      bo = new_chunk;
+      agx_bo_reference(bo);
+   }
    simple_mtx_unlock(&heap->lock);
+
+   if (drop_bo)
+      agx_bo_unreference(&dev->dev, drop_bo);
+
    return bo;
 }
 
@@ -593,19 +649,21 @@ hk_check_status(struct vk_device *device)
 {
    struct hk_device *dev = container_of(device, struct hk_device, vk);
    /* A geometry, tessellation or index pass needed more of the geometry heap
-    * than its slot holds: the pass dropped draws or ran on unwritten
-    * parameters (LIBAGX_IMM_WRITE_HEAP_RESET). The allocator's own message,
-    * if it printed one, comes first. Checked first: running on unwritten
-    * parameters may also have failed the VM, but this is the cause. */
-   if (dev->rodata.heap_overflow &&
-       p_atomic_read((uint32_t *)dev->rodata.heap_overflow)) {
+    * than its slot holds (LIBAGX_IMM_WRITE_HEAP_RESET; the slot's word holds
+    * its size in MiB): the pass dropped draws or ran on unwritten parameters.
+    * The allocator's own message, if it printed one, comes first. Grow the
+    * slots so later recordings fit; if that cannot help, the device is lost
+    * (hk_device_grow_geometry_heap() says why on stderr: vk_device_set_lost()
+    * logs only to debug messengers in release builds). Checked first: running
+    * on unwritten parameters may also have failed the VM, but this is the
+    * cause; a VM that did fail is still reported below. */
+   bool heap_overflow = false;
+   for (unsigned s = 0; dev->rodata.heap_overflow && s < HK_HEAP_SLOTS; ++s)
+      heap_overflow |= p_atomic_read(&dev->rodata.heap_overflow[s]) != 0;
+   if (heap_overflow) {
       u_printf_with_ctx(dev->vk.debug_output, &dev->dev.printf);
-      /* vk_device_set_lost() logs only to debug messengers in release
-       * builds; this line always reaches stderr, once. */
-      mesa_loge("geometry heap overflow: a geometry, tessellation or index "
-                "pass needed more than its %u MiB heap slot; device lost",
-                (unsigned)(HK_GEOMETRY_HEAP_SIZE_B >> 20));
-      return vk_device_set_lost(&dev->vk, "geometry heap overflow");
+      if (!hk_device_grow_geometry_heap(dev))
+         return vk_device_set_lost(&dev->vk, "geometry heap overflow");
    }
    if (dev->vm_status_mirror.word) {
       /* Acquire: the kernel stored the error before signalling the fence
@@ -1088,8 +1146,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       const struct agx3_cdm_barrier_info info = {
          .chip = pdev->dev.chip,
          .flags = 0x5,
-         .wide_visibility = agx_chip_cdm_wide_visibility(pdev->dev.chip),
-         .flush_memory = true,
+         .wide_visibility = agx_chip_cdm_wide_visibility(pdev->dev.chip) ||
+                            pdev->dev.chip == AGX_CHIP_G16G,
+         .flush_memory = agx_chip_has_record(
+            pdev->dev.chip, AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY),
       };
       uint8_t packed[AGX3_CDM_BARRIER_SIZE];
       if (agx3_cdm_barrier_pack(&info, packed)) {
@@ -1118,7 +1178,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_init;
    }
 
-   dev->perftest = debug_get_flags_option("HK_PERFTEST", hk_perf_options, 0);
+   /* Prefer BRL_PERFTEST; fall back to legacy HK_PERFTEST when unset
+    * (LEGACY-ASAHI(2027-02-28)). */
+   const char *perftest_env =
+      os_get_option("BRL_PERFTEST") != NULL ? "BRL_PERFTEST" : "HK_PERFTEST";
+   dev->perftest = debug_get_flags_option(perftest_env, hk_perf_options, 0);
    dev->dev.compute_timeout_ms = instance->drirc.misc.compute_timeout_ms;
 
    /* The default AGX2 CDM barrier word on this chip: the reduced 0x1ff on
@@ -1144,6 +1208,14 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->vk.enabled_features.robustImageAccess2 = false;
       dev->vk.enabled_features.pipelineRobustness = false;
    }
+
+   /* Reserve the capture/replay VA subheap only when the device enables a
+    * feature that allocates from it (buffer device address or descriptor
+    * buffer capture/replay). */
+   dev->dev.reserve_capture_replay =
+      dev->vk.enabled_features.bufferDeviceAddressCaptureReplay ||
+      dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT ||
+      dev->vk.enabled_features.descriptorBufferCaptureReplay;
 
    /* All BOs use the single UMA heap. Cached BOs remain pinned after
     * vkFreeMemory, so include their bytes across every logical device. */
@@ -1219,6 +1291,22 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       }
       memset(agx_bo_map(dev->sparse_fill), 0, AIL_PAGESIZE);
       if (agx_bo_sync_for_device(dev->sparse_fill, 0, AIL_PAGESIZE)) {
+         result = vk_error(dev, VK_ERROR_DEVICE_LOST);
+         goto fail_dev;
+      }
+   }
+
+   if (dev->vk.enabled_features.shaderSharedInt64Atomics) {
+      dev->shared_atomic64_locks =
+         agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
+                       "Shared atomic64 overflow locks");
+      if (!dev->shared_atomic64_locks ||
+          !agx_bo_map(dev->shared_atomic64_locks)) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         goto fail_dev;
+      }
+      memset(agx_bo_map(dev->shared_atomic64_locks), 0, AIL_PAGESIZE);
+      if (agx_bo_sync_for_device(dev->shared_atomic64_locks, 0, AIL_PAGESIZE)) {
          result = vk_error(dev, VK_ERROR_DEVICE_LOST);
          goto fail_dev;
       }
@@ -1302,6 +1390,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
+   dev->heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   dev->heap_slot_max_B = hk_geometry_heap_max_size_B(pdev->mem_heaps[0].size);
 
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,
@@ -1353,9 +1443,12 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
    simple_mtx_init(&dev->scratch.lock, mtx_plain);
    simple_mtx_init(&dev->heap_lock, mtx_plain);
-   simple_mtx_init(&dev->sparse_buffers.lock, mtx_plain);
+   u_rwlock_init(&dev->sparse_buffers.lock);
    list_inithead(&dev->sparse_buffers.list);
-   simple_mtx_init(&dev->shader_binary_cache.lock, mtx_plain);
+   dev->sparse_buffers.map_min_va = UINT64_MAX;
+   dev->sparse_buffers.map_max_end = 0;
+   u_rwlock_init(&dev->shader_binary_cache.lock);
+   dev->shader_binary_cache.count = 0;
    agx_scratch_init(&dev->dev, &dev->scratch.vs);
    agx_scratch_init(&dev->dev, &dev->scratch.fs);
    agx_scratch_init(&dev->dev, &dev->scratch.cs);
@@ -1413,6 +1506,7 @@ fail_dev:
    hk_finish_vm_status_mirror(dev);
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
+   agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
@@ -1494,7 +1588,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_scratch_fini(&dev->scratch.fs);
    agx_scratch_fini(&dev->scratch.cs);
    simple_mtx_destroy(&dev->scratch.lock);
-   simple_mtx_destroy(&dev->sparse_buffers.lock);
+   u_rwlock_destroy(&dev->sparse_buffers.lock);
 
    if (dev->null_fs) {
       hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);
@@ -1518,6 +1612,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hk_finish_vm_status_mirror(dev);
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
+   agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    simple_mtx_destroy(&dev->code_heap.lock);
    hk_host_imports_fini(&dev->host_alias.imports);

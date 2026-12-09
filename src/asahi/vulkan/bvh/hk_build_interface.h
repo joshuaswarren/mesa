@@ -214,6 +214,7 @@ struct hk_agx3_refit_top_args {
 
 #ifdef VULKAN
 TYPE(hk_agx3_refit_state, 8);
+TYPE(hk_agx3_refit_top_args, 8);
 #endif
 
 struct hk_agx3_refit_args {
@@ -260,6 +261,27 @@ struct hk_agx3_refit_args {
    uint32_t no_leaves;
 };
 
+#ifdef VULKAN
+TYPE(hk_agx3_refit_args, 8);
+#endif
+
+struct hk_agx3_refit_save_batch_args {
+   REF(hk_agx3_refit_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t task_count;
+   uint32_t phase;
+};
+
+struct hk_agx3_refit_prepare_batch_args {
+   REF(hk_agx3_refit_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
+};
+
+struct hk_agx3_refit_top_batch_args {
+   REF(hk_agx3_refit_top_args) tasks;
+};
 /* The separate M5 backend keeps its qualified IR-topology refit protocol.
  * GEN1 uses hk_agx3_refit_args and the current retained-job protocol.
  *
@@ -288,17 +310,29 @@ struct hk_agx3_refit_args {
 #define HK_M5_REFIT_REFIT     3u
 #define HK_M5_REFIT_COPY_PLAN 4u
 
+#define HK_M5_REFIT_INIT_PLAN    (1u << 0)
+#define HK_M5_REFIT_INDEX_LEAVES (1u << 1)
+
 /* The retained plan: the hk_agx3_plan_state, the hk_agx3_envelope_job with
  * its bounds as a byte offset into the IR, a uint32_t IR parent per IR
  * node (~0 for the root and for leaves in no node), then node_bound
- * hk_agx3_leaf_jobs (their IR and image addresses are stale). */
+ * hk_agx3_leaf_jobs (their IR and image addresses are stale), then one
+ * self-resetting arrival word per possible internal IR node. The retained
+ * triangle plan can index its leaf jobs in the spare high word of each
+ * IR offset. The tail is
+ * padded to eight bytes for the AS copy and serialization kernels. */
 #define HK_M5_PLAN_STATE    0u
 #define HK_M5_PLAN_ENVELOPE 32u
 #define HK_M5_PLAN_PARENTS  80u
 #define HK_M5_PLAN_JOBS(node_bound)                                            \
    ((HK_M5_PLAN_PARENTS + 4u * (node_bound) + 7u) & ~7u)
-#define HK_M5_PLAN_BYTES(node_bound)                                           \
+#define HK_M5_PLAN_ARRIVALS(node_bound)                                        \
    (HK_M5_PLAN_JOBS(node_bound) + 64u * (node_bound))
+#define HK_M5_PLAN_ARRIVAL_WORDS(node_bound, leaf_bound)                        \
+   (((node_bound) - (leaf_bound) + 1u) & ~1u)
+#define HK_M5_PLAN_BYTES(node_bound, leaf_bound)                                \
+   (HK_M5_PLAN_ARRIVALS(node_bound) +                                           \
+    4u * HK_M5_PLAN_ARRIVAL_WORDS(node_bound, leaf_bound))
 
 struct hk_m5_refit_args {
    /* SAVE_IR and PREPARE: the retained IR header and internal nodes. */
@@ -327,7 +361,7 @@ struct hk_m5_refit_args {
    /* REFIT: the native image and its structure's ID. */
    VOID_REF output_bvh;
    uint32_t resource_id;
-   uint32_t padding;
+   uint32_t plan_flags;
 };
 
 #ifdef VULKAN
@@ -391,19 +425,34 @@ struct hk_m5_direct_refit_task {
    uint32_t node_bound;
    uint32_t resource_id;
    uint32_t geometry_count;
+   uint32_t max_groups;
+};
+
+struct hk_m5_direct_refit_range {
    uint32_t first_group;
-   uint32_t group_count;
-   uint32_t padding;
+   uint32_t work_count;
 };
 
 #ifdef VULKAN
 TYPE(hk_m5_direct_refit_task, 8);
+TYPE(hk_m5_direct_refit_range, 4);
 #endif
 
 struct hk_m5_direct_refit_args {
    REF(hk_m5_direct_refit_task) tasks;
+   REF(hk_m5_direct_refit_range) ranges;
    uint32_t count;
    uint32_t first_group;
+};
+
+struct hk_m5_direct_refit_grid_args {
+   REF(hk_m5_direct_refit_task) tasks;
+   REF(hk_m5_direct_refit_range) ranges;
+   REF(uint32_t) grids;
+   uint32_t count;
+   uint32_t max_groups;
+   uint32_t grid_count;
+   uint32_t padding;
 };
 
 /* Push constants of refit encoding. */
@@ -421,6 +470,17 @@ struct hk_agx3_refit_encode_args {
    VOID_REF triangles;
 };
 
+#ifdef VULKAN
+TYPE(hk_agx3_refit_encode_args, 8);
+#endif
+
+struct hk_agx3_refit_encode_batch_args {
+   REF(hk_agx3_refit_encode_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
+};
+
 /* Push constants of direct single-geometry in-place triangle refit encoding
  * (agx3_leaf.comp built with HK_AGX3_REFIT_DIRECT): skips prepare and
  * triangle placement by loading vertices directly from the application's
@@ -433,6 +493,38 @@ struct hk_agx3_refit_direct_args {
    vk_bvh_geometry_data geometry;
    uint32_t slot_bias;
    uint32_t leaf_bound;
+};
+
+/* Batched direct in-place triangle refit task (single- or multi-geometry). */
+struct hk_agx3_refit_direct_task {
+   VOID_REF metadata;
+   VOID_REF bounds;
+   VOID_REF output_bvh;
+   REF(uint32_t) status;
+   REF(vk_bvh_geometry_data) geometries;
+   uint32_t geometry_count;
+   uint32_t slot_bias;
+   uint32_t leaf_bound;
+   uint32_t padding;
+};
+
+#ifdef VULKAN
+TYPE(hk_agx3_refit_direct_task, 8);
+#endif
+
+struct hk_agx3_refit_direct_grid_args {
+   REF(hk_agx3_refit_direct_task) tasks;
+   REF(uint32_t) group_ends;
+   VOID_REF dispatch;
+   uint32_t count;
+   uint32_t padding;
+};
+
+struct hk_agx3_refit_direct_batch_args {
+   REF(hk_agx3_refit_direct_task) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
 };
 
 /* A triangle as an update's leaf pass leaves it, at its leaf's slot: its
@@ -459,6 +551,39 @@ struct hk_agx3_refit_leaf_args {
    vk_bvh_geometry_data geometry;
    uint32_t leaf_bound;
    uint32_t primitive_count;
+};
+
+#ifdef VULKAN
+TYPE(hk_agx3_refit_leaf_args, 8);
+
+/* Locate the batched task whose cumulative workgroup range contains `g`,
+ * returning the task index along with the workgroup's local index and the
+ * task's total workgroup count. */
+uint
+hk_agx3_batch_find_task(REF(uint32_t) group_ends, uint count, uint g,
+                        out uint local_group, out uint group_count)
+{
+   uint lo = 0u, hi = count - 1u;
+   while (lo < hi) {
+      uint mid = (lo + hi) >> 1;
+      if (g < DEREF(INDEX(uint32_t, group_ends, mid)))
+         hi = mid;
+      else
+         lo = mid + 1u;
+   }
+   uint start = lo == 0u ? 0u : DEREF(INDEX(uint32_t, group_ends, lo - 1u));
+   uint end = DEREF(INDEX(uint32_t, group_ends, lo));
+   local_group = g - start;
+   group_count = end - start;
+   return lo;
+}
+#endif
+
+struct hk_agx3_refit_leaf_batch_args {
+   REF(hk_agx3_refit_leaf_args) tasks;
+   REF(uint32_t) group_ends;
+   uint32_t count;
+   uint32_t base_group;
 };
 
 
@@ -498,8 +623,31 @@ struct hk_agx3_leaf_job {
    uint32_t triangle_offsets[8];
 };
 
+/* M5 retained jobs keep 32-bit IR offsets. Version 1 reuses their high
+ * words as an array of leaf-job IDs in the order assigned by SAVE_PLAN.
+ * Each record still occupies 64 bytes and preserves its original job ID.
+ */
+struct hk_m5_retained_job {
+   uint32_t ir_offset;
+   uint32_t leaf_job;
+   uint64_t parent_word;
+   uint32_t root_slot;
+   uint32_t child_slot;
+   uint32_t child_count;
+   uint32_t node_kind;
+   uint32_t triangle_offsets[8];
+};
+
 #ifdef VULKAN
 TYPE(hk_agx3_leaf_job, 8);
+TYPE(hk_m5_retained_job, 8);
+
+REF(hk_m5_retained_job)
+m5_retained_job(uint64_t plan, uint node_bound, uint id)
+{
+   return INDEX(hk_m5_retained_job,
+                plan + uint64_t(HK_M5_PLAN_JOBS(node_bound)), id);
+}
 #endif
 
 struct hk_agx3_leaf_args {
@@ -569,6 +717,16 @@ struct hk_agx3_envelope_args {
    uint32_t refit;
 };
 
+#ifdef VULKAN
+TYPE(hk_agx3_envelope_args, 8);
+#endif
+
+struct hk_agx3_envelope_batch_args {
+   REF(hk_agx3_envelope_args) tasks;
+   uint32_t task_count;
+   uint32_t pad;
+};
+
 struct hk_m5_envelope_args {
    REF(hk_agx3_envelope_job) jobs;
    REF(uint32_t) status;
@@ -602,9 +760,17 @@ struct hk_agx3_plan_state {
    uint32_t error;
    /* Leaf-job child offsets and positions handed out by the refit save
     * phase (see hk_agx3_retained_job). */
+   /* M5 uses these words only in its retained copy of the state. They
+    * contain the exact leaf-job count and the worklist format version.
+    * Older M5 builds wrote zero to both words.
+    */
    uint32_t saved_offsets;
    uint32_t saved_positions;
 };
+
+#define HK_M5_PLAN_LEAF_INDEX_VERSION 1u
+#define HK_M5_DIRECT_REFIT_LEAF_INDEX_BIT (1u << 31)
+#define HK_M5_DIRECT_REFIT_GRID_STRIDE 4u
 
 #ifdef VULKAN
 TYPE(hk_agx3_plan_node, 4);
@@ -636,7 +802,10 @@ struct hk_agx3_plan_args {
    /* Nonzero to encode sibling triangle leaves that share an edge as one
     * native record (see hk_agx3_shared_edge); triangle geometry only. */
    uint32_t pairs;
-   uint32_t padding;
+   /* Nonzero when all triangle geometries in the build share the same
+    * VK_GEOMETRY_OPAQUE_BIT_KHR flag, letting count_leaves() skip per-triangle
+    * opacity reads. */
+   uint32_t homogeneous_opacity;
 };
 
 /* Bytes of an M5 native bounding-box record (record class 4 in root word0
@@ -647,6 +816,33 @@ struct hk_agx3_plan_args {
  * primitive data pointer at 40. struct hk_agx3_m5_aabb_record spells it out
  * for the host. */
 #define HK_AGX3_M5_AABB_RECORD_B 48u
+
+/* An M5 QTB always covers a quad of lanes. For a partial quad only its
+ * present children use the QTB, while the root records its actual capacity. */
+#define HK_AGX3_M5_QTB_BLOCK_COUNT(children) (((children) + 3u) >> 2)
+#define HK_AGX3_M5_QTB_BLOCK(child) ((child) >> 2)
+#define HK_AGX3_M5_QTB_LANE(child) ((child) & 3u)
+
+/* Finite extents have binary32 exponents in [0, 254]. QTB exponents range
+ * from 1 to 247, so the step and its reciprocal are both normal. */
+#define HK_AGX3_M5_QTB_EXPONENT(extent_exp) \
+   ((extent_exp) > 8u ? (extent_exp) - 7u : 1u)
+#define HK_AGX3_M5_QTB_INV_STEP_BITS(exponent) ((254u - (exponent)) << 23)
+
+/* Six 7-bit coordinates above the low 22 header and index bits. The
+ * high Y bound straddles the two dwords. */
+#define HK_AGX3_M5_ROOT_BOUNDS_LO(hi) (((hi)[1] << 29) | ((hi)[2] << 22))
+#define HK_AGX3_M5_ROOT_BOUNDS_HI(lo, hi) \
+   (((lo)[0] << 25) | ((lo)[1] << 18) | ((lo)[2] << 11) | \
+    ((hi)[0] << 4) | ((hi)[1] >> 3))
+
+/* QTB coordinates run from vertex 3 to vertex 0, Z/Y/X within each. */
+#define HK_AGX3_M5_QTB_WORD0(v3, v2) \
+   ((v3)[2] | ((v3)[1] << 8) | ((v3)[0] << 16) | ((v2)[2] << 24))
+#define HK_AGX3_M5_QTB_WORD1(v2, v1) \
+   ((v2)[1] | ((v2)[0] << 8) | ((v1)[2] << 16) | ((v1)[1] << 24))
+#define HK_AGX3_M5_QTB_WORD2(v1, v0) \
+   ((v1)[0] | ((v0)[2] << 8) | ((v0)[1] << 16) | ((v0)[0] << 24))
 
 #define HK_AGX3_PLAN_ENCODE_DISPATCH 32u /* bytes after hk_agx3_plan_state */
 /* Single-workgroup fused planner limits (bvh/agx3_plan.comp).

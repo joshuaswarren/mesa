@@ -599,8 +599,11 @@ process_cf_list(struct exec_list *list, nir_loop *innermost_loop)
       }
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |= process_cf_list(&loop->body,
-                                     nir_loop_has_back_edge(loop) ? loop : NULL);
+         nir_block *pre = nir_loop_predecessor_block(loop);
+         const bool can_hoist =
+            nir_loop_has_back_edge(loop) && !nir_block_ends_in_jump(pre) &&
+            !nir_block_is_unreachable(pre);
+         progress |= process_cf_list(&loop->body, can_hoist ? loop : NULL);
          break;
       }
       default:
@@ -617,7 +620,8 @@ agx_nir_opt_pack_byte_lut_select(nir_shader *shader)
    bool any = false;
 
    nir_foreach_function_impl(impl, shader) {
-      nir_metadata_require(impl, nir_metadata_dominance);
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance);
       bool progress = process_cf_list(&impl->body, NULL);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }

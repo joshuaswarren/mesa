@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static unsigned failures;
 
@@ -346,11 +347,377 @@ test_address_validation(void)
           "out-of-bounds src accepted");
 }
 
-int
-main(void)
+static void
+test_width_variants(void)
 {
+   for (unsigned variant = 1; variant <= 5; ++variant) {
+      const uint32_t block_B = 1u << (variant - 1);
+      EXPECT(hk_copy_image_width_variant(block_B, 32, 0, 48, 80) == variant,
+             "aligned %u-byte elements did not select variant %u", block_B,
+             variant);
+      if (block_B == 1)
+         continue;
+
+      EXPECT(hk_copy_image_width_variant(block_B, 33, 0, 48, 80) == 0,
+             "misaligned source accepted for %u-byte elements", block_B);
+      EXPECT(hk_copy_image_width_variant(block_B, 32, 0, 49, 80) == 0,
+             "misaligned destination accepted for %u-byte elements", block_B);
+      EXPECT(hk_copy_image_width_variant(block_B, 32, 81, 48, 0) == 0,
+             "misaligned source pitch accepted for %u-byte elements", block_B);
+      EXPECT(hk_copy_image_width_variant(block_B, 32, 0, 48, 81) == 0,
+             "misaligned destination pitch accepted for %u-byte elements",
+             block_B);
+   }
+
+   EXPECT(hk_copy_image_width_variant(12, 0, 0, 0, 0) == 0,
+          "12-byte elements must use the general kernel");
+   EXPECT(hk_copy_image_width_variant(32, 0, 0, 0, 0) == 0,
+          "32-byte elements must use the general kernel");
+}
+
+static void
+check_element_plan_overflow_and_align(void)
+{
+   /* 32-bit DIV_ROUND_UP(extent.width, block_w) must not wrap to 0 near
+    * UINT32_MAX for multi-texel blocks. */
+   const VkImageCopy2 huge_bc7 = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .srcOffset = {0, 0, 0},
+      .dstOffset = {0, 0, 0},
+      .extent = {UINT32_MAX - 2u, UINT32_MAX - 2u, 1},
+   };
+   struct hk_g17p_image_copy_element_plan plan;
+   EXPECT(hk_g17p_image_copy_element_plan(
+             VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK, &huge_bc7,
+             &plan) &&
+             plan.width_el == 0x40000000u && plan.height_el == 0x40000000u,
+          "BC7 near-UINT32_MAX extent wrapped: width_el=%u height_el=%u",
+          plan.width_el, plan.height_el);
+
+   const VkImageCopy2 max_bc7 = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .extent = {UINT32_MAX, 1, 1},
+   };
+   EXPECT(hk_g17p_image_copy_element_plan(
+             VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK, &max_bc7,
+             &plan) &&
+             plan.width_el == 0x40000000u && plan.height_el == 1u,
+          "BC7 UINT32_MAX width wrapped: width_el=%u height_el=%u",
+          plan.width_el, plan.height_el);
+
+   /* Non-block-aligned source/destination offsets must be rejected rather than
+    * silently truncated to a lower block index. */
+   VkImageCopy2 unaligned = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .srcOffset = {1, 0, 0},
+      .dstOffset = {0, 0, 0},
+      .extent = {4, 4, 1},
+   };
+   EXPECT(!hk_g17p_image_copy_element_plan(
+             VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK, &unaligned,
+             &plan),
+          "unaligned srcOffset.x accepted for BC7");
+
+   unaligned.srcOffset = (VkOffset3D){0, 2, 0};
+   EXPECT(!hk_g17p_image_copy_element_plan(
+             VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK, &unaligned,
+             &plan),
+          "unaligned srcOffset.y accepted for BC7");
+
+   unaligned.srcOffset = (VkOffset3D){0, 0, 0};
+   unaligned.dstOffset = (VkOffset3D){3, 0, 0};
+   EXPECT(!hk_g17p_image_copy_element_plan(
+             VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK, &unaligned,
+             &plan),
+          "unaligned dstOffset.x accepted for BC7");
+
+   unaligned.dstOffset = (VkOffset3D){0, 1, 0};
+   EXPECT(!hk_g17p_image_copy_element_plan(
+             VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_UNORM_BLOCK, &unaligned,
+             &plan),
+          "unaligned dstOffset.y accepted for BC7");
+}
+
+static void
+check_slice_tile_bytes_overflow_and_samples(void)
+{
+   /* tile_w * tile_h * raw_block_size_B = 0x40000001 * 0x40000000 * 16 =
+    * 0x10000000400000000 (overflows uint64_t and wraps to 0x400000000). */
+   const struct hk_g17p_linear_tiled_slice_copy overflow = {
+      .src_tiled = true,
+      .dst_tiled = true,
+      .src_type = VK_IMAGE_TYPE_2D,
+      .dst_type = VK_IMAGE_TYPE_2D,
+      .src_samples = VK_SAMPLE_COUNT_1_BIT,
+      .dst_samples = VK_SAMPLE_COUNT_1_BIT,
+      .src_w_el = 0x40000001u,
+      .src_h_el = 0x40000000u,
+      .dst_w_el = 0x40000001u,
+      .dst_h_el = 0x40000000u,
+      .src_tile_w_el = 0x40000001u,
+      .src_tile_h_el = 0x40000000u,
+      .dst_tile_w_el = 0x40000001u,
+      .dst_tile_h_el = 0x40000000u,
+      .src_tiles_per_row = 1,
+      .dst_tiles_per_row = 1,
+      .raw_block_size_B = 16,
+      .src_level = 0,
+      .src_levels = 1,
+      .dst_level = 0,
+      .dst_levels = 1,
+      .src_level_size_B = UINT64_MAX,
+      .dst_level_size_B = UINT64_MAX,
+      .max_groups_x = 0x7fffffffu,
+      .plan =
+         {
+            .block_size_B = 16,
+            .width_el = 0x40000001u,
+            .height_el = 0x40000000u,
+         },
+   };
+   EXPECT(hk_g17p_linear_tiled_slice_bytes(&overflow) == 0,
+          "64-bit tile_bytes multiplication overflow accepted");
+
+   /* Zero sample count must be rejected even when src and dst match. */
+   struct hk_g17p_linear_tiled_slice_copy zero_samples = {
+      .src_tiled = true,
+      .dst_tiled = true,
+      .src_type = VK_IMAGE_TYPE_2D,
+      .dst_type = VK_IMAGE_TYPE_2D,
+      .src_samples = (VkSampleCountFlagBits)0,
+      .dst_samples = (VkSampleCountFlagBits)0,
+      .src_w_el = 64,
+      .src_h_el = 64,
+      .dst_w_el = 64,
+      .dst_h_el = 64,
+      .src_tile_w_el = 64,
+      .src_tile_h_el = 64,
+      .dst_tile_w_el = 64,
+      .dst_tile_h_el = 64,
+      .src_tiles_per_row = 1,
+      .dst_tiles_per_row = 1,
+      .raw_block_size_B = 4,
+      .src_level = 0,
+      .src_levels = 1,
+      .dst_level = 0,
+      .dst_levels = 1,
+      .src_level_size_B = 64u * 64u * 4u,
+      .dst_level_size_B = 64u * 64u * 4u,
+      .max_groups_x = 0x7fffffffu,
+      .plan =
+         {
+            .block_size_B = 4,
+            .width_el = 64,
+            .height_el = 64,
+         },
+   };
+   EXPECT(hk_g17p_linear_tiled_slice_bytes(&zero_samples) == 0,
+          "zero sample count accepted");
+}
+
+static void
+check_slice_row_tiles_and_height_wrap(void)
+{
+   /* src_tiles_per_row = 4 cannot cover width_el = 512 with tile_w_el = 64
+    * (requires 8 tiles per row). */
+   const struct hk_g17p_linear_tiled_slice_copy short_row = {
+      .src_tiled = true,
+      .dst_tiled = true,
+      .src_type = VK_IMAGE_TYPE_2D,
+      .dst_type = VK_IMAGE_TYPE_2D,
+      .src_samples = VK_SAMPLE_COUNT_1_BIT,
+      .dst_samples = VK_SAMPLE_COUNT_1_BIT,
+      .src_w_el = 512,
+      .src_h_el = 64,
+      .dst_w_el = 512,
+      .dst_h_el = 64,
+      .src_tile_w_el = 64,
+      .src_tile_h_el = 64,
+      .dst_tile_w_el = 64,
+      .dst_tile_h_el = 64,
+      .src_tiles_per_row = 4,
+      .dst_tiles_per_row = 4,
+      .raw_block_size_B = 4,
+      .src_level = 0,
+      .src_levels = 1,
+      .dst_level = 0,
+      .dst_levels = 1,
+      .src_level_size_B = 512u * 64u * 4u,
+      .dst_level_size_B = 512u * 64u * 4u,
+      .max_groups_x = 0x7fffffffu,
+      .plan =
+         {
+            .block_size_B = 4,
+            .width_el = 512,
+            .height_el = 64,
+         },
+   };
+   EXPECT(hk_g17p_linear_tiled_slice_bytes(&short_row) == 0,
+          "under-sized src_tiles_per_row accepted");
+
+   /* 32-bit DIV_ROUND_UP(0xFFFFFFF0u, 32u) wraps to 0; 64-bit ceiling gives
+    * 0x8000000 tiles * 32 B = 0x100000000 B (0x10000000 uint4s). */
+   const struct hk_g17p_linear_tiled_slice_copy tall_wrap = {
+      .src_tiled = true,
+      .dst_tiled = true,
+      .src_type = VK_IMAGE_TYPE_2D,
+      .dst_type = VK_IMAGE_TYPE_2D,
+      .src_samples = VK_SAMPLE_COUNT_1_BIT,
+      .dst_samples = VK_SAMPLE_COUNT_1_BIT,
+      .src_w_el = 1,
+      .src_h_el = 0xFFFFFFF0u,
+      .dst_w_el = 1,
+      .dst_h_el = 0xFFFFFFF0u,
+      .src_tile_w_el = 1,
+      .src_tile_h_el = 32,
+      .dst_tile_w_el = 1,
+      .dst_tile_h_el = 32,
+      .src_tiles_per_row = 1,
+      .dst_tiles_per_row = 1,
+      .raw_block_size_B = 1,
+      .src_level = 0,
+      .src_levels = 1,
+      .dst_level = 0,
+      .dst_levels = 1,
+      .src_level_size_B = UINT64_MAX,
+      .dst_level_size_B = UINT64_MAX,
+      .max_groups_x = 0x7fffffffu,
+      .plan =
+         {
+            .block_size_B = 1,
+            .width_el = 1,
+            .height_el = 0xFFFFFFF0u,
+         },
+   };
+   const uint64_t got = hk_g17p_linear_tiled_slice_bytes(&tall_wrap);
+   EXPECT(got == UINT64_C(0x100000000),
+          "tall slice height DIV_ROUND_UP wrapped: got 0x%llx, want 0x100000000",
+          (unsigned long long)got);
+}
+
+static void
+check_slice_addrs_null_va(void)
+{
+   const uint64_t sz = 0x100000;
+   EXPECT(!hk_g17p_linear_tiled_slice_addrs_valid(
+             0, 0, sz, 0x100000, 0, sz, sz),
+          "zero dst GPU VA accepted");
+   EXPECT(!hk_g17p_linear_tiled_slice_addrs_valid(
+             0x100000, 0, sz, 0, 0, sz, sz),
+          "zero src GPU VA accepted");
+}
+
+static void
+check_metadata_grid_null_and_bits(void)
+{
+   EXPECT(hk_g17p_metadata_tile_index(NULL, 0, 0) == 0,
+          "NULL metadata grid must fail closed");
+
+   const struct hk_g17p_metadata_grid bad_bits = {
+      .width_tl = 1,
+      .height_tl = 1,
+      .interleave_bits = 32,
+      .major_is_x = false,
+   };
+   EXPECT(hk_g17p_metadata_tile_index(&bad_bits, 1, 1) == 0,
+          "out-of-range interleave_bits must fail closed");
+
+   const struct hk_g17p_metadata_grid bad_bits_17 = {
+      .width_tl = 1,
+      .height_tl = 1,
+      .interleave_bits = 17,
+      .major_is_x = true,
+   };
+   EXPECT(hk_g17p_metadata_tile_index(&bad_bits_17, 1, 1) == 0,
+          "interleave_bits > 16 must fail closed");
+}
+
+static void
+check_vec4_va_wrap_and_uncomp_stride(void)
+{
+   /* Top of 64-bit VA space: 16B single uvec4 fits, 2 rows (32B) wraps! */
+   EXPECT(hk_g17p_block_upload_use_vec4(UINT64_MAX - 15u, 16, 4, 1),
+          "exact top-of-VA single uvec4 rejected");
+   EXPECT(!hk_g17p_block_upload_use_vec4(UINT64_MAX - 15u, 16, 4, 2),
+          "64-bit VA wraparound accepted in block_upload_use_vec4");
+
+   /* Single-row uncompressed copy with buffer_row_length < width must fail
+    * instead of emitting buffer_row_stride_B < width_el * block_B. */
+   struct hk_g17p_buffer_to_image_copy single_row = {
+      .chip = AGX_CHIP_G17P,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .plane_format_renderable = true,
+      .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .image_type = VK_IMAGE_TYPE_2D,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .plane_count = 1,
+      .mip_levels = 1,
+      .array_layers = 1,
+      .image_extent = {16, 1, 1},
+      .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+      .mip_level = 0,
+      .base_array_layer = 0,
+      .layer_count = 1,
+      .image_offset = {0, 0, 0},
+      .copy_extent = {16, 1, 1},
+      .buffer_row_length = 4,
+      .buffer_image_height = 0,
+   };
+   struct hk_g17p_uncompressed_copy_plan uplan;
+   EXPECT(!hk_g17p_uncompressed_buffer_to_image_copy_plan(
+             &single_row, 0, 4096, &uplan),
+          "buffer_row_length < width accepted in uncompressed copy plan");
+
+   /* Single-slice uncompressed copy with buffer_image_height < height must
+    * fail instead of emitting buffer_slice_stride_B < height_el * row_B. */
+   struct hk_g17p_buffer_to_image_copy single_slice = single_row;
+   single_slice.image_extent = (VkExtent3D){16, 8, 1};
+   single_slice.copy_extent = (VkExtent3D){16, 8, 1};
+   single_slice.buffer_row_length = 0;
+   single_slice.buffer_image_height = 2;
+   EXPECT(!hk_g17p_uncompressed_buffer_to_image_copy_plan(
+             &single_slice, 0, 4096, &uplan),
+          "buffer_image_height < height accepted in uncompressed copy plan");
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc > 1) {
+      if (!strcmp(argv[1], "--check-element-plan-overflow-align")) {
+         check_element_plan_overflow_and_align();
+      } else if (!strcmp(argv[1], "--check-slice-tile-bytes-overflow")) {
+         check_slice_tile_bytes_overflow_and_samples();
+      } else if (!strcmp(argv[1], "--check-slice-row-tiles-height-wrap")) {
+         check_slice_row_tiles_and_height_wrap();
+      } else if (!strcmp(argv[1], "--check-slice-addrs-null-va")) {
+         check_slice_addrs_null_va();
+      } else if (!strcmp(argv[1], "--check-metadata-grid-null-bits")) {
+         check_metadata_grid_null_and_bits();
+      } else if (!strcmp(argv[1], "--check-vec4-va-wrap-uncomp-stride")) {
+         check_vec4_va_wrap_and_uncomp_stride();
+      } else {
+         fprintf(stderr, "unknown check: %s\n", argv[1]);
+         return 2;
+      }
+      return failures ? 1 : 0;
+   }
+
    test_cross_format_and_pot_morton();
    test_rejections();
    test_address_validation();
+   test_width_variants();
+   check_element_plan_overflow_and_align();
+   check_slice_tile_bytes_overflow_and_samples();
+   check_slice_row_tiles_and_height_wrap();
+   check_slice_addrs_null_va();
+   check_metadata_grid_null_and_bits();
+   check_vec4_va_wrap_and_uncomp_stride();
    return failures ? 1 : 0;
 }

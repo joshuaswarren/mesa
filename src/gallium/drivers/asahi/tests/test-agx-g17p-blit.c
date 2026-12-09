@@ -553,7 +553,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
    bool ok = true;
 
    const bool want_ix =
-      agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION);
+      agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_INTERCHANGE);
    bool ext_only = true;
    const bool ix_bgra = screen->is_dmabuf_modifier_supported(
       screen, DRM_FORMAT_MOD_APPLE_INTERCHANGE, PIPE_FORMAT_B8G8R8A8_UNORM,
@@ -3781,6 +3781,56 @@ main(void)
               "AGX3 render target compression does not follow the colour "
               "compression policy\n");
       status = 1;
+   }
+
+   /* Verify private Gen9 2D depth compression follows AGX_CAP_GEN9_2D_COMPRESSION
+    * across 1x/2x/4x 2D and 1x 2D-array Z32F/Z16 targets on native AGX3B. */
+   if (agx_chip_native_agx3(dev->chip)) {
+      const bool want_depth_comp =
+         agx_chip_has_cap(dev->chip, AGX_CAP_GEN9_2D_COMPRESSION);
+      const struct {
+         enum pipe_texture_target target;
+         enum pipe_format format;
+         unsigned samples;
+         unsigned layers;
+      } depth_cases[] = {
+         {PIPE_TEXTURE_2D, PIPE_FORMAT_Z32_FLOAT, 1, 1},
+         {PIPE_TEXTURE_2D, PIPE_FORMAT_Z32_FLOAT, 2, 1},
+         {PIPE_TEXTURE_2D, PIPE_FORMAT_Z32_FLOAT, 4, 1},
+         {PIPE_TEXTURE_2D_ARRAY, PIPE_FORMAT_Z32_FLOAT, 1, 2},
+         {PIPE_TEXTURE_2D, PIPE_FORMAT_Z16_UNORM, 1, 1},
+         {PIPE_TEXTURE_2D, PIPE_FORMAT_Z16_UNORM, 2, 1},
+         {PIPE_TEXTURE_2D, PIPE_FORMAT_Z16_UNORM, 4, 1},
+         {PIPE_TEXTURE_2D_ARRAY, PIPE_FORMAT_Z16_UNORM, 1, 2},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(depth_cases); ++i) {
+         struct pipe_resource dt = {
+            .target = depth_cases[i].target,
+            .format = depth_cases[i].format,
+            .width0 = 64,
+            .height0 = 64,
+            .depth0 = 1,
+            .array_size = depth_cases[i].layers,
+            .nr_samples = depth_cases[i].samples,
+            .nr_storage_samples = depth_cases[i].samples,
+            .bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW,
+         };
+         struct pipe_resource *dr = screen->resource_create(screen, &dt);
+         if (!dr) {
+            fprintf(stderr, "failed to allocate depth case %u on %s\n", i,
+                    agx_chip_name(dev->chip));
+            status = 1;
+            continue;
+         }
+         if (agx_resource(dr)->layout.compressed != want_depth_comp) {
+            fprintf(stderr,
+                    "depth case %u compressed=%d on %s (want %d)\n", i,
+                    agx_resource(dr)->layout.compressed,
+                    agx_chip_name(dev->chip), want_depth_comp);
+            status = 1;
+         }
+         pipe_resource_reference(&dr, NULL);
+      }
    }
 
    /* Verify DRM_FORMAT_MOD_APPLE_INTERCHANGE modifier queries, external_only

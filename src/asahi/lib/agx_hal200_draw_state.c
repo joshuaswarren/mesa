@@ -16,18 +16,29 @@ agx_hal200_draw_state_fragment_fields(
    enum agx_chip chip, const struct agx_hal200_draw_state *state,
    struct agx_ppp_hal200_fragment_fields *fields)
 {
-   *fields = (struct agx_ppp_hal200_fragment_fields){
-      /* The HAL200 fragment record puts the iteration count at bit 16. The
-       * packer merges the complete VIT address, including its high bits. */
+   if (fields)
+      memset(fields, 0, sizeof(*fields));
+
+   if (!agx_chip_native_agx3(chip) || !state || !fields ||
+       state->nr_bindings > 0x7fu)
+      return false;
+
+   struct agx_ppp_hal200_fragment_fields staged = {
+      /* The HAL200 fragment record puts the 7-bit iteration count at bit 16.
+       * The packer merges the complete VIT address, including its high bits. */
       .resource_counts = state->nr_bindings << 16,
       .varying_table = state->varying_table,
       .stage_program = state->fragment_program,
    };
 
-   return !state->fragment_ti_resources ||
-          agx_ppp_hal200_fragment_ti_resources(
-             chip, state->fragment_ti_spill_bytes,
-             state->fragment_ti_largest_ipr_bytes, fields);
+   if (state->fragment_ti_resources &&
+       !agx_ppp_hal200_fragment_ti_resources(
+          chip, state->fragment_ti_spill_bytes,
+          state->fragment_ti_largest_ipr_bytes, &staged))
+      return false;
+
+   *fields = staged;
+   return true;
 }
 
 bool
@@ -35,9 +46,13 @@ agx_hal200_draw_state_pack_viewports(enum agx_chip chip,
                                      const struct agx_hal200_draw_state *state,
                                      struct agx_hal200_draw_state_packed *out)
 {
-   const unsigned viewport_count = state->viewport_count;
+   if (out)
+      out->viewport_count = 0;
 
-   out->viewport_count = 0;
+   if (!state || !out)
+      return false;
+
+   const unsigned viewport_count = state->viewport_count;
    if (viewport_count == 0 ||
        viewport_count > AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS)
       return false;
@@ -74,22 +89,41 @@ agx_hal200_draw_state_pack_viewports(enum agx_chip chip,
       if (i == 0)
          out->raster_control = raster.fragment_control;
 
+      /* Region Clip encodes 32x32 tile coordinates in 9-bit fields: min in
+       * [0, 511] (pixels < 16384) and max minus(1) in [1, 512] (pixels <=
+       * 16384). Checking up front also avoids 32-bit wraparound in
+       * DIV_ROUND_UP near UINT32_MAX.
+       *
+       * An empty viewport/scissor intersection at the framebuffer edge
+       * (min_x == 16384 or min_y == 16384 with min >= max) can arise from
+       * Gallium viewport/scissor clamping alongside another valid viewport;
+       * preserve the draw by clamping the empty viewport's coarse region-clip
+       * min tile to 511 while keeping exact empty pixel scissor bounds. */
+      const bool empty = vp->min_x >= vp->max_x || vp->min_y >= vp->max_y;
+      if (vp->max_x > 16384u || vp->max_y > 16384u ||
+          (!empty && (vp->min_x >= 16384u || vp->min_y >= 16384u)) ||
+          (empty && (vp->min_x > 16384u || vp->min_y > 16384u)))
+         return false;
+
       uint8_t region_clip[AGX_REGION_CLIP_LENGTH];
       agx_pack(region_clip, REGION_CLIP, cfg) {
          cfg.enable = true;
-         cfg.min_x = vp->min_x / 32;
-         cfg.min_y = vp->min_y / 32;
-         cfg.max_x = DIV_ROUND_UP(MAX2(vp->max_x, 1), 32);
-         cfg.max_y = DIV_ROUND_UP(MAX2(vp->max_y, 1), 32);
+         cfg.min_x = MIN2(vp->min_x / 32u, 511u);
+         cfg.min_y = MIN2(vp->min_y / 32u, 511u);
+         cfg.max_x = DIV_ROUND_UP(MAX2(vp->max_x, 1u), 32u);
+         cfg.max_y = DIV_ROUND_UP(MAX2(vp->max_y, 1u), 32u);
       }
       memcpy(&viewport_fields.region_clip_raw[i], region_clip,
              sizeof(region_clip));
       viewport_fields.viewports[i] = vp->transform;
    }
 
+   if (!agx_ppp_viewport_payload_core_pack(chip, &viewport_fields,
+                                           &out->viewport))
+      return false;
+
    out->viewport_count = viewport_count;
-   return agx_ppp_viewport_payload_core_pack(chip, &viewport_fields,
-                                             &out->viewport);
+   return true;
 }
 
 bool
@@ -97,6 +131,9 @@ agx_hal200_draw_state_pack_bind_group(
    enum agx_chip chip, const struct agx_hal200_draw_state *state,
    struct agx_hal200_draw_state_packed *out)
 {
+   if (!state || !out)
+      return false;
+
    const unsigned viewport_count = state->viewport_count;
 
    /* The viewport count is the viewport record's alone. Word 2 of the
@@ -128,6 +165,11 @@ agx_hal200_draw_state_pack_bind_group(
              state->depth_compare, face[i], &face[i]) ||
           !agx_ppp_hal200_fragment_face_raster_pack(
              chip, state->line_width, state->polygon_mode, face[i], &face[i]))
+         return false;
+
+      if (faces[i]->enabled &&
+          (faces[i]->compare > 7u || faces[i]->fail > 7u ||
+           faces[i]->depth_fail > 7u || faces[i]->pass > 7u))
          return false;
 
       stencil[i] = agx_ppp_hal200_stencil_pack(
@@ -238,12 +280,14 @@ agx_hal200_draw_state_pack_bind_group(
    memset(out->bind_group, 0, sizeof(out->bind_group));
    memcpy(&out->bind_group[0x00], fs_record.bytes, fs_record.length);
    memcpy(&out->bind_group[0x1c], output_record.bytes, output_record.length);
-   memcpy(&out->bind_group[0x30], primary_record.bytes, primary_record.length);
+   memcpy(&out->bind_group[AGX_HAL200_PRIMARY_FACE_OFFSET],
+          primary_record.bytes, primary_record.length);
    memcpy(&out->bind_group[0x4c], secondary_record.bytes,
           secondary_record.length);
    memcpy(&out->bind_group[0x60], w_cull2_record.bytes, w_cull2_record.length);
    memcpy(&out->bind_group[AGX_HAL200_CULL_OFFSET], cull_record.bytes, cull_record.length);
 
+   memcpy(out->primary_face, primary_fields.words, sizeof(out->primary_face));
    out->cull = cull;
    out->varying_counts_32 = state->varying_counts_32;
    out->varying_counts_16 = state->varying_counts_16;

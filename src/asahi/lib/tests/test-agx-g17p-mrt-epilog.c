@@ -4,12 +4,15 @@
  */
 #include "agx_compile.h"
 #include "agx_debug.h"
+#include "agx3_compose/agx3_decode.h"
 #include "agx3_graphics_program.h"
 #include "agx3_pixel_core.h"
+#include "agx_bg_eot_key.h"
 #include "agx_linker.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "agx_tilebuffer.h"
+#include "asahi/isa/disasm.h"
 #include "nir_builder.h"
 #include "util/format/u_formats.h"
 #include "../../compiler/test/probes/g17p-sparse-mrt.h"
@@ -55,6 +58,60 @@ test_r11g11b10_mrt_layout(void)
    bad = tib;
    bad.logical_format[2] = PIPE_FORMAT_R11G11B10_FLOAT;
    return agx_g17p_classify_mrt(&bad) == AGX_G17P_MRT_NONE;
+}
+
+static bool
+test_bgrx8_mrt_eot_selectors(void)
+{
+   static const struct {
+      enum pipe_format format;
+      uint8_t selector;
+   } cases[] = {
+      /* Positive controls: sibling 8-bit BGRA/RGBX spellings. */
+      {PIPE_FORMAT_B8G8R8A8_SNORM, 0x75},
+      {PIPE_FORMAT_R8G8B8X8_SNORM, 0x75},
+      {PIPE_FORMAT_B8G8R8A8_UINT, 0x55},
+      {PIPE_FORMAT_R8G8B8X8_UINT, 0x55},
+      {PIPE_FORMAT_B8G8R8A8_SINT, 0x55},
+      {PIPE_FORMAT_R8G8B8X8_SINT, 0x55},
+      /* Regression cases: BGRX8 SNORM/UINT/SINT share the exact same
+       * R8G8B8A8 tile format and IMGWBLK selector as their siblings. */
+      {PIPE_FORMAT_B8G8R8X8_SNORM, 0x75},
+      {PIPE_FORMAT_B8G8R8X8_UINT, 0x55},
+      {PIPE_FORMAT_B8G8R8X8_SINT, 0x55},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const enum pipe_format fmt = cases[i].format;
+      const uint8_t expected = cases[i].selector;
+      if (agx_g17p_mrt_eot_selector(fmt) != expected ||
+          agx_mrt_eot_selector(AGX_CHIP_G17P, fmt) != expected ||
+          agx_mrt_eot_selector(AGX_CHIP_G17G, fmt) != expected) {
+         fprintf(stderr,
+                 "MRT EOT selector mismatch for format %u: got 0x%02x want 0x%02x\n",
+                 fmt, agx_g17p_mrt_eot_selector(fmt), expected);
+         return false;
+      }
+
+      enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         fmt,
+      };
+      struct agx_tilebuffer_layout tib =
+         agx_build_tilebuffer_layout(formats, 2, 1, false);
+      if (agx_g17p_classify_mrt(&tib) != AGX_G17P_MRT_MIXED ||
+          !agx_g17p_rt0_tile_layout_supported(&tib)) {
+         fprintf(stderr, "Mixed MRT rejected format %u\n", fmt);
+         return false;
+      }
+   }
+
+   /* Unsupported formats must still fail closed. */
+   if (agx_g17p_mrt_eot_selector(PIPE_FORMAT_NONE) != 0 ||
+       agx_g17p_mrt_eot_selector(PIPE_FORMAT_R32G32B32_FLOAT) != 0)
+      return false;
+
+   return true;
 }
 
 static bool
@@ -590,10 +647,310 @@ test_agx3_image_store_widening(void)
    return true;
 }
 
+static bool
+test_g18g_rgb565_msaa_epilogs(void)
+{
+   static const struct {
+      const char *name;
+      unsigned samples;
+      bool additive;
+      uint8_t colormask;
+      bool sample_shading;
+      bool expect_loads;
+   } cases[] = {
+      {"1x_blend", 1, true, 0x7, false, true},
+      {"2x_blend", 2, true, 0x7, false, true},
+      {"4x_blend", 4, true, 0x7, false, true},
+      {"2x_blend_partial_mask", 2, true, 0x3, false, true},
+      {"4x_blend_partial_mask", 4, true, 0x3, false, true},
+      {"2x_store", 2, false, 0x7, false, false},
+      {"4x_store", 4, false, 0x7, false, false},
+      {"2x_preserve_zero", 2, false, 0x0, false, true},
+      {"4x_preserve_zero", 4, false, 0x0, false, true},
+      {"2x_sample_shaded_blend", 2, true, 0x7, true, true},
+      {"4x_sample_shaded_blend", 4, true, 0x7, true, true},
+      {"2x_sample_shaded_store", 2, false, 0x7, true, false},
+      {"4x_sample_shaded_store", 4, false, 0x7, true, false},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct agx_fs_epilog_key key = {
+         .link.loc_written = 1,
+         .link.size_32 = 1,
+         .link.colour_comps = 0x4,
+         .link.sample_shading = cases[i].sample_shading,
+         .nr_samples = cases[i].samples,
+      };
+      agx_fs_epilog_apply_device_policy(AGX_CHIP_G18G, &key);
+      memset(key.remap, -1, sizeof(key.remap));
+      key.remap[0] = 0;
+      key.rt_formats[0] = PIPE_FORMAT_B5G6R5_UNORM;
+      key.blend.rt[0].colormask = cases[i].colormask;
+      key.blend.rt[0].mode = blend_mode(cases[i].additive);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "%s", cases[i].name);
+
+      if (cases[i].sample_shading) {
+         struct agx_fs_epilog_key pixel = key;
+         pixel.link.sample_shading = false;
+         pixel.defer_monolithic_msaa = true;
+         agx_nir_fs_epilog_ex(&b, &pixel, NULL);
+
+         struct agx_g17p_colour_layout layout;
+         agx_g17p_colour_layout_init(&layout, key.link.loc_written,
+                                     key.link.size_32, key.link.colour_comps,
+                                     key.link.packed_colour);
+         NIR_PASS(_, b.shader, agx_nir_lower_to_per_sample);
+         NIR_PASS(_, b.shader, agx_nir_unroll_g17p_samples_layout,
+                  key.nr_samples, &layout);
+         bool progress;
+         do {
+            progress = false;
+            NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+            NIR_PASS(progress, b.shader, nir_opt_algebraic);
+         } while (progress);
+         NIR_PASS(_, b.shader, agx_nir_hoist_g17p_zs_writes);
+      } else {
+         agx_nir_fs_epilog_ex(&b, &key, NULL);
+         if (cases[i].samples > 1) {
+            nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+            foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+               if (node->type == nir_cf_node_loop)
+                  nir_cf_node_as_loop(node)->control = nir_loop_control_unroll;
+            }
+            bool progress;
+            do {
+               progress = false;
+               NIR_PASS(progress, b.shader, nir_lower_vars_to_ssa);
+               NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+               NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+               NIR_PASS(progress, b.shader, nir_opt_loop_unroll);
+               NIR_PASS(progress, b.shader, nir_opt_dead_cf);
+               NIR_PASS(progress, b.shader, nir_opt_dce);
+            } while (progress);
+         }
+      }
+
+      NIR_PASS(_, b.shader, agx_nir_lower_g18_tile_samples, key.nr_samples);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key backend = {
+         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
+         .dev.emit_agx3d = true,
+         .dev.chip = AGX_CHIP_G18G,
+         .secondary = true,
+         .fs.nr_samples = cases[i].samples,
+      };
+      struct agx_shader_part part = {0};
+      bool compiled =
+         agx_compile_shader_nir(b.shader, &backend, &part) && part.binary;
+      ralloc_free(b.shader);
+      if (!compiled) {
+         fprintf(stderr, "G18G RGB565 epilog failed to compile (%s)\n",
+                 cases[i].name);
+         free(part.binary);
+         return false;
+      }
+
+      const uint8_t *code = (const uint8_t *)part.binary + part.info.main_offset;
+      const size_t size = part.info.main_size;
+      unsigned loads = 0, stores = 0, pixwaits = 0, pixrels = 0;
+      uint32_t wait_classes = 0, rel_classes = 0;
+      for (size_t off = 0; off < size;) {
+         signed n = agx3d_instr_length(code + off, size - off, NULL);
+         if (n <= 0 || off + (size_t)n > size) {
+            fprintf(stderr, "G18G RGB565 bad AGX3D length (%s off=%zu)\n",
+                    cases[i].name, off);
+            free(part.binary);
+            return false;
+         }
+         uint64_t fields[AGX3_MAX_FIELDS];
+         int32_t form = agx3_decode(&agx3d_table, code + off, (unsigned)n,
+                                    AGX3_MN_NONE, fields);
+         if (form < 0) {
+            fprintf(stderr, "G18G RGB565 AGX3D decode failed (%s off=%zu)\n",
+                    cases[i].name, off);
+            free(part.binary);
+            return false;
+         }
+         const enum agx3_mnemonic mn = agx3d_table.forms[form].mnemonic;
+         if (mn == AGX3_MN_lldcol) {
+            loads++;
+            const unsigned expected_mask = cases[i].samples > 1 ? 15u : 7u;
+            const unsigned expected_sample_kind = cases[i].samples > 1 ? 2u : 1u;
+            if (fields[10] != 1 || fields[26] != expected_mask ||
+                fields[51] != expected_sample_kind || fields[57] != 0 ||
+                fields[79] != 2 ||
+                (cases[i].samples > 1 && fields[74] != 2)) {
+               fprintf(stderr,
+                       "G18G RGB565 unexpected lldcol (%s w=%" PRIu64
+                       " mask=%" PRIu64 " sk=%" PRIu64 " off=%" PRIu64
+                       " f79=%" PRIu64 " f74=%" PRIu64 ")\n",
+                       cases[i].name, fields[10], fields[26], fields[51],
+                       fields[57], fields[79], fields[74]);
+               free(part.binary);
+               return false;
+            }
+         } else if (mn == AGX3_MN_lstcol) {
+            stores++;
+            const unsigned expected_sample_kind = cases[i].samples > 1 ? 2u : 1u;
+            if (fields[10] != 1 || fields[26] != 7 ||
+                fields[51] != expected_sample_kind || fields[57] != 0) {
+               fprintf(stderr,
+                       "G18G RGB565 unexpected lstcol (%s w=%" PRIu64
+                       " mask=%" PRIu64 " sk=%" PRIu64 " off=%" PRIu64 ")\n",
+                       cases[i].name, fields[10], fields[26], fields[51],
+                       fields[57]);
+               free(part.binary);
+               return false;
+            }
+         } else if (mn == AGX3_MN_pixwait) {
+            pixwaits++;
+            wait_classes |= (uint32_t)fields[14];
+         } else if (mn == AGX3_MN_pixrel) {
+            pixrels++;
+            rel_classes |= (uint32_t)fields[14];
+         }
+         off += (size_t)n;
+      }
+      free(part.binary);
+
+      const unsigned expected_loads =
+         cases[i].expect_loads ? cases[i].samples : 0;
+      const unsigned expected_stores =
+         (cases[i].expect_loads || cases[i].sample_shading)
+            ? cases[i].samples
+            : 1;
+      const bool classes_ok =
+         cases[i].samples == 1
+            ? (pixwaits >= 2 && (wait_classes & 12u) == 12u)
+            : (pixwaits >= 1 && pixrels >= 1 &&
+               (wait_classes & 12u) == 12u &&
+               (rel_classes & 0x20cu) == 0x20cu);
+      if (loads != expected_loads || stores != expected_stores ||
+          !classes_ok) {
+         fprintf(stderr,
+                 "G18G RGB565 unexpected counts (%s loads=%u/%u stores=%u/%u "
+                 "waits=%u(0x%x) rels=%u(0x%x))\n",
+                 cases[i].name, loads, expected_loads, stores, expected_stores,
+                 pixwaits, wait_classes, pixrels, rel_classes);
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+test_g18g_mrt_epilog_tile_budget(void)
+{
+   enum pipe_format formats[8];
+   for (unsigned rt = 0; rt < 8; ++rt)
+      formats[rt] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+
+   /* Gallium's single-sample G18G 8x RGBA32 MRT render-pass layout keeps all
+    * eight targets resident with a 128 B sample and 128 KiB tile budget. */
+   struct agx_tilebuffer_layout render = agx_build_tilebuffer_layout_with_limits(
+      formats, 8, 1, false, 128, 131072, 1024);
+   if (render.sample_size_B != 128 || render.max_bytes_per_tile != 131072 ||
+       render.max_samples_per_tile != 1024 || agx_tilebuffer_spills(&render)) {
+      fprintf(stderr,
+              "G18G 8x RGBA32 render layout unexpectedly spilled "
+              "(sample=%u max_bytes=%u spills=%u)\n",
+              render.sample_size_B, render.max_bytes_per_tile,
+              agx_tilebuffer_spills(&render));
+      return false;
+   }
+
+   /* Copying the render-pass budget into the epilog key before
+    * agx_fs_epilog_apply_device_policy() must preserve it so the epilog does
+    * not spill RT7 while the render pass keeps RT7 resident. */
+   struct agx_fs_epilog_key key = {
+      .nr_samples = 1,
+      .max_sample_size_B = render.max_sample_size_B,
+      .max_bytes_per_tile = render.max_bytes_per_tile,
+      .max_samples_per_tile = render.max_samples_per_tile,
+   };
+   memcpy(key.rt_formats, formats, sizeof(formats));
+   agx_fs_epilog_apply_device_policy(AGX_CHIP_G18G, &key);
+   if (key.max_bytes_per_tile != 131072 || key.max_samples_per_tile != 1024) {
+      fprintf(stderr,
+              "G18G epilog policy clobbered caller tile budget "
+              "(max_bytes=%u max_samples=%u)\n",
+              key.max_bytes_per_tile, key.max_samples_per_tile);
+      return false;
+   }
+
+   struct agx_tilebuffer_layout epilog = agx_fs_epilog_tilebuffer_layout(&key);
+   if (epilog.sample_size_B != render.sample_size_B ||
+       epilog.tile_size != render.tile_size ||
+       agx_tilebuffer_spills(&epilog)) {
+      fprintf(stderr,
+              "G18G 8x RGBA32 epilog layout diverged from render pass "
+              "(sample=%u/%u tile=%u/%u rt7_spilled=%u)\n",
+              epilog.sample_size_B, render.sample_size_B,
+              epilog.tile_size, render.tile_size,
+              epilog.spilled[7]);
+      return false;
+   }
+   for (unsigned rt = 0; rt < 8; ++rt) {
+      if (epilog.spilled[rt] != render.spilled[rt] ||
+          agx_tilebuffer_offset_B(&epilog, rt) !=
+             agx_tilebuffer_offset_B(&render, rt)) {
+         fprintf(stderr,
+                 "G18G 8x RGBA32 RT%u layout mismatch "
+                 "(spilled=%u/%u offset=%u/%u)\n",
+                 rt, epilog.spilled[rt], render.spilled[rt],
+                 agx_tilebuffer_offset_B(&epilog, rt),
+                 agx_tilebuffer_offset_B(&render, rt));
+         return false;
+      }
+   }
+
+   /* Callers that leave tile limits zeroed still receive the G18G defaults. */
+   const struct {
+      uint8_t samples;
+      uint32_t expected_bytes;
+      uint16_t expected_samples;
+   } defaults[] = {
+      {1, 32768, 1024},
+      {2, 98304, 2048},
+      {4, 98304, 2048},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(defaults); ++i) {
+      struct agx_fs_epilog_key def_key = {
+         .nr_samples = defaults[i].samples,
+      };
+      agx_fs_epilog_apply_device_policy(AGX_CHIP_G18G, &def_key);
+      if (def_key.max_bytes_per_tile != defaults[i].expected_bytes ||
+          def_key.max_samples_per_tile != defaults[i].expected_samples) {
+         fprintf(stderr,
+                 "G18G default epilog policy wrong for %ux "
+                 "(bytes=%u/%u samples=%u/%u)\n",
+                 defaults[i].samples, def_key.max_bytes_per_tile,
+                 defaults[i].expected_bytes, def_key.max_samples_per_tile,
+                 defaults[i].expected_samples);
+         return false;
+      }
+   }
+
+   return true;
+}
+
 int
 main(void)
 {
    if (!test_r11g11b10_mrt_layout())
+      return 1;
+
+   if (!test_bgrx8_mrt_eot_selectors())
+      return 1;
+
+   if (!test_g18g_rgb565_msaa_epilogs())
+      return 1;
+
+   if (!test_g18g_mrt_epilog_tile_budget())
       return 1;
 
    if (!test_agx3_spilled_mrt_16bit_epilog())

@@ -27,7 +27,7 @@ struct agx_pool {
    struct agx_bo *transient_bo;
 
    /* Within the topmost transient BO, how much has been used? */
-   unsigned transient_offset;
+   size_t transient_offset;
 
    /* BO flags to use in the pool */
    unsigned create_flags;

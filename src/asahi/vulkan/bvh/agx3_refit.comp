@@ -24,13 +24,71 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float32 : require
 #include "hk_build_interface.h"
 #include "agx3_node.h"
-#ifdef HK_AGX3_REFIT_TOP
+#if defined(HK_AGX3_REFIT_DIRECT_GRID)
+layout(local_size_x = HK_AGX3_REFIT_TOP_GROUP_SIZE) in;
+layout(push_constant) uniform CONSTS { hk_agx3_refit_direct_grid_args grid; };
+#elif defined(HK_AGX3_REFIT_TOP) && defined(HK_AGX3_REFIT_BATCHED)
+layout(local_size_x = HK_AGX3_REFIT_TOP_GROUP_SIZE) in;
+layout(push_constant) uniform CONSTS { hk_agx3_refit_top_batch_args batch; };
+hk_agx3_refit_top_args args;
+#elif defined(HK_AGX3_REFIT_TOP)
 layout(local_size_x = HK_AGX3_REFIT_TOP_GROUP_SIZE) in;
 layout(push_constant) uniform CONSTS { hk_agx3_refit_top_args args; };
+#elif defined(HK_AGX3_REFIT_SAVE_BATCHED)
+layout(local_size_x = HK_AGX3_REFIT_GROUP_SIZE) in;
+layout(push_constant) uniform CONSTS { hk_agx3_refit_save_batch_args batch; };
+hk_agx3_refit_args args;
+#elif defined(HK_AGX3_REFIT_PREPARE_BATCHED)
+layout(local_size_x = HK_AGX3_REFIT_GROUP_SIZE) in;
+layout(push_constant) uniform CONSTS { hk_agx3_refit_prepare_batch_args batch; };
+hk_agx3_refit_args args;
 #else
 layout(local_size_x = HK_AGX3_REFIT_GROUP_SIZE) in;
 layout(push_constant) uniform CONSTS { hk_agx3_refit_args args; };
 #endif
+
+#ifdef HK_AGX3_REFIT_DIRECT_GRID
+void
+main()
+{
+   uint tid = gl_LocalInvocationID.x;
+   for (uint i = tid; i < grid.count; i += HK_AGX3_REFIT_TOP_GROUP_SIZE) {
+      uint groups = 0u;
+      uint64_t meta =
+         DEREF(INDEX(hk_agx3_refit_direct_task, grid.tasks, i)).metadata;
+      if (meta != 0ul) {
+         libagx_gen1_as_metadata live =
+            DEREF(REF(libagx_gen1_as_metadata)(meta));
+         if (live.retained_bytes != 0ul) {
+            uint64_t retained = live.native_base + live.retained_offset;
+            hk_agx3_retained_state saved =
+               DEREF(REF(hk_agx3_retained_state)(retained));
+            uint jobs = saved.job_count;
+            uint leaves = saved.leaf_jobs;
+            if (leaves > jobs || leaves + saved.inner_jobs != jobs)
+               leaves = jobs;
+            groups = (leaves + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) /
+                     HK_AGX3_NODE_JOBS_PER_GROUP;
+         }
+      }
+      DEREF(INDEX(uint32_t, grid.group_ends, i)) = groups;
+   }
+   controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
+                  gl_StorageSemanticsBuffer,
+                  gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+                     gl_SemanticsMakeVisible);
+   if (tid == 0u) {
+      uint total = 0u;
+      for (uint i = 0u; i < grid.count; ++i) {
+         total += DEREF(INDEX(uint32_t, grid.group_ends, i));
+         DEREF(INDEX(uint32_t, grid.group_ends, i)) = total;
+      }
+      store32(grid.dispatch, total);
+      store32(grid.dispatch + 4ul, 1u);
+      store32(grid.dispatch + 8ul, 1u);
+   }
+}
+#else /* !HK_AGX3_REFIT_DIRECT_GRID */
 
 /* The retained level table: counts, then fill cursors. */
 uint64_t
@@ -222,7 +280,7 @@ list_levels(uint id)
 }
 
 void
-prepare(uint id)
+prepare(uint id, uint stride)
 {
    uint64_t source = args.retained;
    if (args.metadata != 0ul) {
@@ -231,7 +289,6 @@ prepare(uint id)
    }
    hk_agx3_retained_state saved = DEREF(REF(hk_agx3_retained_state)(source));
    uint jobs = saved.job_count;
-   uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
    if (args.copy != 0u) {
       /* An update into another structure keeps it updatable: copy the state,
        * the records and every child offset the leaf jobs may use. */
@@ -422,6 +479,38 @@ inner(uint id)
 void
 main()
 {
+#ifdef HK_AGX3_REFIT_SAVE_BATCHED
+   uint wg = gl_WorkGroupID.x;
+   uint lo = 0u;
+   uint hi = batch.task_count - 1u;
+   while (lo < hi) {
+      uint mid = (lo + hi) >> 1;
+      if (DEREF(INDEX(uint32_t, batch.group_ends, mid)) <= wg)
+         lo = mid + 1u;
+      else
+         hi = mid;
+   }
+   uint prev = lo > 0u ? DEREF(INDEX(uint32_t, batch.group_ends, lo - 1u)) : 0u;
+   uint id = (wg - prev) * HK_AGX3_REFIT_GROUP_SIZE + gl_LocalInvocationID.x;
+   args = DEREF(INDEX(hk_agx3_refit_args, batch.tasks, lo));
+   const uint phase = batch.phase;
+   if (phase == HK_AGX3_REFIT_SAVE)
+      save(id);
+   else if (phase == HK_AGX3_REFIT_COUNT_LEVELS)
+      count_levels(id);
+   else if (phase == HK_AGX3_REFIT_LIST_LEVELS)
+      list_levels(id);
+   else
+      number(id);
+#elif defined(HK_AGX3_REFIT_PREPARE_BATCHED)
+   uint wg, wg_count;
+   uint task = hk_agx3_batch_find_task(batch.group_ends, batch.count,
+                                       batch.base_group + gl_WorkGroupID.x,
+                                       wg, wg_count);
+   args = DEREF(INDEX(hk_agx3_refit_args, batch.tasks, task));
+   prepare(wg * gl_WorkGroupSize.x + gl_LocalInvocationID.x,
+           wg_count * gl_WorkGroupSize.x);
+#else
    uint id = gl_GlobalInvocationID.x;
    /* Built once per update phase that runs per level or per job
     * (HK_AGX3_REFIT_ONLY_PHASE), so those carry only their own registers,
@@ -434,7 +523,7 @@ main()
    if (phase == HK_AGX3_REFIT_SAVE)
       save(id);
    else if (phase == HK_AGX3_REFIT_PREPARE)
-      prepare(id);
+      prepare(id, gl_NumWorkGroups.x * gl_WorkGroupSize.x);
    else if (phase == HK_AGX3_REFIT_PROPAGATE)
       propagate(id);
    else if (phase == HK_AGX3_REFIT_COUNT_LEVELS)
@@ -445,6 +534,7 @@ main()
       number(id);
    else
       inner(id);
+#endif
 }
 #else /* HK_AGX3_REFIT_TOP */
 
@@ -737,6 +827,9 @@ propagate_top(uint tid, uint64_t records, uint jobs, uint leaves)
 void
 main()
 {
+#ifdef HK_AGX3_REFIT_BATCHED
+   args = DEREF(INDEX(hk_agx3_refit_top_args, batch.tasks, gl_WorkGroupID.x));
+#endif
    uint tid = gl_LocalInvocationID.x;
    uint local_slot = tid / 8u;
    uint lane = tid % 8u;
@@ -849,3 +942,4 @@ main()
       finish_refit_envelope(saved, jobs);
 }
 #endif /* HK_AGX3_REFIT_TOP */
+#endif /* !HK_AGX3_REFIT_DIRECT_GRID */

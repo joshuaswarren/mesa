@@ -35,24 +35,6 @@ bool hk_agx3_g17p_constant_program_from_binary(
    uint64_t allocation_va, size_t allocation_size,
    struct agx_ioto_constant_program *output);
 
-struct hk_agx3_ioto_program_desc {
-   uint64_t program_va;
-   const void *body;
-   size_t body_size;
-   struct agx_ioto_state_tail tail;
-   uint16_t profile_payload0;
-   uint16_t profile_payload1;
-};
-
-bool hk_agx3_ioto_program_generate(
-   enum agx_chip chip, const struct hk_agx3_ioto_program_desc *desc,
-   void *output, size_t capacity, size_t *written);
-
-bool hk_agx3_ioto_program_generate_no_pixrel(
-   enum agx_chip chip, const struct hk_agx3_ioto_program_desc *desc,
-   const struct agx_ioto_preshader_desc *preshader, void *output,
-   size_t capacity, size_t *written);
-
 struct hk_agx3_g17p_graphics_program_desc {
    uint64_t program_va;
    uint64_t shader_va;
@@ -73,6 +55,7 @@ struct hk_agx3_g17p_graphics_program_desc {
    const struct agx3_cprog_inputs *cprog_inputs;
    /* agx3_g17p_graphics_program_desc::usc_clusters */
    unsigned usc_clusters;
+   uint32_t threadgroup_memory_size_B;
 };
 
 #define HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE 12288u
@@ -101,10 +84,6 @@ struct hk_agx3_g17p_graphics_program_desc {
  * Gallium needs a larger budget in the shared program composer. */
 #define HK_AGX3_G17P_GRAPHICS_MAX_RANGES 19u
 
-bool hk_agx3_g17p_graphics_program_bound(
-   enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
-   size_t range_count, size_t *size);
-
 struct hk_agx3_g17p_graphics_program {
    uint8_t bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
    uint16_t length;
@@ -121,13 +100,6 @@ bool hk_agx3_g17p_graphics_program_template_generate(
    enum agx_chip chip,
    const struct hk_agx3_g17p_graphics_program_desc *desc,
    struct agx3_g17p_graphics_program_template *program);
-
-bool hk_agx3_g17p_graphics_program_template_relocate(
-   enum agx_chip chip,
-   const struct hk_agx3_g17p_graphics_program_desc *template_desc,
-   const struct hk_agx3_g17p_graphics_program_desc *target_desc,
-   const struct agx3_g17p_graphics_program_template *program,
-   void *output, size_t capacity, uint16_t *written);
 
 bool hk_agx3_vertex_inline_imm_program_generate(
    enum agx_chip chip,
@@ -197,12 +169,15 @@ hk_agx3_g17p_graphics_live_set_count(const uint64_t *halfs, unsigned words,
                                      bool valid, unsigned root_uniform,
                                      uint8_t set_count)
 {
-   const unsigned first = root_uniform + 4;
-   const unsigned end = first + 4u * set_count;
-   if (!valid || !set_count || end > 64u * words)
+   if (!valid || !set_count || !halfs)
       return set_count;
-   for (unsigned h = first; h < end; ++h) {
-      if (halfs[h / 64] & (UINT64_C(1) << (h % 64)))
+   const uint64_t total_bits = (uint64_t)words * 64u;
+   const uint64_t first = (uint64_t)root_uniform + 4u;
+   const uint64_t end = first + 4u * (uint64_t)set_count;
+   if (end > total_bits)
+      return set_count;
+   for (uint64_t h = first; h < end; ++h) {
+      if (halfs[h / 64u] & (UINT64_C(1) << (h % 64u)))
          return set_count;
    }
    return 0;
@@ -327,47 +302,6 @@ bool hk_agx3_g17p_precompiled_data_layout(size_t data_size_B,
                                           uint32_t *upload_size_B,
                                           uint16_t *uniform_size_halfs);
 
-struct hk_agx3_g17p_compute_program_desc {
-   uint64_t program_va;
-   uint64_t shader_va;
-   const struct agx3_ioto_uniform_range *uniform_ranges;
-   size_t uniform_range_count;
-   uint32_t shader_binary_size;
-   uint32_t scratch_size;
-   uint16_t nr_gprs;
-   bool compiler_d_valid;
-   uint32_t compiler_d;
-   uint32_t threadgroup_memory_size_B;
-   struct agx3_cdm_direct_template_sources launch_sources;
-
-   /* Which program kind the LoadShader record announces.  Zero, the default,
-    * is the direct-dispatch kind used by every direct launch.  A native
-    * indirect pair announces two different kinds -- see
-    * AGX3_G17P_INDIRECT_MAIN_LDSHDR_F1 and AGX3_G17P_GRID_HELPER_LDSHDR_F1 --
-    * so both records of that pair must set this explicitly.  Only the three
-    * witnessed values are accepted; anything else fails the compose. */
-   enum agx_ioto_g17p_compute_ldshdr_f1 ldshdr_f1;
-
-   /* Optional native constant program and its TPS inputs. */
-   struct agx_ioto_constant_program constant_program;
-   const struct agx3_cprog_inputs *cprog_inputs;
-};
-
-struct hk_agx3_g17p_compute_program {
-   uint8_t bytes[HK_AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE];
-   uint16_t length;
-   struct agx3_compute_program launch;
-};
-
-bool hk_agx3_g17p_compute_program_generate(
-   enum agx_chip chip, const struct hk_agx3_g17p_compute_program_desc *desc,
-   struct hk_agx3_g17p_compute_program *program);
-
-bool hk_agx3_g17p_native_compute_dispatch_append(
-   const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid, bool g15_hal200_launch,
-   struct agx3_compute_dispatch_sink *sink);
-
 bool hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
@@ -379,29 +313,6 @@ bool hk_agx3_g17p_native_indirect_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_g17p_native_indirect_dispatch *dispatch,
    bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink);
-
-bool hk_agx3_g17s_minimal_compute_program_prepare(
-   enum agx_chip chip,
-   const struct agx3_g17s_minimal_compute_program_desc *desc, void *output,
-   size_t capacity, size_t *written, struct agx3_compute_program *program);
-
-bool hk_agx3_g17s_minimal_compute_program_upload_prepare(
-   enum agx_chip chip,
-   const struct agx3_g17s_minimal_compute_program_desc *desc,
-   const struct agx3_compute_program_upload *upload, size_t *written,
-   struct agx3_compute_program *program);
-
-bool hk_agx3_g17s_minimal_compute_program_live_upload_prepare(
-   enum agx_chip chip,
-   const struct agx3_g17s_minimal_compute_program_desc *desc,
-   const struct agx_ioto_g17s_minimal_compute_resources *resources,
-   const struct agx3_compute_program_upload *upload, size_t *written,
-   struct agx3_compute_program *program);
-
-bool hk_agx3_g17s_minimal_compute_dispatch_append(
-   const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid,
-   struct agx3_compute_dispatch_sink *sink);
 
 #ifdef __cplusplus
 }

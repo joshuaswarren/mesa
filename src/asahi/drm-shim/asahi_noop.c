@@ -230,6 +230,7 @@ static const struct drm_asahi_params_global params_g17p = {
                   DRM_ASAHI_FEATURE_VM_STATUS_MIRROR |                        \
                   DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |                    \
                   DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |                       \
+                  DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |               \
                   DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD |                        \
                   DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS,                       \
       .gpu_generation = 16, .gpu_variant = (variant), .gpu_revision = 0x11,   \
@@ -439,6 +440,7 @@ static const struct drm_asahi_params_global params_g17s_kernel = {
    .features = DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
                DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
                DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
+               DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
                DRM_ASAHI_FEATURE_FEW_PRIMITIVES |
                DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
                DRM_ASAHI_FEATURE_RENDER_RESOURCES |
@@ -937,6 +939,8 @@ merge_stream_stats(const struct asahi_g17p_stream_stats *stats)
    stream_totals.incremental_fs_ppp_updates += stats->incremental_fs_ppp_updates;
    stream_totals.incremental_cull_ppp_updates +=
       stats->incremental_cull_ppp_updates;
+   stream_totals.incremental_viewport_ppp_updates +=
+      stats->incremental_viewport_ppp_updates;
    stream_totals.no_varying_fs |= stats->no_varying_fs;
 }
 
@@ -947,10 +951,11 @@ check_bind_tail_counts(void)
    if (!spec || !spec[0])
       return;
 
-   unsigned exp_full = 0, exp_elided = 0, exp_fs_ppp = 0, exp_cull_ppp = 0;
-   const int parsed = sscanf(spec, "%u,%u,%u,%u", &exp_full, &exp_elided,
-                             &exp_fs_ppp, &exp_cull_ppp);
-   if (parsed != 3 && parsed != 4) {
+   unsigned exp_full = 0, exp_elided = 0, exp_fs_ppp = 0, exp_cull_ppp = 0,
+            exp_vp_ppp = 0;
+   const int parsed = sscanf(spec, "%u,%u,%u,%u,%u", &exp_full, &exp_elided,
+                             &exp_fs_ppp, &exp_cull_ppp, &exp_vp_ppp);
+   if (parsed < 3 || parsed > 5) {
       fprintf(stderr, "shim: invalid ASAHI_SHIM_G17P_EXPECT_BIND_TAIL_COUNTS=%s\n",
               spec);
       _Exit(EXIT_FAILURE);
@@ -960,9 +965,20 @@ check_bind_tail_counts(void)
       stream_totals.state_updates - stream_totals.elided_bind_tails;
    if (full != exp_full || stream_totals.elided_bind_tails != exp_elided ||
        stream_totals.incremental_fs_ppp_updates != exp_fs_ppp ||
-       (parsed == 4 &&
-        stream_totals.incremental_cull_ppp_updates != exp_cull_ppp)) {
-      if (parsed == 4) {
+       (parsed >= 4 &&
+        stream_totals.incremental_cull_ppp_updates != exp_cull_ppp) ||
+       (parsed == 5 &&
+        stream_totals.incremental_viewport_ppp_updates != exp_vp_ppp)) {
+      if (parsed == 5) {
+         fprintf(stderr,
+                 "shim: G17P bind-tail counts mismatch: got full=%u elided=%u "
+                 "fs_ppp=%u cull_ppp=%u vp_ppp=%u, expected %u,%u,%u,%u,%u\n",
+                 full, stream_totals.elided_bind_tails,
+                 stream_totals.incremental_fs_ppp_updates,
+                 stream_totals.incremental_cull_ppp_updates,
+                 stream_totals.incremental_viewport_ppp_updates, exp_full,
+                 exp_elided, exp_fs_ppp, exp_cull_ppp, exp_vp_ppp);
+      } else if (parsed == 4) {
          fprintf(stderr,
                  "shim: G17P bind-tail counts mismatch: got full=%u elided=%u "
                  "fs_ppp=%u cull_ppp=%u, expected %u,%u,%u,%u\n",
@@ -983,10 +999,11 @@ check_bind_tail_counts(void)
 
    fprintf(stderr,
            "shim: G17P bind-tail counts matched: full=%u elided=%u fs_ppp=%u "
-           "cull_ppp=%u\n",
+           "cull_ppp=%u vp_ppp=%u\n",
            full, stream_totals.elided_bind_tails,
            stream_totals.incremental_fs_ppp_updates,
-           stream_totals.incremental_cull_ppp_updates);
+           stream_totals.incremental_cull_ppp_updates,
+           stream_totals.incremental_viewport_ppp_updates);
 }
 
 static void __attribute__((destructor))
@@ -1255,7 +1272,8 @@ dump_submit_file(void)
    /* Order-independent over the selected variables. */
    uint64_t env_sum = 0;
    for (char **e = environ; e && *e; ++e) {
-      if (strncmp(*e, "ASAHI_", 6) && strncmp(*e, "HK_", 3) &&
+      if (strncmp(*e, "AURORA_", 7) && strncmp(*e, "BRL_", 4) &&
+          strncmp(*e, "ASAHI_", 6) && strncmp(*e, "HK_", 3) &&
           strncmp(*e, "AGX_", 4) && strncmp(*e, "MESA_", 5) &&
           strncmp(*e, "BENCH_", 6))
          continue;
@@ -1593,6 +1611,8 @@ shim_features(void)
    const char *per_command = getenv("ASAHI_SHIM_PER_COMMAND_INPUT_SYNCS");
    if (per_command && !strcmp(per_command, "1"))
       features |= DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS;
+   if (shim_env_on("ASAHI_SHIM_COMPUTE_ONLY"))
+      features |= DRM_ASAHI_FEATURE_COMPUTE_ONLY;
    if (shim_env_on("ASAHI_SHIM_VM_STATUS"))
       features |= DRM_ASAHI_FEATURE_VM_STATUS;
    if (shim_env_on("ASAHI_SHIM_VM_STATUS_MIRROR"))
@@ -1620,6 +1640,9 @@ shim_features(void)
        * scratch paths; the shim executes nothing either way. */
       if (shim_env_on("ASAHI_SHIM_G18_GRAPHICS_SCRATCH"))
          features |= DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
+      /* Replays a kernel that accepts DRM_ASAHI_COMPUTE_G18_RESOURCES. */
+      if (shim_env_on("ASAHI_SHIM_G18_COMPUTE_RESOURCES"))
+         features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
       /* Replays a kernel that admits the native 40/56/72-byte 32x32 tiles. */
       if (shim_env_on("ASAHI_SHIM_G18_NATIVE_TILE_SAMPLES"))
          features |= DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES;
@@ -1974,6 +1997,20 @@ asahi_log_submit(const struct drm_asahi_submit *submit)
                     render.ts_frag.end.handle, render.ts_frag.end.offset);
          offset += sizeof(header) + header.size;
          continue;
+      } else if (header.cmd_type == DRM_ASAHI_SET_COMPUTE_ATTACHMENTS &&
+                 header.size % sizeof(struct drm_asahi_attachment) == 0) {
+         fprintf(log, "\n");
+         const unsigned count = header.size / sizeof(struct drm_asahi_attachment);
+         for (unsigned i = 0; i < count; ++i) {
+            struct drm_asahi_attachment att;
+            memcpy(&att, cmdbuf + offset + sizeof(header) + i * sizeof(att),
+                   sizeof(att));
+            fprintf(log, "    attachment %u ptr=0x%llx size=0x%llx\n", i,
+                    (unsigned long long)att.pointer,
+                    (unsigned long long)att.size);
+         }
+         offset += sizeof(header) + header.size;
+         continue;
       }
       fprintf(log, "\n");
 
@@ -2185,6 +2222,27 @@ asahi_ioctl_submit_unlocked(int fd, unsigned long request, void *arg)
    submit_calls++;
    asahi_log_submit(submit);
    dump_submit(fd, submit, submit_calls);
+
+   if (shim_features() & DRM_ASAHI_FEATURE_COMPUTE_ONLY) {
+      const uint8_t *scan = (const void *)(uintptr_t)submit->cmdbuf;
+      size_t at = 0;
+
+      while (at + sizeof(struct drm_asahi_cmd_header) <= submit->cmdbuf_size) {
+         const struct drm_asahi_cmd_header *header = (const void *)(scan + at);
+         const size_t command_size = sizeof(*header) + header->size;
+
+         if (command_size > submit->cmdbuf_size - at)
+            break;
+
+         if (header->cmd_type == DRM_ASAHI_CMD_RENDER) {
+            fprintf(stderr, "shim: compute-only profile rejects render submit %u\n",
+                    submit_calls);
+            errno = EOPNOTSUPP;
+            return -1;
+         }
+         at += command_size;
+      }
+   }
 
    if (shim_g15_kernel())
       return g15s_submit_gate(fd, submit);

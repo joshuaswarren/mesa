@@ -236,8 +236,13 @@ print_gpu(const struct instance_info *info, unsigned index, VkPhysicalDevice dev
    VkPhysicalDeviceProperties2 properties = (VkPhysicalDeviceProperties2){
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
    };
-   if (info->has_vulkan11 && info->has_pci_bus)
-      properties.pNext = &ext_pci_properties;
+   bool dev_has_pci_bus = false;
+   bool dev_has_drm_props = false;
+   if (info->has_vulkan11) {
+      device_select_query_device_extensions(info, device, &dev_has_pci_bus, &dev_has_drm_props);
+      if (dev_has_pci_bus)
+         properties.pNext = &ext_pci_properties;
+   }
    device_select_get_properties(info, device, &properties);
 
    switch (properties.properties.deviceType) {
@@ -260,7 +265,7 @@ print_gpu(const struct instance_info *info, unsigned index, VkPhysicalDevice dev
    }
    fprintf(stderr, "  GPU %d: %x:%x \"%s\" %s", index, properties.properties.vendorID,
            properties.properties.deviceID, properties.properties.deviceName, type);
-   if (info->has_vulkan11 && info->has_pci_bus)
+   if (info->has_vulkan11 && dev_has_pci_bus)
       fprintf(stderr, " %04x:%02x:%02x.%x", ext_pci_properties.pciDomain, ext_pci_properties.pciBus,
               ext_pci_properties.pciDevice, ext_pci_properties.pciFunction);
    fprintf(stderr, "\n");
@@ -295,20 +300,14 @@ device_select_EnumeratePhysicalDevices(VkInstance instance, uint32_t *pPhysicalD
    if (result != VK_SUCCESS)
       goto out;
 
+   info->has_pci_bus = false;
    for (unsigned i = 0; i < physical_device_count; i++) {
-      uint32_t count;
-      info->EnumerateDeviceExtensionProperties(physical_devices[i], NULL, &count, NULL);
-      if (count > 0) {
-         VkExtensionProperties *extensions = calloc(count, sizeof(VkExtensionProperties));
-         if (info->EnumerateDeviceExtensionProperties(physical_devices[i], NULL, &count,
-                                                      extensions) == VK_SUCCESS) {
-            for (unsigned j = 0; j < count; j++) {
-               if (!strcmp(extensions[j].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME))
-                  info->has_pci_bus = true;
-            }
-         }
-         free(extensions);
-      }
+      bool dev_has_pci_bus = false;
+      bool dev_has_drm_props = false;
+      device_select_query_device_extensions(info, physical_devices[i], &dev_has_pci_bus,
+                                            &dev_has_drm_props);
+      if (dev_has_pci_bus)
+         info->has_pci_bus = true;
    }
    if (info->debug || (info->selection && strcmp(info->selection, "list") == 0)) {
       fprintf(stderr, "selectable devices:\n");

@@ -1603,9 +1603,11 @@ static void test_half_uv(void)
                    muls[i].cache,muls[i].wait,out,&size));
       exact(out,size,muls[i].hex);
    }
+   assert(agx3_alu_mov16(AGX_ISA_ENCODING_AGX3B,2,0x1800,0x15,out,&size));
+   assert(size == 8);
    assert(!agx3_alu_mov16(AGX_ISA_ENCODING_AGX3B,256,0x1800,0,out,&size));
    assert(!agx3_alu_mov16(AGX_ISA_ENCODING_AGX3B,2,0x10000,0,out,&size));
-   assert(!agx3_alu_mov16(AGX_ISA_ENCODING_AGX3B,2,0x1800,1,out,&size));
+   assert(!agx3_alu_mov16(AGX_ISA_ENCODING_AGX3B,2,0x1800,0x40,out,&size));
 
    /* G17G half forms, Apple applegpu_g17g (gpu/m5-shift-add16-reference.metal
     * and the depth/stencil writers of gpu/m5-fragment-zs-constant-
@@ -1980,7 +1982,7 @@ test_float_compare_zero(void)
       if(bad==2)src[2]=256;
       if(bad==3)half=false;
       if(bad==4)hints[0]=3;
-      if(bad==5)wait=1;
+      if(bad==5)wait=0x40;
       if(bad==6)cond=7;
       if(bad==7)dest=256;
       assert(!agx3_alu_fcmp_select_zero(AGX_ISA_ENCODING_AGX3B,dest,src,half,
@@ -3191,6 +3193,64 @@ static void test_native_narrow_multiply(void)
    puts("M5 narrow multiply: four native half4 vectors and bounds PASS");
 }
 
+static void test_native_bf16_narrow(void)
+{
+   uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+   const uint16_t src2[] = {0, 2};
+   const uint16_t src3[] = {0, 2, 4};
+   const uint16_t hi2[] = {254, 252};
+   const uint16_t hi3[] = {254, 252, 250};
+   const enum agx3_alu_hint hints2[] = {
+      AGX3_ALU_HINT_CACHE, AGX3_ALU_HINT_DISCARD,
+   };
+   const enum agx3_alu_hint hints3[] = {
+      AGX3_ALU_HINT_CACHE, AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_NONE,
+   };
+
+   for (unsigned e = 0; e < 2; e++) {
+      enum agx_isa_encoding enc =
+         e ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
+      uint16_t max_wait = e ? 0xffu : 0x3fu;
+
+      assert(agx3_alu_f2bf(enc, 0, 0, AGX3_ALU_HINT_NONE, false, 0, bytes, &len));
+      exact(bytes, len, "0101148101024000");
+      assert(agx3_alu_f2bf(enc, 1, 2, AGX3_ALU_HINT_CACHE, true, 0, bytes, &len));
+      exact(bytes, len, "0183348105024000");
+      assert(agx3_alu_f2bf(enc, 255, 254, AGX3_ALU_HINT_DISCARD, true, max_wait,
+                           bytes, &len));
+      assert(len == (e ? 12 : 8));
+
+      assert(agx3_alu_fadd_bf16(enc, 0, src2, hints2, true, 0, bytes, &len));
+      exact(bytes, len, "0181340301004000");
+      assert(agx3_alu_fadd_bf16(enc, 255, hi2, hints2, true, max_wait, bytes,
+                                &len));
+      assert(len == (e ? 12 : 8));
+
+      assert(agx3_alu_fmul_bf16(enc, 0, src2, hints2, true, 0, bytes, &len));
+      exact(bytes, len, "0181350301004000");
+      assert(agx3_alu_fmul_bf16(enc, 255, hi2, hints2, true, max_wait, bytes,
+                                &len));
+      assert(len == (e ? 14 : 8));
+
+      assert(agx3_alu_ffma_bf16(enc, 0, src3, hints3, true, 0, bytes, &len));
+      exact(bytes, len, "01813603020402004000");
+      assert(agx3_alu_ffma_bf16(enc, 255, hi3, hints3, true, max_wait, bytes,
+                                &len));
+      assert(len == (e ? 16 : 10));
+
+      /* Reject odd 32-bit source, out-of-range reg, and out-of-range waits. */
+      assert(!agx3_alu_f2bf(enc, 0, 1, AGX3_ALU_HINT_NONE, false, 0, bytes, &len));
+      assert(!agx3_alu_f2bf(enc, 256, 0, AGX3_ALU_HINT_NONE, false, 0, bytes, &len));
+      assert(!agx3_alu_f2bf(enc, 0, 0, AGX3_ALU_HINT_NONE, false, max_wait + 1,
+                            bytes, &len));
+      assert(!agx3_alu_ffma_bf16(enc, 0, (const uint16_t[]){0, 2, 3}, hints3,
+                                 false, 0, bytes, &len));
+   }
+   assert(!agx3_alu_f2bf(AGX_ISA_ENCODING_AGX2, 0, 0, AGX3_ALU_HINT_NONE, false,
+                         0, bytes, &len));
+   puts("Native bf16 narrowing and fused FADD/FMUL/FFMA: PASS");
+}
+
 static void test_native_half_multiply(void)
 {
    for (unsigned live=0;live<2;live++) {
@@ -3801,9 +3861,18 @@ static void test_native_minifloat_mixed_select(void)
             immediate_half, half_hints, condition, true, false, 0, bytes,
             &len));
       }
-      assert(!agx3_alu_fcmp_minifloat_select_mixed(
+      assert(agx3_alu_fcmp_minifloat_select_mixed(
          AGX_ISA_ENCODING_AGX3B, 0, 0, 0, selected_half, immediate_half,
          half_hints, 2, true, false, 3, bytes, &len));
+      assert(len == 10 || len == 14);
+      assert(agx3_alu_fcmp_minifloat_select_mixed(
+         AGX_ISA_ENCODING_AGX3B, 0, 0, 0, selected_half, immediate_half,
+         half_hints, 2, true, false, 0x15, bytes, &len));
+      assert(len == 14);
+      assert(agx3_alu_fcmp_minifloat_select_mixed(
+         AGX_ISA_ENCODING_AGX3B, 0, 0, 0x30, selected, immediate, hints, 2,
+         false, false, 0x15, bytes, &len));
+      assert(len == 14);
       assert(!agx3_alu_fcmp_minifloat_select_mixed(
          AGX_ISA_ENCODING_AGX3B, 0, 0, 0, selected_half, immediate_half,
          half_hints, 2, true, false, 64, bytes, &len));
@@ -3925,9 +3994,13 @@ static void test_native_half_minifloat_select_f32(void)
    assert(!agx3_alu_fcmp_half_minifloat_select_f32(
       AGX_ISA_ENCODING_AGX3B, 0, 0, 32, selected, selected_immediate, hints,
       3, false, 32, bytes, &len));
+   assert(agx3_alu_fcmp_half_minifloat_select_f32(
+      AGX_ISA_ENCODING_AGX3B, 0, 0, 32, selected, selected_immediate, hints,
+      6, false, 0x15, bytes, &len));
+   assert(len == 14);
    assert(!agx3_alu_fcmp_half_minifloat_select_f32(
       AGX_ISA_ENCODING_AGX3B, 0, 0, 32, selected, selected_immediate, hints,
-      6, false, 1, bytes, &len));
+      6, false, 0x40, bytes, &len));
    const enum agx3_alu_hint bad_hints[] = {
       (enum agx3_alu_hint)3, AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
    assert(!agx3_alu_fcmp_half_minifloat_select_f32(
@@ -6969,6 +7042,7 @@ int main(void){
    test_fadd_minifloat();
    test_u16_to_f32();
    test_agx3b_multislot_wait_fmul_hmul();
+   test_native_bf16_narrow();
    unsigned pass=0,fail=0,unsupported=0;
    for(size_t i=0;i<avn;i++){
       const struct av*v=&avs[i];
@@ -7007,6 +7081,18 @@ int main(void){
          if(!agx3_alu_compose(E,AGX3_ALU_BAND,2,2,2,0,0,
                               1u<<slot,b,&lb)){
             fprintf(stderr,"FAIL band wait slot=%u enc=%d\n",slot,e);
+            fail++;
+         } else pass++;
+      }
+      if(e){
+         /* AGX3C ldimm ep=3 carries waits on slots 7..8 (f23..f24) in 10 bytes. */
+         uint8_t l0[16],l7[16],l8[16],l78[16]; uint8_t n0,n7,n8,n78;
+         if(!agx3_alu_m5_ldimm(2,false,false,0x3f800000u,0,l0,&n0) || n0!=8 ||
+            !agx3_alu_m5_ldimm(2,false,false,0x3f800000u,0x40u,l7,&n7) || n7!=10 ||
+            !agx3_alu_m5_ldimm(2,false,false,0x3f800000u,0x80u,l8,&n8) || n8!=10 ||
+            !agx3_alu_m5_ldimm(2,false,false,0x3f800000u,0xc0u,l78,&n78) || n78!=10 ||
+            memcmp(l7,l8,10)==0 || memcmp(l7,l78,10)==0 || memcmp(l8,l78,10)==0){
+            fprintf(stderr,"FAIL m5 ldimm slots 7..8 wait encoding\n");
             fail++;
          } else pass++;
       }

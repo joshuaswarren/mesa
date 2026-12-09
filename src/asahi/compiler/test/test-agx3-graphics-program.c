@@ -9,6 +9,7 @@
 #include "asahi/lib/agx_ioto_preshader_core.h"
 #include "util/macros.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -211,13 +212,9 @@ test_constant_programs(void)
          desc.constant_program = (struct agx_ioto_constant_program){
             .code = code, .code_size = sizeof(code), .code_va = 0x90000,
          };
-         size_t bound;
-         CHECK(agx3_g17p_graphics_program_desc_bound(
-            AGX_CHIP_G17P, &desc, &bound));
          CHECK(agx3_g17p_graphics_program_generate(
             AGX_CHIP_G17P, &desc, &inlined));
          CHECK(inlined.length == offset + sizeof(code) - 2);
-         CHECK(inlined.length <= bound);
          CHECK(memcmp(inlined.bytes, absent.bytes, offset) == 0);
          CHECK(memcmp(inlined.bytes + offset, code, sizeof(code) - 2) == 0);
 
@@ -294,27 +291,9 @@ test_constant_programs(void)
                   AGX_CHIP_G17P, &moved, &relocated));
             }
             moved.constant_program.code_size |= 1;
-            CHECK(!agx3_g17p_graphics_program_desc_bound(
-               AGX_CHIP_G17P, &moved, &bound));
             CHECK(!agx3_g17p_graphics_program_generate(
                AGX_CHIP_G17P, &moved, &relocated));
             CHECK(memcmp(&before, &relocated, sizeof(before)) == 0);
-         }
-
-         if (rooted) {
-            /* The persistent suffix is a second allocation. Resolve the
-             * constant branch from its own PC, never the launcher PC. */
-            desc.program_va = 0xa0000;
-            desc.constant_program.force_external = true;
-            desc.constant_program.request_prelude = true;
-            uint8_t external[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
-            size_t written;
-            CHECK(agx3_g17p_graphics_external_setup_suffix_generate(
-               AGX_CHIP_G17P, &desc, external, sizeof(external), &written));
-            CHECK(written >= 12);
-            CHECK(branch_target(external + written - 10,
-                                desc.program_va + written - 10) ==
-                  desc.constant_program.code_va);
          }
       }
    }
@@ -347,11 +326,8 @@ test_cprog_input_composition(void)
       struct agx3_g17p_graphics_program baseline, generated, fresh, relocated;
       CHECK(agx3_g17p_graphics_program_generate(AGX_CHIP_G17P, &desc, &baseline));
       desc.cprog_inputs = &inputs;
-      size_t bound;
-      CHECK(agx3_g17p_graphics_program_desc_bound(AGX_CHIP_G17P, &desc, &bound));
       CHECK(agx3_g17p_graphics_program_generate(AGX_CHIP_G17P, &desc, &generated));
       CHECK(generated.length == baseline.length + 30);
-      CHECK(generated.length <= bound);
       if (mode == 0) {
          struct agx3_cprog_inputs full;
          uint64_t all[8];
@@ -362,12 +338,8 @@ test_cprog_input_composition(void)
          struct agx3_g17p_graphics_program_desc dense = desc;
          dense.uniform_ranges = &full_range;
          dense.cprog_inputs = &full;
-         size_t dense_bound;
-         CHECK(agx3_g17p_graphics_program_desc_bound(
-            AGX_CHIP_G17P, &dense, &dense_bound));
          CHECK(agx3_g17p_graphics_program_generate(AGX_CHIP_G17P, &dense, &fresh));
-         CHECK(fresh.length <= dense_bound);
-         CHECK(dense_bound <= AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE);
+         CHECK(fresh.length <= AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE);
       }
       struct agx3_g17p_graphics_program_template cached;
       CHECK(agx3_g17p_graphics_program_template_generate(AGX_CHIP_G17P, &desc, &cached));
@@ -389,16 +361,6 @@ test_cprog_input_composition(void)
       moved.uniform_range_count = 0;
       CHECK(!agx3_g17p_graphics_program_generate(AGX_CHIP_G17P, &moved, &relocated));
       CHECK(!memcmp(&before, &relocated, sizeof(before)));
-      if (rooted) {
-         uint8_t external[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
-         size_t with_inputs, without_inputs;
-         CHECK(agx3_g17p_graphics_external_setup_suffix_generate(
-            AGX_CHIP_G17P, &desc, external, sizeof(external), &with_inputs));
-         desc.cprog_inputs = NULL;
-         CHECK(agx3_g17p_graphics_external_setup_suffix_generate(
-            AGX_CHIP_G17P, &desc, external, sizeof(external), &without_inputs));
-         CHECK(with_inputs == without_inputs + 30);
-      }
    }
    return 0;
 }
@@ -509,6 +471,7 @@ test_vertex_inline_imm_programs(void)
       unsigned base_size;
       unsigned copy_ext_delta;
    } targets[] = {
+      {AGX_CHIP_G15G, 1, AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE, 6},
       {AGX_CHIP_G16G, 1, AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE, 6},
       {AGX_CHIP_G17P, 1, AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE, 6},
       {AGX_CHIP_G17S, 2, AGX_IOTO_G17G_VERTEX_NO_RESOURCE_PROGRAM_SIZE, 4},
@@ -674,9 +637,171 @@ test_vertex_inline_imm_programs(void)
    return 0;
 }
 
+static int
+test_relocate_and_template_validation(void)
+{
+   /* 1. Positive and negative control for threadgroup_memory_size_B in
+    * graphics_program_shape_equal() / template_relocate(). */
+   struct agx3_ioto_uniform_range base_range = {
+      .start_halfs = 8,
+      .size_halfs = 4,
+      .address = UINT64_C(0x4000001000),
+   };
+   struct agx3_g17p_graphics_program_desc desc = {
+      .program_va = UINT64_C(0x10000100000),
+      .shader_va = UINT64_C(0x100002003c0),
+      .uniform_ranges = &base_range,
+      .uniform_range_count = 1,
+      .shader_binary_size = 128,
+      .nr_gprs = 16,
+      .threadgroup_memory_size_B = 1024,
+   };
+   struct agx3_g17p_graphics_program_template tmpl;
+   CHECK(agx3_g17p_graphics_program_template_generate(
+      AGX_CHIP_G17P, &desc, &tmpl));
+
+   struct agx3_ioto_uniform_range moved_range = base_range;
+   moved_range.address = UINT64_C(0x4000021000);
+   struct agx3_g17p_graphics_program_desc same_tg = desc;
+   same_tg.uniform_ranges = &moved_range;
+
+   struct agx3_g17p_graphics_program fresh_same = {0};
+   CHECK(agx3_g17p_graphics_program_generate(
+      AGX_CHIP_G17P, &same_tg, &fresh_same));
+
+   uint8_t out[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+   uint16_t written = 0;
+   CHECK(agx3_g17p_graphics_program_template_relocate(
+      AGX_CHIP_G17P, &desc, &same_tg, &tmpl, out, sizeof(out), &written));
+   CHECK(written == fresh_same.length);
+   CHECK(memcmp(out, fresh_same.bytes, written) == 0);
+
+   struct agx3_g17p_graphics_program_desc diff_tg = same_tg;
+   diff_tg.threadgroup_memory_size_B = 4096;
+   struct agx3_g17p_graphics_program fresh_diff = {0};
+   CHECK(agx3_g17p_graphics_program_generate(
+      AGX_CHIP_G17P, &diff_tg, &fresh_diff));
+   CHECK(fresh_diff.length == fresh_same.length);
+   CHECK(memcmp(fresh_diff.bytes, fresh_same.bytes, fresh_diff.length) != 0);
+
+   uint8_t before[sizeof(out)];
+   memset(out, 0x5a, sizeof(out));
+   memcpy(before, out, sizeof(out));
+   written = 0x1234;
+   CHECK(!agx3_g17p_graphics_program_template_relocate(
+      AGX_CHIP_G17P, &desc, &diff_tg, &tmpl, out, sizeof(out), &written));
+   CHECK(written == 0x1234 && memcmp(out, before, sizeof(out)) == 0);
+
+   /* 2. NULL uniform_ranges with non-zero count must fail closed without
+    * dereferencing NULL. */
+   struct agx3_g17p_graphics_program_desc null_ranges = desc;
+   null_ranges.uniform_ranges = NULL;
+   CHECK(!agx3_g17p_graphics_program_template_relocate(
+      AGX_CHIP_G17P, &null_ranges, &same_tg, &tmpl, out, sizeof(out),
+      &written));
+   CHECK(written == 0x1234 && memcmp(out, before, sizeof(out)) == 0);
+   CHECK(!agx3_g17p_graphics_program_template_relocate(
+      AGX_CHIP_G17P, &desc, &null_ranges, &tmpl, out, sizeof(out), &written));
+   CHECK(written == 0x1234 && memcmp(out, before, sizeof(out)) == 0);
+
+   /* 3. uniform_range_count > AGX3_G17P_GRAPHICS_MAX_RANGES must fail closed
+    * on both uniform-shift and non-uniform-shift paths without overflowing
+    * stack arrays. */
+   struct agx3_ioto_uniform_range many_a[AGX3_G17P_GRAPHICS_MAX_RANGES + 1];
+   struct agx3_ioto_uniform_range many_b[AGX3_G17P_GRAPHICS_MAX_RANGES + 1];
+   for (unsigned i = 0; i < ARRAY_SIZE(many_a); ++i) {
+      many_a[i] = (struct agx3_ioto_uniform_range){
+         .start_halfs = (uint16_t)(2 * i),
+         .size_halfs = 2,
+         .address = UINT64_C(0x4000001000) + (uint64_t)i * 0x10000,
+      };
+      many_b[i] = many_a[i];
+      many_b[i].address += 0x100;
+   }
+   struct agx3_g17p_graphics_program_desc over_a = desc;
+   over_a.uniform_ranges = many_a;
+   over_a.uniform_range_count = ARRAY_SIZE(many_a);
+   struct agx3_g17p_graphics_program_desc over_b = desc;
+   over_b.uniform_ranges = many_b;
+   over_b.uniform_range_count = ARRAY_SIZE(many_b);
+   struct agx3_g17p_graphics_program_template empty_reloc_tmpl = tmpl;
+   empty_reloc_tmpl.relocation_count = 0;
+   CHECK(!agx3_g17p_graphics_program_template_relocate(
+      AGX_CHIP_G17P, &over_a, &over_b, &empty_reloc_tmpl, out, sizeof(out),
+      &written));
+   CHECK(written == 0x1234 && memcmp(out, before, sizeof(out)) == 0);
+   many_b[1].address += 0x100;
+   CHECK(!agx3_g17p_graphics_program_template_relocate(
+      AGX_CHIP_G17P, &over_a, &over_b, &empty_reloc_tmpl, out, sizeof(out),
+      &written));
+   CHECK(written == 0x1234 && memcmp(out, before, sizeof(out)) == 0);
+
+   /* 4. Transactional preservation on late failure in template_generate()
+    * (G17P and G18G). */
+   struct agx3_g17p_graphics_program_desc cprog_desc = desc;
+   cprog_desc.threadgroup_memory_size_B = 0;
+   cprog_desc.constant_program = (struct agx_ioto_constant_program){
+      .code = NULL,
+      .code_size = 8,
+      .code_va = UINT64_C(0x90000),
+      .force_external = true,
+   };
+   struct agx3_g17p_graphics_program_template good_tmpl;
+   CHECK(agx3_g17p_graphics_program_template_generate(
+      AGX_CHIP_G17P, &cprog_desc, &good_tmpl));
+
+   cprog_desc.constant_program.code_va = 1;
+   struct agx3_g17p_graphics_program_template sentinel_tmpl, before_tmpl;
+   memset(&sentinel_tmpl, 0xa5, sizeof(sentinel_tmpl));
+   sentinel_tmpl.program.length = 123;
+   sentinel_tmpl.relocation_count = 7;
+   before_tmpl = sentinel_tmpl;
+   CHECK(!agx3_g17p_graphics_program_template_generate(
+      AGX_CHIP_G17P, &cprog_desc, &sentinel_tmpl));
+   CHECK(memcmp(&sentinel_tmpl, &before_tmpl, sizeof(sentinel_tmpl)) == 0);
+
+   struct agx3_g17p_graphics_program_desc g18_desc = {
+      .program_va = UINT64_C(0x10000100000),
+      .shader_va = UINT64_C(0x10000000480),
+      .uniform_ranges = &base_range,
+      .uniform_range_count = 1,
+      .shader_binary_size = 128,
+      .nr_gprs = 16,
+      .compiler_d_valid = true,
+      .compiler_d = 32,
+   };
+   CHECK(agx3_g18g_graphics_program_template_generate(&g18_desc, &good_tmpl));
+
+   g18_desc.program_va = UINT64_C(0xffffffffffc0);
+   memset(&sentinel_tmpl, 0x5a, sizeof(sentinel_tmpl));
+   sentinel_tmpl.program.length = 77;
+   sentinel_tmpl.relocation_count = 3;
+   before_tmpl = sentinel_tmpl;
+   CHECK(!agx3_g18g_graphics_program_template_generate(
+      &g18_desc, &sentinel_tmpl));
+   CHECK(memcmp(&sentinel_tmpl, &before_tmpl, sizeof(sentinel_tmpl)) == 0);
+
+   /* 5. agx3_g17p_fragment_blend_constant_base() unsigned wraparound on
+    * UINT_MAX (positive control at 504, negative controls at 505 & UINT_MAX). */
+   uint16_t blend_base = 0;
+   CHECK(agx3_g17p_fragment_blend_constant_base(
+      AGX_CHIP_G17P, 504, &blend_base));
+   CHECK(blend_base == 504);
+   blend_base = 0xdead;
+   CHECK(!agx3_g17p_fragment_blend_constant_base(
+      AGX_CHIP_G17P, 505, &blend_base));
+   CHECK(blend_base == 0xdead);
+   CHECK(!agx3_g17p_fragment_blend_constant_base(
+      AGX_CHIP_G17P, UINT_MAX, &blend_base));
+   CHECK(blend_base == 0xdead);
+
+   return 0;
+}
+
 int
 main(void)
 {
+   CHECK(test_relocate_and_template_validation() == 0);
    CHECK(test_g17g_programs() == 0);
    CHECK(test_vertex_inline_imm_programs() == 0);
    /* Glamor's instanced rectangle needs six independent VS ranges: VBO
@@ -741,28 +866,6 @@ main(void)
 
    CHECK(test_constant_programs() == 0);
    CHECK(test_cprog_input_composition() == 0);
-   /* The inline compact program begins with exactly two root-address
-    * immediates. The immutable shader-owned setup template follows them. */
-   const uint64_t root_va = UINT64_C(0x2ffff6c540);
-   struct agx3_g17p_graphics_root_prefix prefix;
-   CHECK(agx3_g17p_graphics_root_prefix_generate(
-      AGX_CHIP_G17P, root_va, &prefix));
-   uint8_t expected[AGX3_G17P_GRAPHICS_ROOT_PREFIX_MAX_SIZE] = {0};
-   uint8_t low_length = 0, high_length = 0;
-   CHECK(agx_ioto_load_pack_ldimm(
-      AGX_CHIP_G17P, AGX3_G17P_GRAPHICS_ROOT_BASE_HALF,
-      (uint32_t)root_va, expected, &low_length));
-   CHECK(agx_ioto_load_pack_ldimm(
-      AGX_CHIP_G17P, AGX3_G17P_GRAPHICS_ROOT_BASE_HALF + 2,
-      (uint32_t)(root_va >> 32), expected + low_length,
-      &high_length));
-   CHECK(prefix.length == low_length + high_length);
-   CHECK(prefix.length <= AGX3_G17P_GRAPHICS_ROOT_PREFIX_MAX_SIZE);
-   CHECK(memcmp(prefix.bytes, expected, prefix.length) == 0);
-   CHECK(!agx3_g17p_graphics_root_prefix_generate(
-      AGX_CHIP_G17S, root_va, &prefix));
-   CHECK(!agx3_g17p_graphics_root_prefix_generate(
-      AGX_CHIP_G17P, 0, &prefix));
 
    /* A persistent root range is a true execution-time two-level load.  Its
     * source VA lives in ordinary root memory, while the immutable setup only
@@ -778,7 +881,7 @@ main(void)
    uint8_t uniform_root_body[512];
    size_t uniform_root_size = 0;
    CHECK(agx3_ioto_load_indirect_uniform_range_from_uniform_root(
-      AGX_CHIP_G17P, AGX3_G17P_GRAPHICS_EXTERNAL_ROOT_UNIFORM_HALF, 24,
+      AGX_CHIP_G17P, 508u, 24,
       40, 18, uniform_root_body, sizeof(uniform_root_body),
       &uniform_root_size));
    CHECK(uniform_root_size == valid_indirect_size);
@@ -811,129 +914,6 @@ main(void)
    CHECK(rooted_template.program.length >
          AGX_IOTO_G17P_NO_RESOURCE_PROGRAM_SIZE);
    CHECK(rooted_template.relocation_count == 0);
-
-   /* The production split keeps the root address in a bounded launcher and
-    * the two-level load schedule in an immutable external suffix. A different
-    * draw root changes only the launcher; the suffix remains byte-identical. */
-   uint8_t external_suffix[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
-   size_t external_suffix_size = 0;
-   CHECK(agx3_g17p_graphics_external_setup_suffix_generate(
-      AGX_CHIP_G17P, &rooted_desc, external_suffix,
-      sizeof(external_suffix), &external_suffix_size));
-   CHECK(external_suffix_size > 4 &&
-         external_suffix_size < rooted_template.program.length);
-   CHECK(external_suffix[external_suffix_size - 4] == 0x0e);
-   CHECK(external_suffix[external_suffix_size - 3] == 0x00);
-   CHECK(external_suffix[external_suffix_size - 2] == 0x00);
-   CHECK(external_suffix[external_suffix_size - 1] == 0x00);
-
-   uint8_t launcher_a[AGX3_G17P_GRAPHICS_EXTERNAL_LAUNCHER_MAX_SIZE];
-   uint8_t launcher_b[AGX3_G17P_GRAPHICS_EXTERNAL_LAUNCHER_MAX_SIZE];
-   size_t launcher_a_size = 0, launcher_b_size = 0;
-   const uint64_t setup_va = UINT64_C(0x10000008000);
-   CHECK(agx3_g17p_graphics_external_launcher_generate(
-      AGX_CHIP_G17P, &rooted_desc, rooted_desc.program_va, root_va, setup_va,
-      launcher_a, sizeof(launcher_a), &launcher_a_size));
-   CHECK(launcher_a_size > prefix.length &&
-         launcher_a_size <= sizeof(launcher_a));
-   uint8_t carrier[2][AGX3_COPY_MAX_LENGTH];
-   uint8_t carrier_length[2];
-   CHECK(agx3_copy_encode_reg_to_uniform(
-      AGX_ISA_ENCODING_AGX3B,
-      AGX3_G17P_GRAPHICS_EXTERNAL_ROOT_UNIFORM_HALF,
-      AGX3_G17P_GRAPHICS_ROOT_BASE_HALF, false, 0, carrier[0],
-      &carrier_length[0]));
-   CHECK(agx3_copy_encode_reg_to_uniform(
-      AGX_ISA_ENCODING_AGX3B,
-      AGX3_G17P_GRAPHICS_EXTERNAL_ROOT_UNIFORM_HALF + 2,
-      AGX3_G17P_GRAPHICS_ROOT_BASE_HALF + 2, false, 0, carrier[1],
-      &carrier_length[1]));
-   CHECK(memcmp(launcher_a + prefix.length, carrier[0],
-                carrier_length[0]) == 0);
-   CHECK(memcmp(launcher_a + prefix.length + carrier_length[0], carrier[1],
-                carrier_length[1]) == 0);
-   CHECK(launcher_a_size ==
-         prefix.length + carrier_length[0] + carrier_length[1] +
-            AGX_IOTO_STATE_TAIL_TYPE0_SIZE +
-            AGX_IOTO_G17P_DEFAULT_PROFILE_PREFIX_SIZE +
-            AGX_IOTO_PRESHADER_PRELUDE_SIZE +
-            AGX_IOTO_PRESHADER_BRANCH_SIZE);
-   uint8_t expected_branch[AGX_IOTO_PRESHADER_BRANCH_SIZE];
-   const uint64_t branch_pc =
-      rooted_desc.program_va + launcher_a_size - sizeof(expected_branch);
-   const uint64_t branch_displacement =
-      (setup_va - branch_pc) & ((UINT64_C(1) << 48) - 1);
-   CHECK(agx_ioto_preshader_pack_branch(
-      AGX_CHIP_G17P, branch_displacement, false, expected_branch));
-   CHECK(memcmp(launcher_a + launcher_a_size - sizeof(expected_branch),
-                expected_branch, sizeof(expected_branch)) == 0);
-   CHECK(agx3_g17p_graphics_external_launcher_generate(
-      AGX_CHIP_G17P, &rooted_desc, rooted_desc.program_va,
-      root_va + 0x1000, setup_va, launcher_b, sizeof(launcher_b),
-      &launcher_b_size));
-    CHECK(launcher_a_size == launcher_b_size);
-    CHECK(memcmp(launcher_a, launcher_b, launcher_a_size) != 0);
-
-    /* The linked shader owns one fully composed launcher template. Recording a
-     * draw only relocates its root prefix and terminal PC-relative branch; the
-     * result must remain byte-identical to the authoritative full composer. */
-    struct agx3_g17p_graphics_external_launcher_template launcher_template;
-    CHECK(agx3_g17p_graphics_external_launcher_template_generate(
-       AGX_CHIP_G17P, &rooted_desc, setup_va, &launcher_template));
-    uint8_t relocated_a[AGX3_G17P_GRAPHICS_EXTERNAL_LAUNCHER_MAX_SIZE];
-    uint8_t relocated_b[AGX3_G17P_GRAPHICS_EXTERNAL_LAUNCHER_MAX_SIZE];
-    size_t relocated_a_size = 0, relocated_b_size = 0;
-    CHECK(agx3_g17p_graphics_external_launcher_template_relocate(
-       AGX_CHIP_G17P, &launcher_template, rooted_desc.program_va, root_va,
-       setup_va, relocated_a, sizeof(relocated_a), &relocated_a_size));
-    CHECK(agx3_g17p_graphics_external_launcher_template_relocate(
-       AGX_CHIP_G17P, &launcher_template, rooted_desc.program_va,
-       root_va + 0x1000, setup_va, relocated_b, sizeof(relocated_b),
-       &relocated_b_size));
-    CHECK(relocated_a_size == launcher_a_size);
-    CHECK(relocated_b_size == launcher_b_size);
-    CHECK(memcmp(relocated_a, launcher_a, launcher_a_size) == 0);
-    CHECK(memcmp(relocated_b, launcher_b, launcher_b_size) == 0);
-
-    /* A root outside the template's compact LDIMM length class must refuse
-     * transactionally so HK can retain the qualified inline fallback. */
-    memset(relocated_a, 0xa5, sizeof(relocated_a));
-    const size_t refused_written = SIZE_MAX;
-    relocated_a_size = refused_written;
-    CHECK(!agx3_g17p_graphics_external_launcher_template_relocate(
-       AGX_CHIP_G17P, &launcher_template, rooted_desc.program_va,
-       UINT64_C(0x18000000080), setup_va, relocated_a, sizeof(relocated_a),
-       &relocated_a_size));
-    CHECK(relocated_a_size == refused_written);
-    for (unsigned i = 0; i < sizeof(relocated_a); ++i)
-       CHECK(relocated_a[i] == 0xa5);
-
-    CHECK(!agx3_g17p_graphics_external_launcher_generate(
-       AGX_CHIP_G17P, &rooted_desc, rooted_desc.program_va, root_va, 0,
-       launcher_a, sizeof(launcher_a), &launcher_a_size));
-   CHECK(!agx3_g17p_graphics_external_setup_suffix_generate(
-      AGX_CHIP_G17S, &rooted_desc, external_suffix,
-      sizeof(external_suffix), &external_suffix_size));
-
-   /* The carrier is outside ordinary linked-shader uniform ownership.  A
-    * shader which genuinely consumes the final four halves keeps the proven
-    * inline path; external generation must fail without changing that path. */
-   struct agx3_ioto_uniform_range carrier_overlap = {
-      .start_halfs = AGX3_G17P_GRAPHICS_EXTERNAL_ROOT_UNIFORM_HALF,
-      .size_halfs = 4,
-      .address = 24,
-   };
-   struct agx3_g17p_graphics_program_desc overlap_desc = rooted_desc;
-   overlap_desc.uniform_ranges = &carrier_overlap;
-   overlap_desc.uniform_range_count = 1;
-   CHECK(!agx3_g17p_graphics_external_setup_suffix_generate(
-      AGX_CHIP_G17P, &overlap_desc, external_suffix,
-      sizeof(external_suffix), &external_suffix_size));
-   CHECK(!agx3_g17p_graphics_external_launcher_generate(
-      AGX_CHIP_G17P, &overlap_desc, overlap_desc.program_va, root_va,
-      setup_va, launcher_a, sizeof(launcher_a), &launcher_a_size));
-   CHECK(agx3_g17p_graphics_program_template_generate(
-      AGX_CHIP_G17P, &overlap_desc, &rooted_template));
 
    CHECK(test_preamble_programs() == 0);
    uint16_t blend_base = UINT16_C(0xa5a5);

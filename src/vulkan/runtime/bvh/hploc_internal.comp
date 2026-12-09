@@ -45,7 +45,15 @@ delta(uint32_t index)
    uint32_t left_index = index;
    uint32_t right_index = index + 1;
 
-   if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
+   if (VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS) {
+      key_packed64_pair left = DEREF(INDEX(key_packed64_pair, args.ids, left_index));
+      key_packed64_pair right = DEREF(INDEX(key_packed64_pair, args.ids, right_index));
+      /* The leaf index makes every active packed key distinct. */
+      uint32_t diff_hi = left.hi ^ right.hi;
+      uint32_t diff_lo = left.lo ^ right.lo;
+      return diff_hi != 0u ? (64u + uint32_t(findMSB(diff_hi)))
+                           : (32u + uint32_t(findMSB(diff_lo)));
+   } else if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
       uint64_t left_key = packUint2x32(u32vec2(
          DEREF(INDEX(key64_id_pair, args.ids, left_index)).key_lo,
          DEREF(INDEX(key64_id_pair, args.ids, left_index)).key_hi));
@@ -87,10 +95,13 @@ main(void)
       uint32_t child_id = VK_BVH_INVALID_NODE;
       vk_ir_node child = vk_ir_node(vk_aabb(vec3(0.0), vec3(0.0)));
       if (active_leaf_count > 0) {
-         if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
+         if (VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS) {
+            child_id = unpack_packed64_id(DEREF(INDEX(key_packed64_pair, args.ids, global_id)),
+                                          args.ir_leaf_stride, args.ir_leaf_type);
+         } else if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
             REF(key64_id_pair) key_id = INDEX(key64_id_pair, args.ids, global_id);
             child_id = DEREF(key_id).id;
-	 } else {
+         } else {
             REF(key32_id_pair) key_id = INDEX(key32_id_pair, args.ids, global_id);
             child_id = DEREF(key_id).id;
 	 }
@@ -176,12 +187,24 @@ main(void)
          uint32_t node_id_index = load_base + load_index;
          uint32_t node_id = VK_BVH_INVALID_NODE;
          if (load_index < index_range) {
-            if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
+            if (VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS) {
+               /* Child ranges of size <= cluster_threshold never ran a merge
+                * phase, so their original leaves still live in read-only
+                * args.ids; larger ranges already wrote their merged 32-bit
+                * IR node IDs into args.cluster_ids. */
+               if (index_range > cluster_threshold) {
+                  node_id = DEREF(INDEX(uint32_t, args.cluster_ids, node_id_index));
+               } else {
+                  node_id = unpack_packed64_id(
+                     DEREF(INDEX(key_packed64_pair, args.ids, node_id_index)),
+                     args.ir_leaf_stride, args.ir_leaf_type);
+               }
+            } else if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
                node_id = DEREF(INDEX(key64_id_pair, args.ids, node_id_index)).id;
-	    } else {
+            } else {
                node_id = DEREF(INDEX(key32_id_pair, args.ids, node_id_index)).id;
-	    }
-	 }
+            }
+         }
 
          uvec4 node_valid_mask = subgroupBallot(node_id != VK_BVH_INVALID_NODE);
          uint32_t node_prefix_sum = subgroupBallotExclusiveBitCount(node_valid_mask);
@@ -291,11 +314,13 @@ main(void)
 
          if (gl_SubgroupInvocationID < min(end - start + 1, cluster_threshold)) {
             uint32_t dst_node = gl_SubgroupInvocationID < node_count ? node_ids[gl_SubgroupInvocationID] : VK_BVH_INVALID_NODE;
-            if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
+            if (VK_TEST_BUILD_FLAG_PACKED_64BIT_KEYS) {
+               DEREF(INDEX(uint32_t, args.cluster_ids, start + gl_SubgroupInvocationID)) = dst_node;
+            } else if (VK_TEST_BUILD_FLAG_64BIT_KEYS) {
                DEREF(INDEX(key64_id_pair, args.ids, start + gl_SubgroupInvocationID)).id = dst_node;
-	    } else {
+            } else {
                DEREF(INDEX(key32_id_pair, args.ids, start + gl_SubgroupInvocationID)).id = dst_node;
-	    }
+            }
          }
 
          memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,

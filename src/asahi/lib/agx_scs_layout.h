@@ -4,6 +4,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* M5's ScsLayoutGen2, as consumed by Apple's per-kick SCS parameters.
  * Numeric section identifiers follow getSectionEnd; 7..9 are empty sections.
  * This describes allocation, not the shader's compiler-chosen payload map.
@@ -29,3 +33,7 @@ bool agx_scs_layout_gen2_init(uint64_t packed,
  */
 void agx_scs_layout_gen2_parameters(const struct agx_scs_layout_gen2 *layout,
                                   uint8_t parameters[48]);
+
+#ifdef __cplusplus
+}
+#endif

@@ -384,3 +384,62 @@ TEST_F(nir_opt_if_test, opt_if_merge_run)
 
    ASSERT_FALSE(nir_opt_if_merge(b->shader));
 }
+
+TEST_F(nir_opt_if_test, opt_if_merge_redundant_bcsel_of_phi)
+{
+   /* Redundant bcsel(cond, phi(then: x, else: 0), 0) and its logical inverse
+    * bcsel(!cond, 0, phi(then: x, else: 0)) simplify to phi, allowing
+    * consecutive same-condition ifs to merge.
+    */
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *cond = nir_ine(b, in_def, zero);
+   nir_def *ncond = nir_inot(b, cond);
+
+   nir_if *first = nir_push_if(b, cond);
+   nir_def *a = nir_iadd_imm(b, in_def, 1);
+   nir_pop_if(b, NULL);
+   nir_def *p1 = nir_if_phi(b, a, zero);
+   nir_def *s1 = nir_bcsel(b, cond, p1, zero);
+
+   nir_push_if(b, cond);
+   nir_def *bval = nir_iadd_imm(b, s1, 2);
+   nir_pop_if(b, NULL);
+   nir_def *p2 = nir_if_phi(b, bval, zero);
+   nir_def *s2 = nir_bcsel(b, ncond, zero, p2);
+
+   nir_push_if(b, cond);
+   nir_def *cval = nir_iadd_imm(b, s2, 3);
+   nir_pop_if(b, NULL);
+   nir_def *p3 = nir_if_phi(b, cval, zero);
+
+   /* Non-matching fallback value must NOT be simplified away. */
+   nir_def *one = nir_imm_int(b, 1);
+   nir_def *keep = nir_bcsel(b, cond, p3, one);
+   nir_store_var(b, out_var, keep, 1);
+
+   ASSERT_TRUE(nir_opt_if_merge(b->shader));
+   nir_validate_shader(b->shader, NULL);
+
+   unsigned ifs = 0;
+   foreach_list_typed(nir_cf_node, node, node, &b->impl->body)
+      ifs += node->type == nir_cf_node_if;
+   ASSERT_EQ(ifs, 1u);
+
+   unsigned bcsels = 0;
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_instr(instr, block) {
+         bcsels += instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_bcsel;
+      }
+   }
+   ASSERT_EQ(bcsels, 1u);
+
+   unsigned adds = 0;
+   nir_foreach_instr(instr, nir_if_first_then_block(first)) {
+      adds += instr->type == nir_instr_type_alu &&
+              nir_instr_as_alu(instr)->op == nir_op_iadd;
+   }
+   ASSERT_EQ(adds, 3u);
+
+   ASSERT_FALSE(nir_opt_if_merge(b->shader));
+}

@@ -159,6 +159,31 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+/* No robust-index repairs are queued here. */
+void
+hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
 bool
 hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -280,6 +305,14 @@ render(struct hk_cmd_buffer *cmd)
 {
    struct hk_cs *r = begin_render(cmd);
    end_render(cmd);
+   return r;
+}
+
+static struct hk_cs *
+begin_render_draws(struct hk_cmd_buffer *cmd, uint32_t draws)
+{
+   struct hk_cs *r = begin_render(cmd);
+   r->stats.cmds = draws;
    return r;
 }
 
@@ -567,6 +600,61 @@ new_host_published_cmd(enum agx_chip chip, bool exact)
    hk_cmd_buffer_device(cmd)->dev.params.features |=
       DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
    return cmd;
+}
+
+/* A timestamp-only carrier is the barrier-only compute command only on a chip
+ * with AGX_RECORD_CDM_BARRIER_ONLY_COMMAND (G17P). Every other native AGX3
+ * chip keeps the carrier's launch: G15S never completes the barrier-only
+ * command (mesa#2233). The recording is the out-of-render-pass case of the
+ * pipeline timestamp tests: a render, then a top-of-pipe and a later stamp
+ * where the kernel publishes stamps on the host. The top-of-pipe stamp ends
+ * the render, so the later one gets a carrier of its own. */
+static void
+test_native_carriers_keep_launch_unless_barrier_only(void)
+{
+   static const enum agx_chip native[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(native); ++c) {
+      const enum agx_chip chip = native[c];
+      const bool barrier_only =
+         agx_chip_has_record(chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND);
+      T("only G17P takes the barrier-only command",
+        barrier_only == (chip == AGX_CHIP_G17P));
+
+      /* The strong barrier a barrier-only carrier holds. */
+      const struct agx3_cdm_barrier_info info = {.chip = chip, .flags = 0x5};
+      uint8_t barrier[AGX3_CDM_BARRIER_SIZE];
+      T("strong barrier packs", agx3_cdm_barrier_pack(&info, barrier));
+
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         struct hk_cmd_buffer *cmd = new_host_published_cmd(chip, exact);
+         struct hk_cs *r = render(cmd);
+         stamp(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+         stamp(cmd, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, 1);
+         struct hk_cs *k = last_cs(cmd);
+         T("native: the top-of-pipe stamp ends the render", is_end(r, 0));
+         T("native: the later stamp has a carrier after the render",
+           k != r && k->type == HK_CS_CDM && is_end(k, 1) &&
+           (k->sync.kind & HK_SYNC_STREAM_KINDS) == HK_SYNC_STAMP &&
+           k->sync.dep[HK_SYNC_VDM].cut == r && no_query_access(k));
+
+         const size_t bytes = (size_t)(k->current - k->start);
+         const bool starts_with_barrier =
+            bytes >= sizeof(barrier) &&
+            !memcmp(k->start, barrier, sizeof(barrier));
+         if (barrier_only) {
+            T("G17P: the carrier is the barrier alone",
+              !k->stats.cmds && bytes == sizeof(barrier) &&
+              starts_with_barrier);
+         } else {
+            T("G15/G16G: the carrier keeps its launch",
+              k->stats.cmds == 1 && !starts_with_barrier);
+         }
+         T("native: recording resolves", submit(new_queue(exact), &cmd, 1));
+      }
+   }
 }
 
 /* Where the kernel publishes stamps on the host, a later stamp is not a copy
@@ -1639,11 +1727,30 @@ test_pass_merge_end_stamp(void)
          cmd->pass_merge.cs = r;
          cmd->pass_merge.next_seq = cmd->sync.next_seq;
          cmd->pass_merge.sync_epoch = cmd->sync.epoch;
+         cmd->render_pack.tail_open = true;
+         cmd->render_pack.tail_stream = r;
+         cmd->render_pack.tail_seq = r->sync.seq;
+         cmd->render_pack.tail_next_seq = cmd->sync.next_seq;
+         cmd->render_pack.tail_epoch = cmd->sync.epoch;
 
          stamp_all(cmd, 0);
-         T("post-pass end stamp preserves pass_merge epoch",
+         T("post-pass end stamp preserves pass_merge and render_pack tail epoch",
            is_end(r, 0) && list_length(&cmd->control_streams) == 1 &&
-           cmd->pass_merge.sync_epoch == cmd->sync.epoch);
+           cmd->pass_merge.sync_epoch == cmd->sync.epoch &&
+           cmd->render_pack.tail_epoch == cmd->sync.epoch);
+
+         /* A dirty tail_epoch must not be overwritten by a later end stamp. */
+         struct hk_cmd_buffer *dirty = new_cmd(merge_chips[c], exact);
+         struct hk_cs *dr = render(dirty);
+         dirty->render_pack.tail_open = true;
+         dirty->render_pack.tail_stream = dr;
+         dirty->render_pack.tail_seq = dr->sync.seq;
+         dirty->render_pack.tail_next_seq = dirty->sync.next_seq;
+         dirty->render_pack.tail_epoch = dirty->sync.epoch;
+         dirty->sync.epoch++;
+         stamp_all(dirty, 0);
+         T("dirty render_pack tail_epoch is not clobbered by post-pass stamp",
+           is_end(dr, 0) && dirty->render_pack.tail_epoch != dirty->sync.epoch);
 
          stamp_all(cmd, 1);
          T("covered copy after end stamp preserves pass_merge epoch",
@@ -2029,6 +2136,290 @@ test_leading_stamp_compute_bracket_and_barriers(void)
    }
 }
 
+
+/* Heavy geometry renders that open with a graphics-scoped leading timestamp
+ * detach that timestamp into a preceding timestamp-only CDM carrier on render
+ * close so TA (vertex) work can overlap earlier FRAG (3D) work while FRAG
+ * remains ordered after the carrier. Small renders, top-of-pipe leading
+ * stamps, suspended passes, and renders with pre-graphics work stay on
+ * vtx_end without adding a carrier hop. */
+static void
+test_leading_stamp_heavy_render_ta_split(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         /* Small render (< 32 draws) keeps lead_ts on vtx_end. */
+         struct hk_cmd_buffer *p0 = new_cmd(chips[c], exact);
+         struct hk_cs *pr0 = render(p0);
+         struct hk_cmd_buffer *small = new_cmd(chips[c], exact);
+         stamp_all(small, 0);
+         struct hk_cs *rs = begin_render_draws(small, 31);
+         stamp_all(small, 1);
+         end_render(small);
+         struct hk_cmd_buffer *pair_s[] = {p0, small};
+         T("small render (<32 draws) after stamp_all keeps vtx_end",
+           list_is_singular(&small->control_streams) &&
+           same_req(rs->timestamp.vtx_end, query(0)) && is_end(rs, 1) &&
+           submit(new_queue(exact), pair_s, 2) &&
+           vertex_barrier(rs, HK_SYNC_VDM) == pr0->sync.resolved.index);
+
+         /* Heavy render (>= 32 draws) after stamp_all + trailing stamp_all:
+          * lead_ts detaches to preceding HK_SYNC_STAMP CDM carrier C_ts;
+          * TA does not wait on prior render, FRAG waits on C_ts, and
+          * CopyQueryPoolResults follows both. */
+         struct hk_cmd_buffer *p1 = new_cmd(chips[c], exact);
+         struct hk_cs *pr1 = render(p1);
+         struct hk_cmd_buffer *heavy = new_cmd(chips[c], exact);
+         stamp_all(heavy, 2);
+         struct hk_cs *rh = begin_render_draws(heavy, 32);
+         end_render(heavy);
+         stamp_all(heavy, 3);
+         struct hk_cs *cq = copy_query_results(heavy);
+         struct hk_cs *c_ts =
+            list_first_entry(&heavy->control_streams, struct hk_cs, node);
+         struct hk_cmd_buffer *pair_h[] = {p1, heavy};
+         T("heavy render detaches lead_ts to preceding CDM stamp carrier",
+           c_ts != rh && c_ts->type == HK_CS_CDM &&
+           (c_ts->sync.kind & HK_SYNC_STREAM_KINDS) == HK_SYNC_STAMP &&
+           is_end(c_ts, 2) && !rh->timestamp.vtx_end.handle && is_end(rh, 3) &&
+           c_ts->sync.seq < rh->sync.seq && no_query_access(c_ts) &&
+           submit(new_queue(exact), pair_h, 2));
+         T("detached carrier waits on prior render; heavy render TA overlaps",
+           c_ts->sync.resolved.barrier[HK_SYNC_VDM] == pr1->sync.resolved.index &&
+           vertex_barrier(rh, HK_SYNC_VDM) == DRM_ASAHI_BARRIER_NONE &&
+           vertex_barrier(rh, HK_SYNC_CDM) == DRM_ASAHI_BARRIER_NONE &&
+           rh->sync.resolved.ta_split &&
+           rh->sync.resolved.barrier[HK_SYNC_CDM] == c_ts->sync.resolved.index &&
+           rh->sync.resolved.barrier[HK_SYNC_VDM] == pr1->sync.resolved.index);
+         T("CopyQueryPoolResults follows both heavy render and detached carrier",
+           cq->sync.resolved.barrier[HK_SYNC_VDM] == rh->sync.resolved.index &&
+           cq->sync.resolved.barrier[HK_SYNC_CDM] == c_ts->sync.resolved.index);
+
+         /* Chained shadow-cascade style CBs: consecutive heavy renders with
+          * leading+trailing ALL_COMMANDS stamps overlap TA with prior FRAG
+          * while keeping carriers monotonic. */
+         struct hk_cmd_buffer *cb1 = new_cmd(chips[c], exact);
+         stamp_all(cb1, 4);
+         struct hk_cs *r1 = begin_render_draws(cb1, 138);
+         end_render(cb1);
+         stamp_all(cb1, 5);
+         struct hk_cs *c1 =
+            list_first_entry(&cb1->control_streams, struct hk_cs, node);
+
+         struct hk_cmd_buffer *cb2 = new_cmd(chips[c], exact);
+         stamp_all(cb2, 6);
+         struct hk_cs *r2 = begin_render_draws(cb2, 341);
+         end_render(cb2);
+         stamp_all(cb2, 7);
+         struct hk_cs *c2 =
+            list_first_entry(&cb2->control_streams, struct hk_cs, node);
+
+         struct hk_cmd_buffer *cascades[] = {cb1, cb2};
+         T("chained heavy render cascades detach and overlap TA over prior FRAG",
+           c1 != r1 && c2 != r2 && is_end(c1, 4) && is_end(r1, 5) &&
+           is_end(c2, 6) && is_end(r2, 7) &&
+           submit(new_queue(exact), cascades, 2) &&
+           c2->sync.resolved.barrier[HK_SYNC_VDM] == r1->sync.resolved.index &&
+           c2->sync.resolved.barrier[HK_SYNC_CDM] == c1->sync.resolved.index &&
+           vertex_barrier(r2, HK_SYNC_VDM) == DRM_ASAHI_BARRIER_NONE &&
+           vertex_barrier(r2, HK_SYNC_CDM) == DRM_ASAHI_BARRIER_NONE &&
+           r2->sync.resolved.barrier[HK_SYNC_CDM] == c2->sync.resolved.index);
+
+         /* Heavy render with a genuine vertex barrier keeps that vertex wait
+          * while still detaching lead_ts and avoiding unrelated VDM wait. */
+         struct hk_cmd_buffer *p2 = new_cmd(chips[c], exact);
+         struct hk_cs *pr2 = render(p2);
+         struct hk_cs *pd2 = dispatch(p2);
+         struct hk_cmd_buffer *vbar = new_cmd(chips[c], exact);
+         hk_sync_barrier(vbar, HK_SYNC_COMPUTE, HK_SYNC_GFX);
+         stamp_all(vbar, 8);
+         struct hk_cs *rvb = begin_render_draws(vbar, 64);
+         stamp_all(vbar, 9);
+         end_render(vbar);
+         struct hk_cs *cvb =
+            list_first_entry(&vbar->control_streams, struct hk_cs, node);
+         struct hk_cmd_buffer *pair_v[] = {p2, vbar};
+         T("heavy render with genuine compute->vertex barrier preserves it",
+           cvb != rvb && is_end(cvb, 8) && is_end(rvb, 9) &&
+           !rvb->timestamp.vtx_end.handle &&
+           submit(new_queue(exact), pair_v, 2) &&
+           vertex_barrier(rvb, HK_SYNC_CDM) == pd2->sync.resolved.index &&
+           vertex_barrier(rvb, HK_SYNC_VDM) == DRM_ASAHI_BARRIER_NONE &&
+           rvb->sync.resolved.barrier[HK_SYNC_VDM] == pr2->sync.resolved.index &&
+           rvb->sync.resolved.barrier[HK_SYNC_CDM] == cvb->sync.resolved.index);
+
+         struct hk_cmd_buffer *p2g = new_cmd(chips[c], exact);
+         struct hk_cs *pr2g = begin_render(p2g);
+         hk_sync_note_memory_write(p2g, pr2g);
+         end_render(p2g);
+         struct hk_cmd_buffer *vgbar = new_cmd(chips[c], exact);
+         hk_sync_barrier(vgbar, HK_SYNC_GFX, HK_SYNC_GFX);
+         stamp_all(vgbar, 10);
+         struct hk_cs *rvgb = begin_render_draws(vgbar, 64);
+         end_render(vgbar);
+         struct hk_cs *cvgb =
+            list_first_entry(&vgbar->control_streams, struct hk_cs, node);
+         struct hk_cmd_buffer *pair_vg[] = {p2g, vgbar};
+         T("heavy render with genuine gfx->vertex barrier preserves VDM wait",
+           cvgb != rvgb && is_end(cvgb, 10) && !rvgb->timestamp.vtx_end.handle &&
+           submit(new_queue(exact), pair_vg, 2) &&
+           vertex_barrier(rvgb, HK_SYNC_VDM) == pr2g->sync.resolved.index);
+
+         struct hk_cmd_buffer *p2i = new_cmd(chips[c], exact);
+         struct hk_cs *pr2i = render(p2i);
+         struct hk_cmd_buffer *vibar = new_cmd(chips[c], exact);
+         hk_sync_barrier(vibar, HK_SYNC_GFX, HK_SYNC_GFX_IMG);
+         stamp_all(vibar, 16);
+         struct hk_cs *rvib = begin_render_draws(vibar, 64);
+         hk_sync_vertex_images(vibar, rvib);
+         end_render(vibar);
+         struct hk_cs *cvib =
+            list_first_entry(&vibar->control_streams, struct hk_cs, node);
+         struct hk_cmd_buffer *pair_vi[] = {p2i, vibar};
+         T("heavy render with vertex image read preserves genuine VDM wait",
+           cvib != rvib && is_end(cvib, 16) && !rvib->timestamp.vtx_end.handle &&
+           submit(new_queue(exact), pair_vi, 2) &&
+           vertex_barrier(rvib, HK_SYNC_VDM) == pr2i->sync.resolved.index);
+
+         /* Two leading stamps (stamp_copy_count == 1) before a heavy render:
+          * copy ordering moves from VDM render to detached CDM carrier. */
+         struct hk_cmd_buffer *p3 = new_cmd(chips[c], exact);
+         struct hk_cs *pr3 = render(p3);
+         struct hk_cmd_buffer *two = new_cmd(chips[c], exact);
+         hk_sync_barrier(two, HK_SYNC_XFER, HK_SYNC_XFER);
+         stamp(two, VK_PIPELINE_STAGE_2_NONE, 11);
+         stamp_all(two, 12);
+         struct hk_cs *rtwo = begin_render_draws(two, 64);
+         end_render(two);
+         struct hk_cs *ctwo =
+            list_first_entry(&two->control_streams, struct hk_cs, node);
+         T("two leading stamps before heavy render move copy_after to carrier",
+           ctwo != rtwo && is_end(ctwo, 11) && !rtwo->timestamp.vtx_end.handle &&
+           two->sync.stamp_copy_count == 1 &&
+           copy_is(&two->sync.stamp_copies[0], 12, query(11)) &&
+           two->sync.stamp_copy_after[HK_SYNC_CDM] == ctwo &&
+           two->sync.stamp_copy_after[HK_SYNC_VDM] == NULL);
+         record_count = 0;
+         hk_sync_flush_stamp_copies(two);
+         struct hk_cmd_buffer *pair_two[] = {p3, two};
+         T("copy of detached leading stamp launches after carrier, not render",
+           record_count == 1 && records[0].count == 1 &&
+           records[0].cs->sync.dep[HK_SYNC_CDM].cut == ctwo &&
+           records[0].cs->sync.dep[HK_SYNC_VDM].cut == NULL &&
+           submit(new_queue(exact), pair_two, 2) &&
+           ctwo->sync.resolved.barrier[HK_SYNC_VDM] == pr3->sync.resolved.index &&
+           vertex_barrier(rtwo, HK_SYNC_VDM) == DRM_ASAHI_BARRIER_NONE);
+
+         /* Top-of-pipe leading stamp before a heavy render keeps vtx_end. */
+         struct hk_cmd_buffer *top = new_cmd(chips[c], exact);
+         hk_sync_barrier(top, HK_SYNC_XFER, HK_SYNC_XFER);
+         stamp(top, VK_PIPELINE_STAGE_2_NONE, 13);
+         struct hk_cs *rtop = begin_render_draws(top, 64);
+         end_render(top);
+         T("top-of-pipe leading stamp on heavy render stays on vtx_end",
+           list_is_singular(&top->control_streams) &&
+           same_req(rtop->timestamp.vtx_end, query(13)));
+
+         /* Suspended heavy render does not detach; folds lead_ts_dep. */
+         struct hk_cmd_buffer *p4 = new_cmd(chips[c], exact);
+         struct hk_cs *pr4 = render(p4);
+         struct hk_cmd_buffer *susp = new_cmd(chips[c], exact);
+         stamp_all(susp, 14);
+         struct hk_cs *rsusp = begin_render_draws(susp, 64);
+         susp->current_cs.gfx = NULL;
+         hk_sync_end_rendering(susp, true);
+         struct hk_cmd_buffer *pair_susp[] = {p4, susp};
+         T("suspended heavy render keeps vtx_end and folds vertex wait",
+           list_is_singular(&susp->control_streams) &&
+           same_req(rsusp->timestamp.vtx_end, query(14)) &&
+           submit(new_queue(exact), pair_susp, 2) &&
+           vertex_barrier(rsusp, HK_SYNC_VDM) == pr4->sync.resolved.index);
+
+         /* Heavy render with pre_gfx does not detach; folds lead_ts_dep. */
+         struct hk_cmd_buffer *p5 = new_cmd(chips[c], exact);
+         struct hk_cs *pr5 = render(p5);
+         struct hk_cmd_buffer *precb = new_cmd(chips[c], exact);
+         stamp_all(precb, 15);
+         struct hk_cs *rpre = begin_render_draws(precb, 64);
+         struct hk_cs *pre = test_alloc(sizeof(*pre));
+         pre->type = HK_CS_CDM;
+         list_addtail(&pre->node, &rpre->node);
+         precb->current_cs.pre_gfx = pre;
+         hk_sync_stream_created(precb, pre, &precb->current_cs.pre_gfx, true);
+         pre->stats.cmds++;
+         precb->current_cs.pre_gfx = NULL;
+         end_render(precb);
+         struct hk_cmd_buffer *pair_pre[] = {p5, precb};
+         T("heavy render with pre_gfx keeps vtx_end and folds vertex wait",
+           list_length(&precb->control_streams) == 2 &&
+           same_req(rpre->timestamp.vtx_end, query(15)) &&
+           submit(new_queue(exact), pair_pre, 2) &&
+           vertex_barrier(rpre, HK_SYNC_VDM) == pr5->sync.resolved.index);
+
+         /* Packable LOAD render-pack head does not detach lead_ts to a
+          * preceding CDM carrier (either while head_ended is false or when
+          * head_stream == cs after ending without continuation). */
+         struct hk_image_view *dummy_iv = (struct hk_image_view *)(uintptr_t)0x1000;
+         struct hk_cmd_buffer *p6 = new_cmd(chips[c], exact);
+         struct hk_cs *pr6 = render(p6);
+         struct hk_cmd_buffer *pload = new_cmd(chips[c], exact);
+         stamp_all(pload, 16);
+         struct hk_cs *rload = begin_render_draws(pload, 64);
+         pload->render_pack.head = true;
+         pload->render_pack.head_ended = false;
+         pload->render_pack.head_stream = NULL;
+         pload->render_pack.head_pass.color_count = 1;
+         pload->render_pack.head_pass.att[0].iview = dummy_iv;
+         pload->render_pack.head_pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+         end_render(pload);
+         struct hk_cmd_buffer *pair_load[] = {p6, pload};
+         T("packable LOAD render head keeps vtx_end and folds vertex wait",
+           list_is_singular(&pload->control_streams) &&
+           same_req(rload->timestamp.vtx_end, query(16)) &&
+           submit(new_queue(exact), pair_load, 2) &&
+           vertex_barrier(rload, HK_SYNC_VDM) == pr6->sync.resolved.index);
+
+         struct hk_cmd_buffer *p7 = new_cmd(chips[c], exact);
+         struct hk_cs *pr7 = render(p7);
+         struct hk_cmd_buffer *pload2 = new_cmd(chips[c], exact);
+         stamp_all(pload2, 17);
+         struct hk_cs *rload2 = begin_render_draws(pload2, 64);
+         pload2->render_pack.head = true;
+         pload2->render_pack.head_ended = true;
+         pload2->render_pack.head_stream = rload2;
+         pload2->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].iview = dummy_iv;
+         pload2->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].load_op =
+            VK_ATTACHMENT_LOAD_OP_LOAD;
+         end_render(pload2);
+         struct hk_cmd_buffer *pair_load2[] = {p7, pload2};
+         T("ended LOAD render head on head_stream keeps vtx_end",
+           list_is_singular(&pload2->control_streams) &&
+           same_req(rload2->timestamp.vtx_end, query(17)) &&
+           submit(new_queue(exact), pair_load2, 2) &&
+           vertex_barrier(rload2, HK_SYNC_VDM) == pr7->sync.resolved.index);
+
+         /* Packable CLEAR-only render head still detaches lead_ts to CDM. */
+         struct hk_cmd_buffer *pclear = new_cmd(chips[c], exact);
+         stamp_all(pclear, 18);
+         struct hk_cs *rclear = begin_render_draws(pclear, 64);
+         pclear->render_pack.head = true;
+         pclear->render_pack.head_ended = true;
+         pclear->render_pack.head_stream = rclear;
+         pclear->render_pack.head_pass.color_count = 1;
+         pclear->render_pack.head_pass.att[0].iview = dummy_iv;
+         pclear->render_pack.head_pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+         end_render(pclear);
+         struct hk_cs *cclear =
+            list_first_entry(&pclear->control_streams, struct hk_cs, node);
+         T("CLEAR-only render head still detaches lead_ts to CDM carrier",
+           list_length(&pclear->control_streams) == 2 &&
+           cclear->type == HK_CS_CDM &&
+           same_req(cclear->timestamp.end, query(18)) &&
+           !rclear->timestamp.vtx_end.handle);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -2040,6 +2431,7 @@ main(void)
    test_query_commands_follow_carriers();
    test_consecutive_stamps_coalesce();
    test_host_published_stamps_get_carriers();
+   test_native_carriers_keep_launch_unless_barrier_only();
    test_host_published_stamps_keep_pass_merge();
    test_host_published_copies_get_carriers();
    test_host_published_zone_placement();
@@ -2053,6 +2445,7 @@ main(void)
    test_timestamp_resets_order_query_work_only();
    test_leading_stamp_rides_first_stream();
    test_leading_stamp_compute_bracket_and_barriers();
+   test_leading_stamp_heavy_render_ta_split();
 
    printf("%u tests, %u failures\n", tests, failures);
    ralloc_free(test_context);

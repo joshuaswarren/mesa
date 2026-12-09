@@ -59,7 +59,8 @@ bool hk_split_workgroup_size_ex(const uint16_t api_local[3],
 static inline bool
 hk_nir_dispatch_zero_base(const uint32_t base_group[3])
 {
-   return base_group[0] == 0 && base_group[1] == 0 && base_group[2] == 0;
+   return base_group != NULL && base_group[0] == 0 && base_group[1] == 0 &&
+          base_group[2] == 0;
 }
 
 /* The part of the root every launch of a stage reads, whatever its NIR.
@@ -73,10 +74,11 @@ hk_shader_root_descriptor_floor(mesa_shader_stage sw_stage,
                                 unsigned set_count, unsigned sets_offset,
                                 unsigned push_offset, unsigned full_size)
 {
-   unsigned bytes = sets_offset + set_count * (unsigned)sizeof(uint64_t);
+   uint64_t bytes =
+      (uint64_t)sets_offset + (uint64_t)set_count * sizeof(uint64_t);
    if (sw_stage != MESA_SHADER_COMPUTE)
-      bytes = MAX2(bytes, push_offset);
-   return MIN2(ALIGN_POT(bytes, 16), full_size);
+      bytes = MAX2(bytes, (uint64_t)push_offset);
+   return (uint32_t)MIN2(ALIGN_POT(bytes, 16ull), (uint64_t)full_size);
 }
 
 /* Compute the trimmed root descriptor upload size for a shader stage: its
@@ -88,8 +90,8 @@ hk_shader_root_descriptor_size(const nir_shader *nir,
                                unsigned set_count, unsigned sets_offset,
                                unsigned push_offset, unsigned full_size)
 {
-   const unsigned bytes = hk_nir_root_size(nir, full_size);
-   return MAX2(MIN2(ALIGN_POT(bytes, 16), full_size),
+   const uint64_t bytes = hk_nir_root_size(nir, full_size);
+   return MAX2((uint32_t)MIN2(ALIGN_POT(bytes, 16ull), (uint64_t)full_size),
                hk_shader_root_descriptor_floor(sw_stage, set_count,
                                                sets_offset, push_offset,
                                                full_size));

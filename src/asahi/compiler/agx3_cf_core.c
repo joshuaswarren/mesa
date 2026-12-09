@@ -58,7 +58,7 @@ agx3_cf_icmp_reg16(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
    const bool c = enc == AGX_ISA_ENCODING_AGX3C;
    if ((!agx3b(enc) && !c) || !icond_ok(cond) || !slot_ok(slot) || !src ||
        !hints || !out || !len ||
-       (c ? (wait_mask >> 8) != 0 : (wait_mask != 0 && wait_mask != 32)))
+       (c ? (wait_mask >> 8) != 0 : (wait_mask >> 6) != 0))
       return false;
    for (unsigned i = 0; i < 2; ++i)
       if (src[i] >= 256 || (hints[i].cache && hints[i].discard))
@@ -73,14 +73,10 @@ agx3_cf_icmp_reg16(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
       KV(26,hints[1].cache), KV(28,hints[1].discard), KV(29,sign_extend),
    };
    unsigned n = 10;
-   if (c) {
-      for (unsigned i = 0; i < 8; ++i)
-         if (wait_mask & (1u << i))
-            fields[n++] = (struct agx3_field_kv)KV(34 + i, 1);
-   } else {
-      fields[n++] = (struct agx3_field_kv)KV(39, wait_mask == 32);
-   }
-   for (unsigned ep = 0; ep < 2; ++ep)
+   const unsigned wait_bits = c ? 8u : 6u;
+   for (unsigned i = 0; i < wait_bits; ++i)
+      fields[n++] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
+   for (unsigned ep = 0; ep < 3u; ++ep)
       if (agx3_bind_compose(enc, AGX3_MN_icmp, ep, base, c ? 6 : 4, fields, n, out,
                             len))
          return true;
@@ -91,9 +87,11 @@ bool
 agx3_cf_icmp_width_m5(enum agx3_cf_icond cond, unsigned slot,
                       const uint16_t src[2], const bool half[2],
                       const struct agx3_cf_source_hints hints[2],
+                      uint16_t wait_mask,
                       uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len)
 {
-   if (!icond_ok(cond) || !slot_ok(slot) || !src || !half || !hints || !out || !len)
+   if (!icond_ok(cond) || !slot_ok(slot) || !src || !half || !hints ||
+       !out || !len || wait_mask > 0xff)
       return false;
    for (unsigned i = 0; i < 2; ++i)
       if (src[i] >= 256 || (!half[i] && (src[i] & 1)) ||
@@ -104,13 +102,15 @@ agx3_cf_icmp_width_m5(enum agx3_cf_icond cond, unsigned slot,
       KV(9,2), KV(10,half[0]?1:2), KV(24,2), KV(25,half[1]?1:2),
       KV(32,3), KV(33,82),
    };
-   const struct agx3_field_kv fields[] = {
+   struct agx3_field_kv fields[18] = {
       KV(2,src[0]), KV(17,src[1]), KV(31,slot), KV(42,cond),
       KV(11,hints[0].cache), KV(13,hints[0].discard), KV(14,sign && half[0]),
       KV(26,hints[1].cache), KV(28,hints[1].discard), KV(29,sign && half[1]),
    };
+   for (unsigned i = 0; i < 8; ++i)
+      fields[10 + i] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
    for (unsigned ep = 0; ep < 3; ++ep)
-      if (agx3_bind_compose(AGX_ISA_ENCODING_AGX3C,AGX3_MN_icmp,ep,base,6,fields,10,out,len))
+      if (agx3_bind_compose(AGX_ISA_ENCODING_AGX3C,AGX3_MN_icmp,ep,base,6,fields,18,out,len))
          return true;
    return false;
 }
@@ -213,7 +213,7 @@ agx3_cf_icmp_imm16_runtime(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
    if ((!agx3b(enc) && !gpu1) || !icond_ok(cond) || !slot_ok(slot) ||
        src >= 256 ||
        !out || !len || (hint.cache && hint.discard) ||
-       (gpu1 ? wait_mask > 255 : (wait_mask != 0 && wait_mask != 32)))
+       (gpu1 ? wait_mask > 255 : wait_mask > 0x3f))
       return false;
    if (gpu1) {
       const bool sign = cond == AGX3_CF_ICOND_SLT || cond == AGX3_CF_ICOND_SGT;
@@ -236,21 +236,27 @@ agx3_cf_icmp_imm16_runtime(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
       const struct agx3_field_kv base[] = {
          KV(9, 2), KV(10, 1), KV(24, 1), KV(25, 1),
       };
-      const struct agx3_field_kv fields[] = {
+      struct agx3_field_kv fields[10] = {
          KV(2, src), KV(16, imm), KV(42, cond), KV(31, slot),
-         KV(39, wait_mask == 32),
       };
-      return agx3_bind_compose(enc, AGX3_MN_icmp, 0, base, 4, fields, 5, out,
-                               len);
+      for (unsigned i = 0; i < 6; ++i)
+         fields[4 + i] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
+      if (agx3_bind_compose(enc, AGX3_MN_icmp, 0, base, 4, fields, 10, out, len))
+         return true;
+      return agx3_bind_compose(enc, AGX3_MN_icmp, 2, base, 4, fields, 10, out, len);
    }
    const struct agx3_field_kv base[] = {
-      KV(9,2), KV(10,1), KV(14,1), KV(24,1), KV(25,1), KV(32,3), KV(33,82),
+      KV(9,2), KV(10,1), KV(14,1), KV(24,1), KV(25,1),
    };
-   const struct agx3_field_kv fields[] = {
+   struct agx3_field_kv fields[12] = {
       KV(2,src), KV(16,imm), KV(42,cond), KV(31,slot), KV(11,hint.cache),
-      KV(13,hint.discard), KV(39,wait_mask == 32),
+      KV(13,hint.discard),
    };
-   return agx3_bind_compose(enc,AGX3_MN_icmp,1,base,gpu1 ? 7 : 5,fields,7,out,len);
+   for (unsigned i = 0; i < 6; ++i)
+      fields[6 + i] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
+   if (agx3_bind_compose(enc, AGX3_MN_icmp, 1, base, 5, fields, 12, out, len))
+      return true;
+   return agx3_bind_compose(enc, AGX3_MN_icmp, 2, base, 5, fields, 12, out, len);
 }
 
 /* G18G only: agx3_cf_icmp_imm16_runtime() as the G18G layer emits it on
@@ -699,7 +705,7 @@ bool agx3_cf_fcmp_zero_imm(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,
       KV(34,or_nan),KV(35,slot),KV(46,(unsigned)cond+(or_nan?4:0)),
    };
    for(unsigned i=0;i<(m5?8:6);i++)fields[7+i]=(struct agx3_field_kv)KV(38+i,!!(wait_mask&(1u<<i)));
-   for(unsigned ep=0;ep<=(m5?3:1);ep++)
+   for(unsigned ep=0;ep<=(m5?3:2);ep++)
       if(agx3_bind_compose(enc,AGX3_MN_fcmp,ep,base,m5?6:4,fields,m5?15:13,out,len))return true;
    return false;
 }
@@ -716,4 +722,192 @@ bool agx3_cf_fcmp_zero(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,
 {
    return agx3_cf_fcmp_zero_imm(enc, cond, or_nan, slot, source, source_16, 0,
                                 hint, wait_mask, out, len);
+}
+
+bool
+agx3_cf_icmp_reg_wait(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
+                      unsigned slot, uint16_t src0, uint16_t src1,
+                      uint16_t wait_mask, uint8_t out[AGX3_CF_MAX_LENGTH],
+                      uint8_t *len)
+{
+   if (wait_mask == 0)
+      return agx3_cf_icmp_reg(enc, cond, slot, src0, src1, out, len);
+   const bool c = enc == AGX_ISA_ENCODING_AGX3C;
+   if ((!agx3b(enc) && !c) || !icond_ok(cond) || !slot_ok(slot) ||
+       src0 >= 256 || src1 >= 256 || (src0 & 1) || (src1 & 1) ||
+       !out || !len || (wait_mask >> (c ? 8 : 6)))
+      return false;
+   const struct agx3_field_kv base[] = {KV(9, 2),  KV(10, 2), KV(24, 2),
+                                        KV(25, 2), KV(32, 3), KV(33, 82)};
+   struct agx3_field_kv ov[12] = {KV(2, src0), KV(17, src1), KV(42, cond),
+                                  KV(31, slot)};
+   unsigned n = 4;
+   for (unsigned i = 0; i < (c ? 8u : 6u); ++i)
+      ov[n++] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
+   return agx3_bind_compose(enc, AGX3_MN_icmp, 2, base, c ? 6 : 4, ov, n, out,
+                            len);
+}
+
+bool
+agx3_cf_icmp_imm_wait(enum agx_isa_encoding enc, enum agx3_cf_icond cond,
+                      unsigned slot, uint16_t src0, uint8_t imm,
+                      uint16_t wait_mask, uint8_t out[AGX3_CF_MAX_LENGTH],
+                      uint8_t *len)
+{
+   if (wait_mask == 0)
+      return agx3_cf_icmp_imm(enc, cond, slot, src0, imm, out, len);
+   const bool c = enc == AGX_ISA_ENCODING_AGX3C;
+   if ((!agx3b(enc) && !c) || !icond_ok(cond) || !slot_ok(slot) ||
+       src0 >= 256 || (src0 & 1) || !out || !len ||
+       (wait_mask >> (c ? 8 : 6)))
+      return false;
+   const struct agx3_field_kv base[] = {KV(9, 2),  KV(10, 2), KV(24, 1),
+                                        KV(25, 1), KV(32, 3), KV(33, 82)};
+   struct agx3_field_kv ov[12] = {KV(2, src0), KV(16, imm), KV(42, cond),
+                                  KV(31, slot)};
+   unsigned n = 4;
+   for (unsigned i = 0; i < (c ? 8u : 6u); ++i)
+      ov[n++] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
+   return agx3_bind_compose(enc, AGX3_MN_icmp, 2, base, c ? 6 : 4, ov, n, out,
+                            len);
+}
+
+bool
+agx3_cf_icmp_reg_uniform32_wait(enum agx_isa_encoding enc,
+                                enum agx3_cf_icond cond, unsigned slot,
+                                uint16_t src0, uint16_t uniform,
+                                struct agx3_cf_source_hints hint,
+                                uint16_t wait_mask,
+                                uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len)
+{
+   if (wait_mask == 0)
+      return agx3_cf_icmp_reg_uniform32(enc, cond, slot, src0, uniform, hint,
+                                        out, len);
+   const bool c = enc == AGX_ISA_ENCODING_AGX3C;
+   if ((!agx3b(enc) && !c) || !icond_ok(cond) || !slot_ok(slot) ||
+       src0 >= 256 || (src0 & 1) || uniform >= 256 || (uniform & 1) ||
+       (hint.cache && hint.discard) || !out || !len ||
+       (wait_mask >> (c ? 8 : 6)))
+      return false;
+   const struct agx3_field_kv base[] = {KV(9, 2),  KV(10, 2), KV(24, 3),
+                                        KV(25, 2), KV(32, 3), KV(33, 82)};
+   struct agx3_field_kv ov[14] = {
+      KV(2, src0), KV(18, uniform), KV(31, slot), KV(42, cond),
+      KV(11, hint.cache), KV(13, hint.discard),
+   };
+   unsigned n = 6;
+   for (unsigned i = 0; i < (c ? 8u : 6u); ++i)
+      ov[n++] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
+   return agx3_bind_compose(enc, AGX3_MN_icmp, 2, base, c ? 6 : 4, ov, n, out,
+                            len);
+}
+
+bool
+agx3_cf_icmp_uniform_imm_wait(enum agx_isa_encoding enc,
+                              enum agx3_cf_icond cond, unsigned slot,
+                              uint16_t uniform, uint8_t imm,
+                              uint16_t wait_mask,
+                              uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len)
+{
+   if (wait_mask == 0)
+      return agx3_cf_icmp_uniform_imm(enc, cond, slot, uniform, imm, out, len);
+   const bool c = enc == AGX_ISA_ENCODING_AGX3C;
+   if ((!agx3b(enc) && !c) || !icond_ok(cond) || !slot_ok(slot) ||
+       uniform >= 256 || (uniform & 1) || !out || !len ||
+       (wait_mask >> (c ? 8 : 6)))
+      return false;
+   const struct agx3_field_kv base[] = {KV(9, 3),  KV(10, 2), KV(24, 1),
+                                        KV(25, 1), KV(32, 3), KV(33, 82)};
+   struct agx3_field_kv ov[12] = {KV(3, uniform), KV(16, imm), KV(42, cond),
+                                  KV(31, slot)};
+   unsigned n = 4;
+   for (unsigned i = 0; i < (c ? 8u : 6u); ++i)
+      ov[n++] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
+   return agx3_bind_compose(enc, AGX3_MN_icmp, 2, base, c ? 6 : 4, ov, n, out,
+                            len);
+}
+
+bool
+agx3_cf_fcmp_reg_wait(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,
+                      bool or_nan, unsigned slot, uint16_t src0, uint16_t src1,
+                      uint16_t wait_mask, uint8_t out[AGX3_CF_MAX_LENGTH],
+                      uint8_t *len)
+{
+   if (wait_mask == 0)
+      return agx3_cf_fcmp_reg(enc, cond, or_nan, slot, src0, src1, out, len);
+   const bool c = enc == AGX_ISA_ENCODING_AGX3C;
+   if ((!agx3b(enc) && !c) || !fcond_ok(cond) || !slot_ok(slot) ||
+       src0 >= 256 || src1 >= 256 || (src0 & 1) || (src1 & 1) ||
+       !out || !len || (wait_mask >> (c ? 8 : 6)))
+      return false;
+   uint64_t fcond = cond;
+   if (or_nan && cond == AGX3_CF_FCOND_LT)
+      fcond = 5;
+   else if (or_nan && cond == AGX3_CF_FCOND_GT)
+      fcond = 6;
+   else if (or_nan)
+      return false;
+   const struct agx3_field_kv base[] = {KV(9, 2),  KV(10, 2), KV(26, 2),
+                                        KV(27, 2), KV(36, 3), KV(37, 69)};
+   struct agx3_field_kv ov[13] = {
+      KV(2, src0), KV(19, src1), KV(46, fcond), KV(34, or_nan ? 1 : 0),
+      KV(35, slot),
+   };
+   unsigned n = 5;
+   for (unsigned i = 0; i < (c ? 8u : 6u); ++i)
+      ov[n++] = (struct agx3_field_kv)KV(38 + i, !!(wait_mask & (1u << i)));
+   return agx3_bind_compose(enc, AGX3_MN_fcmp, 2, base, c ? 6 : 4, ov, n, out,
+                            len);
+}
+
+bool
+agx3_cf_fcmp_reg_neg_wait(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,
+                          bool or_nan, unsigned slot, const uint16_t src_in[2],
+                          const bool neg_in[2],
+                          const struct agx3_cf_source_hints hints_in[2],
+                          uint16_t wait_mask, uint8_t out[AGX3_CF_MAX_LENGTH],
+                          uint8_t *len)
+{
+   if (wait_mask == 0)
+      return agx3_cf_fcmp_reg_neg(enc, cond, or_nan, slot, src_in, neg_in,
+                                  hints_in, out, len);
+   if (enc != AGX_ISA_ENCODING_AGX3C || !src_in || !neg_in || !hints_in ||
+       !out || !len || !slot_ok(slot) || wait_mask > 0xff ||
+       (cond != AGX3_CF_FCOND_LT && cond != AGX3_CF_FCOND_GT &&
+        cond != AGX3_CF_FCOND_EQ) ||
+       (neg_in[0] == neg_in[1]) || src_in[0] >= 256 || src_in[1] >= 256 ||
+       (src_in[0] & 1) || (src_in[1] & 1) ||
+       (hints_in[0].cache && hints_in[0].discard) ||
+       (hints_in[1].cache && hints_in[1].discard))
+      return false;
+
+   uint16_t src[2] = {src_in[0], src_in[1]};
+   struct agx3_cf_source_hints hints[2] = {hints_in[0], hints_in[1]};
+   if (neg_in[0]) {
+      const uint16_t tmp = src[0];
+      src[0] = src[1];
+      src[1] = tmp;
+      const struct agx3_cf_source_hints hint = hints[0];
+      hints[0] = hints[1];
+      hints[1] = hint;
+      if (cond != AGX3_CF_FCOND_EQ)
+         cond = cond == AGX3_CF_FCOND_LT ? AGX3_CF_FCOND_GT
+                                         : AGX3_CF_FCOND_LT;
+   }
+   const struct agx3_field_kv m5_base[] = {
+      KV(9, 2), KV(10, 2), KV(26, 2), KV(27, 2), KV(36, 3), KV(37, 69),
+   };
+   struct agx3_field_kv ov[18] = {
+      KV(2, src[0]), KV(11, hints[0].cache), KV(13, hints[0].discard),
+      KV(19, src[1]), KV(28, hints[1].cache), KV(30, hints[1].discard),
+      KV(32, 1), KV(35, slot),
+      KV(46, (unsigned)cond + (or_nan && cond != AGX3_CF_FCOND_EQ ? 4 : 0)),
+      KV(34, or_nan),
+   };
+   for (unsigned i = 0; i < 8; ++i)
+      ov[10 + i] = (struct agx3_field_kv)KV(38 + i, !!(wait_mask & (1u << i)));
+   for (unsigned ep = 0; ep < 4; ++ep)
+      if (agx3_bind_compose(enc, AGX3_MN_fcmp, ep, m5_base, 6, ov, 18, out, len))
+         return true;
+   return false;
 }

@@ -410,7 +410,7 @@ permute_matrix(nir_builder *b, nir_def *value, struct cmat_layout from,
  */
 static nir_deref_instr *
 matrix_memory_at(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
-                 unsigned skip)
+                 unsigned skip, bool robust_ssbo)
 {
    const bool store = intr->intrinsic == nir_intrinsic_cmat_store;
    struct glsl_cmat_description desc = matrix_desc(intr->src[store ? 1 : 0]);
@@ -421,16 +421,58 @@ matrix_memory_at(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
    if (nir_intrinsic_matrix_layout(intr) == GLSL_MATRIX_LAYOUT_COLUMN_MAJOR) {
       nir_def *tmp = row; row = col; col = tmp;
    }
-   unsigned bits = ptr->def.bit_size;
+   const unsigned bits = ptr->def.bit_size;
+   const unsigned ptr_elem_bytes =
+      glsl_get_vector_elements(ptr->type) * glsl_get_bit_size(ptr->type) / 8;
+   const unsigned elem_bytes = glsl_base_type_bit_size(desc.element_type) / 8;
+
+   /* Storage-buffer bounded addresses carry a 32-bit byte offset; plain 32-bit
+    * row * stride * ptr_elem_bytes + col * elem_bytes + base arithmetic can
+    * wrap back into bounds for large strides or offsets. Compute the byte
+    * offset in 64 bits and saturate overflows to UINT32_MAX - (elem_bytes - 1),
+    * which always fails both load and store bounds checks. */
+   if (robust_ssbo && bits == 32 && nir_deref_mode_is(ptr, nir_var_mem_ssbo)) {
+      nir_def *base32 = nir_deref_buffer_offset(b, 32, &ptr->def);
+      nir_def *base64 = nir_u2u64(b, base32);
+      nir_def *stride_src = intr->src[2].ssa;
+      nir_def *stride64 = nir_u2u64(b, stride_src);
+      nir_def *stride_ok =
+         stride_src->bit_size > 32
+            ? nir_ior(b, nir_ieq_imm(b, row, 0),
+                      nir_ule_imm(b, stride64, UINT32_MAX))
+            : nir_imm_true(b);
+      nir_def *row_bytes =
+         nir_imul_imm(b, nir_imul(b, nir_u2u64(b, row), stride64),
+                      ptr_elem_bytes);
+      nir_def *col_bytes =
+         nir_imul_imm(b, nir_u2u64(b, nir_iadd_imm(b, col, skip)), elem_bytes);
+      nir_def *delta64 = nir_iadd(b, row_bytes, col_bytes);
+      nir_def *total64 = nir_iadd(b, base64, delta64);
+      const uint32_t oob_off = UINT32_MAX - (elem_bytes - 1);
+      nir_def *in_u32 =
+         nir_iand(b, stride_ok, nir_ule_imm(b, total64, oob_off));
+      /* base32 <= oob_off holds for any valid storage-buffer binding offset,
+       * so oob_off - base32 does not underflow and lands at exactly oob_off
+       * after nir_lower_explicit_io adds base32 back. */
+      nir_def *delta32 =
+         nir_bcsel(b, in_u32, nir_u2u32(b, delta64),
+                   nir_isub(b, nir_imm_int(b, oob_off), base32));
+      ptr = nir_build_deref_cast(b, &ptr->def, ptr->modes, glsl_uint8_t_type(),
+                                 1);
+      ptr = nir_build_deref_ptr_as_array(b, ptr, delta32);
+      return nir_build_deref_cast_with_alignment(
+         b, &ptr->def, ptr->modes, glsl_scalar_type(desc.element_type), 0,
+         elem_bytes, 0);
+   }
+
    nir_def *stride = nir_u2uN(b, intr->src[2].ssa, bits);
    nir_def *row_offset = nir_imul(b, nir_u2uN(b, row, bits), stride);
    ptr = nir_build_deref_cast(b, &ptr->def, ptr->modes, ptr->type,
-                              glsl_get_vector_elements(ptr->type) *
-                              glsl_get_bit_size(ptr->type) / 8);
+                              ptr_elem_bytes);
    ptr = nir_build_deref_ptr_as_array(b, ptr, row_offset);
    ptr = nir_build_deref_cast(b, &ptr->def, ptr->modes,
                               glsl_scalar_type(desc.element_type),
-                              glsl_base_type_bit_size(desc.element_type) / 8);
+                              elem_bytes);
    return nir_build_deref_ptr_as_array(
       b, ptr, nir_u2uN(b, nir_iadd_imm(b, col, skip), bits));
 }
@@ -468,9 +510,10 @@ matrix_rows_aligned(nir_shader *nir, nir_intrinsic_instr *intr, unsigned bytes)
 }
 
 static nir_deref_instr *
-matrix_memory(nir_builder *b, nir_intrinsic_instr *intr, unsigned element)
+matrix_memory(nir_builder *b, nir_intrinsic_instr *intr, unsigned element,
+              bool robust_ssbo)
 {
-   return matrix_memory_at(b, intr, element, 0);
+   return matrix_memory_at(b, intr, element, 0, robust_ssbo);
 }
 
 static nir_def *
@@ -645,7 +688,8 @@ pack_8x8_to_2x32(nir_builder *b, nir_def *v)
 
 static bool
 lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
-                   bool native_f16_accum8, bool widen_bf16_inputs)
+                   bool native_f16_accum8, bool widen_bf16_inputs,
+                   bool robust_ssbo)
 {
    if (instr->type == nir_instr_type_deref) {
       nir_deref_instr *deref = nir_instr_as_deref(instr);
@@ -667,6 +711,9 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
    case nir_intrinsic_cmat_store: {
       bool store = intr->intrinsic == nir_intrinsic_cmat_store;
       struct glsl_cmat_description desc = matrix_desc(intr->src[store ? 1 : 0]);
+      nir_deref_instr *mem_ptr = nir_src_as_deref(intr->src[store ? 0 : 1]);
+      const bool ssbo_robust =
+         robust_ssbo && nir_deref_mode_is(mem_ptr, nir_var_mem_ssbo);
       nir_def *data = store ? load_matrix(b, intr->src[1]) : NULL;
       nir_def *values[8];
       unsigned count = desc.rows * desc.cols / 32;
@@ -691,6 +738,14 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        */
       if (k_relabelled(desc))
          layout_run(matrix_layout(desc), row_major, &width, &component_step);
+      /* With robust storage buffer access, keep every SSBO load/store scalar
+       * in the matrix element type so nir_lower_explicit_io bounds-checks each
+       * element individually and never widens a 16-bit pair to a 32-bit word
+       * check across an odd 2-byte buffer end. */
+      if (ssbo_robust) {
+         width = 1;
+         component_step = 1;
+      }
       unsigned component_mask = (width - 1) * component_step;
       /* Where rows start 4-byte aligned, the seven columns a lane reads of a
        * row (below) are among the eight elements of four 32-bit words that
@@ -701,12 +756,12 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * the order of the operand registers: half the loads of the 16-bit
        * loads below.
        */
-      if (!store && alternate &&
+      if (!store && alternate && !ssbo_robust &&
           glsl_base_type_bit_size(desc.element_type) == 16 &&
           matrix_rows_aligned(b->shader, intr, 4)) {
          nir_def *lane = nir_load_subgroup_invocation(b);
          for (unsigned i = 0; i < count; i += 4) {
-            nir_deref_instr *first = matrix_memory(b, intr, i);
+            nir_deref_instr *first = matrix_memory(b, intr, i, false);
             nir_def *col = matrix_col(b, lane, desc, i);
             /* Index the row in words, so the byte offset is a multiple of
              * the word size term by term: the shared offset then divides
@@ -741,11 +796,11 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * Neither reads outside the lane's seven columns. A store cannot
        * overlap its neighbours' columns and stays scalar.
        */
-      if (!store && alternate) {
+      if (!store && alternate && !ssbo_robust) {
          unsigned bytes = glsl_base_type_bit_size(desc.element_type) / 8;
          for (unsigned i = 0; i < count; i += 4) {
             for (unsigned half = 0; half < 2; ++half) {
-               nir_deref_instr *ptr = matrix_memory_at(b, intr, i, half * 3);
+               nir_deref_instr *ptr = matrix_memory_at(b, intr, i, half * 3, false);
                ptr = nir_build_deref_cast_with_alignment(
                   b, &ptr->def, ptr->modes,
                   glsl_vector_type(desc.element_type, 4), 0, bytes, 0);
@@ -761,7 +816,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       for (unsigned i = 0; i < count; ++i) {
          if (i & component_mask)
             continue;
-         nir_deref_instr *ptr = matrix_memory(b, intr, i);
+         nir_deref_instr *ptr = matrix_memory(b, intr, i, ssbo_robust);
          if (width > 1) {
             unsigned align = width * glsl_base_type_bit_size(desc.element_type) / 8;
             ptr = nir_build_deref_cast_with_alignment(b, &ptr->def, ptr->modes,
@@ -969,7 +1024,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
 
 bool
 agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
-                   bool widen_bf16_inputs)
+                   bool widen_bf16_inputs, bool robust_ssbo)
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
       return false;
@@ -987,7 +1042,7 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
       nir_foreach_block_reverse_safe(block, impl) {
          nir_foreach_instr_reverse_safe(instr, block)
             lower_matrix_instr(&b, instr, types, native_f16_accum8,
-                               widen_bf16_inputs);
+                               widen_bf16_inputs, robust_ssbo);
       }
       nir_progress(true, impl, nir_metadata_control_flow);
    }

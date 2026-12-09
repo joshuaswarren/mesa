@@ -118,8 +118,9 @@ libagx_lower_txf_robustness(constant struct agx_texture_packed *ptr,
       valid &= layer < (linear ? d.depth_linear : d.depth);
    }
 
-   /* The maximum tail offset is 0xF so by returning 0xFFF0 for out-of-bounds we
-    * stay under 0xFFFF and keep robustness after offsetting.
+   /* 0xFFF0 exceeds every 2D/3D/array texture width and stays below 0xFFFF
+    * even after a small texelFetchOffset, giving an out-of-bounds hardware
+    * fetch. Buffer textures are lowered separately in lower_buffer_texture().
     */
    return valid ? x : 0xFFF0;
 }
@@ -637,8 +638,9 @@ libagx_lower_txf_robustness_gen10(constant struct agx_texture_gen10_packed *ptr,
       valid &= layer < (linear ? d.depth_linear : d.depth);
    }
 
-   /* The maximum tail offset is 0xF so by returning 0xFFF0 for out-of-bounds we
-    * stay under 0xFFFF and keep robustness after offsetting.
+   /* 0xFFF0 exceeds every 2D/3D/array texture width and stays below 0xFFFF
+    * even after a small texelFetchOffset, giving an out-of-bounds hardware
+    * fetch. Buffer textures are lowered separately in lower_buffer_texture().
     */
    return valid ? x : 0xFFF0;
 }
@@ -664,8 +666,9 @@ libagx_lower_txf_robustness_gen9(constant struct agx_texture_gen9_packed *ptr,
       valid &= layer < (linear ? d.depth_linear : d.depth);
    }
 
-   /* The maximum tail offset is 0xF so by returning 0xFFF0 for out-of-bounds we
-    * stay under 0xFFFF and keep robustness after offsetting.
+   /* 0xFFF0 exceeds every 2D/3D/array texture width and stays below 0xFFFF
+    * even after a small texelFetchOffset, giving an out-of-bounds hardware
+    * fetch. Buffer textures are lowered separately in lower_buffer_texture().
     */
    return valid ? x : 0xFFF0;
 }

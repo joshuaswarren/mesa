@@ -835,6 +835,8 @@ vk_queue_submit_final(struct vk_queue *queue,
     * state, and any concurrent consume wins over vk_sync_note_pending().
     */
    STACK_ARRAY(uint64_t, pending_tokens, submit->signal_count);
+   if (unlikely(!pending_tokens))
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
    for (uint32_t i = 0; i < submit->signal_count; i++) {
       if (submit->signals[i].sync != NULL) {
          vk_sync_note_gpu_signal(submit->signals[i].sync);
@@ -1022,6 +1024,8 @@ vk_queue_wait_pending(struct vk_device *device,
       return VK_SUCCESS;
 
    STACK_ARRAY(struct vk_sync_wait, pending_waits, wait_count - first_unknown);
+   if (unlikely(!pending_waits))
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    uint32_t pending_count = 0;
    for (uint32_t i = first_unknown; i < wait_count; i++) {
       if (!vk_sync_wait_is_known_pending(waits[i].sync, waits[i].wait_value))

@@ -339,6 +339,9 @@ test_memory_budget_multi_pdev(void)
 
    usage_a.used[0] = GIB(2);
    usage_b.used[0] = GIB(1);
+   /* The budget leaves out the free memory vkAllocateMemory keeps,
+    * max(1 GiB, 2% of RAM). */
+   const uint64_t free_B = fake_avail_ram_B - fake_total_ram_B / 50;
 
    for (unsigned iter = 0; iter < 2; iter++) {
       VkPhysicalDeviceMemoryBudgetPropertiesEXT budget_a = {
@@ -355,7 +358,7 @@ test_memory_budget_multi_pdev(void)
       assert(budget_a.heapBudget[0] > 0);
       assert(budget_a.heapBudget[0] <= props_a.memoryProperties.memoryHeaps[0].size);
       uint64_t expected_a = vk_physical_device_heap_budget(
-         fake_avail_ram_B, 0.9f * pdev_a.sysmem_heap_percent,
+         free_B, 0.9f * pdev_a.sysmem_heap_percent,
          pdev_a.mem_heaps[0].size, usage_a.used[0]);
       assert(budget_a.heapBudget[0] == expected_a);
 
@@ -373,7 +376,7 @@ test_memory_budget_multi_pdev(void)
       assert(budget_b.heapBudget[0] > 0);
       assert(budget_b.heapBudget[0] <= props_b.memoryProperties.memoryHeaps[0].size);
       uint64_t expected_b = vk_physical_device_heap_budget(
-         fake_avail_ram_B, 0.9f * 1.0f, pdev_b.mem_heaps[0].size,
+         free_B, 0.9f * 1.0f, pdev_b.mem_heaps[0].size,
          usage_b.used[0]);
       assert(budget_b.heapBudget[0] == MIN2(expected_b, GIB(32)));
    }

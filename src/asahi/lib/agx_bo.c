@@ -207,32 +207,42 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
       MIN2(first_bucket + 1, NR_BO_CACHE_SIZE_BUCKETS - 1);
    const unsigned flag_bucket = agx_flag_bucket_index(flags);
 
-   simple_mtx_lock(&dev->bo_cache.lock);
    struct agx_bo *bo = NULL;
 
-   /* Search the matching power-of-two bucket first (LIFO for exact/same-band
-    * reuse), then the next bucket up where <= 2x oversized BOs can reside. */
-   for (unsigned b = first_bucket; b <= last_bucket && !bo; ++b) {
-      struct list_head *bucket = agx_bucket_at(dev, b, flag_bucket);
-      list_for_each_entry_safe(struct agx_bo, entry, bucket, bucket_link) {
-         if (!agx_bo_cache_entry_fits(entry, size, align, flags))
-            continue;
+   for (;;) {
+      struct agx_bo *candidate = NULL;
+      simple_mtx_lock(&dev->bo_cache.lock);
 
-         agx_bo_cache_remove_locked(dev, entry);
+      /* Search the matching power-of-two bucket first (LIFO for exact/same-band
+       * reuse), then the next bucket up where <= 2x oversized BOs can reside. */
+      for (unsigned b = first_bucket; b <= last_bucket && !candidate; ++b) {
+         struct list_head *bucket = agx_bucket_at(dev, b, flag_bucket);
+         list_for_each_entry_safe(struct agx_bo, entry, bucket, bucket_link) {
+            if (!agx_bo_cache_entry_fits(entry, size, align, flags))
+               continue;
 
-         /* The kernel may have discarded a purgeable BO's contents under
-          * memory pressure. Such a BO is dead: free it below and keep looking. */
-         if (!agx_bo_cache_advise_willneed(dev, entry)) {
-            list_addtail(&entry->bucket_link, &purged);
-            continue;
+            agx_bo_cache_remove_locked(dev, entry);
+            candidate = entry;
+            break;
          }
-
-         /* This one works, use it */
-         bo = entry;
-         break;
       }
+      simple_mtx_unlock(&dev->bo_cache.lock);
+
+      if (!candidate)
+         break;
+
+      /* The kernel may have discarded a purgeable BO's contents under memory
+       * pressure. Reclaim outside bo_cache.lock so MADVISE ioctls never stall
+       * concurrent fetches or puts; free dead BOs below and keep looking. */
+      if (!agx_bo_cache_advise_willneed(dev, candidate)) {
+         list_addtail(&candidate->bucket_link, &purged);
+         continue;
+      }
+
+      /* This one works, use it */
+      bo = candidate;
+      break;
    }
-   simple_mtx_unlock(&dev->bo_cache.lock);
 
    if (!list_is_empty(&purged)) {
       /* Match the unreference lock order: bo_map_lock, then the cache. */
@@ -711,7 +721,8 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
 int
 agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
 {
-   assert(bo != NULL && bo->va != NULL && !(bo->va->flags & AGX_VA_USC));
+   assert(bo != NULL && bo->va != NULL &&
+          !(bo->va->flags & (AGX_VA_USC | AGX_VA_EXTRA)));
 
    if (likely(p_atomic_read(&bo->ro_shadow_bound)))
       return 0;
@@ -840,16 +851,19 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       /* A winsys with its own VA allocator does not use these heaps, and
        * printing their untouched sizes would name the wrong resource. */
       {
-         simple_mtx_lock(&dev->vma_lock);
+         simple_mtx_lock(&dev->usc_vma_lock);
          const uint64_t usc_free = dev->usc_heap.free_size;
-         const uint64_t main_free = dev->main_heap.free_size;
+         simple_mtx_unlock(&dev->usc_vma_lock);
+         simple_mtx_lock(&dev->vma_lock);
+         const uint64_t main_free = dev->main_heap.free_size +
+            (dev->extra_heap_initialized ? dev->extra_heap.free_size : 0);
          simple_mtx_unlock(&dev->vma_lock);
 
          fprintf(stderr,
                  "; free USC window %#" PRIx64 " of %#" PRIx64
                  ", free user heap %#" PRIx64 " of %#" PRIx64,
                  usc_free, AGX_USC_WINDOW_SIZE, main_free,
-                 dev->main_heap_size);
+                 dev->main_heap_size + dev->extra_heap_size);
       }
 
       fputc('\n', stderr);
@@ -870,6 +884,11 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       memset(map, 0, bo->size);
    }
 
+   agx_bo_trace(dev,
+                "C handle=%u va=%#" PRIx64 " size=%#zx flags=%#x reused=%d "
+                "label=%s",
+                bo->uapi_handle, bo->va ? bo->va->addr : 0, bo->size, flags,
+                reused, label ? label : "-");
    return agx_bo_publish(dev, bo, label);
 }
 

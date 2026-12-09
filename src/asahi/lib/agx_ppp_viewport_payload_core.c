@@ -9,6 +9,19 @@
 #include <string.h>
 
 static bool
+ranges_overlap(const void *a, size_t a_len, const void *b, size_t b_len)
+{
+   if (!a || !b || a_len == 0 || b_len == 0)
+      return false;
+
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   if (a_start <= b_start)
+      return (b_start - a_start) < a_len;
+   return (a_start - b_start) < b_len;
+}
+
+static bool
 agx_ppp_viewport_header_layout(enum agx_chip chip, uint32_t *base_header,
                                unsigned *count_shift)
 {
@@ -52,34 +65,40 @@ agx_ppp_viewport_payload_core_pack(
    enum agx_chip chip, const struct agx_ppp_viewport_payload_fields *fields,
    struct agx_ppp_viewport_payload_core *out)
 {
-   if (out)
-      memset(out, 0, sizeof(*out));
-
-   if (!out || !fields || !agx_ppp_viewport_payload_core_supported(chip) ||
-       fields->viewport_count == 0 ||
-       fields->viewport_count > AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS)
+   if (!out)
       return false;
+
+   if (fields && ranges_overlap(fields, sizeof(*fields), out, sizeof(*out)))
+      return false;
+
+   if (!fields || !agx_ppp_viewport_payload_core_supported(chip) ||
+       fields->viewport_count == 0 ||
+       fields->viewport_count > AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS) {
+      memset(out, 0, sizeof(*out));
+      return false;
+   }
 
    uint32_t base_header;
    unsigned shift;
-   if (!agx_ppp_viewport_header_layout(chip, &base_header, &shift))
+   if (!agx_ppp_viewport_header_layout(chip, &base_header, &shift)) {
+      memset(out, 0, sizeof(*out));
       return false;
+   }
 
+   struct agx_ppp_viewport_payload_core staged = {0};
    const uint32_t header = base_header |
                            ((uint32_t)(fields->viewport_count - 1) << shift);
    size_t offset = 0;
 
-   agx_store_le32(&out->bytes[offset], header);
+   agx_store_le32(&staged.bytes[offset], header);
    offset += 4;
 
    for (unsigned i = 0; i < fields->viewport_count; ++i) {
-      agx_store_le64(&out->bytes[offset],
-                                  fields->region_clip_raw[i]);
+      agx_store_le64(&staged.bytes[offset], fields->region_clip_raw[i]);
       offset += 8;
    }
 
-   agx_store_le32(&out->bytes[offset],
-                               fields->viewport_control_raw);
+   agx_store_le32(&staged.bytes[offset], fields->viewport_control_raw);
    offset += 4;
 
    for (unsigned i = 0; i < fields->viewport_count; ++i) {
@@ -91,7 +110,7 @@ agx_ppp_viewport_payload_core_pack(
       };
 
       for (unsigned w = 0; w < 6; ++w) {
-         agx_store_le32(&out->bytes[offset], words[w]);
+         agx_store_le32(&staged.bytes[offset], words[w]);
          offset += 4;
       }
    }
@@ -101,7 +120,8 @@ agx_ppp_viewport_payload_core_pack(
       return false;
    }
 
-   out->length = (uint16_t)offset;
+   staged.length = (uint16_t)offset;
+   *out = staged;
    return true;
 }
 
@@ -110,42 +130,54 @@ agx_ppp_viewport_payload_core_unpack(
    enum agx_chip chip, const void *bytes, size_t size,
    struct agx_ppp_viewport_payload_fields *fields)
 {
-   if (fields)
-      memset(fields, 0, sizeof(*fields));
-
-   if (!bytes || !fields || !agx_ppp_viewport_payload_core_supported(chip) ||
-       size < sizeof(uint32_t))
+   if (!fields)
       return false;
 
-   const uint8_t *raw = bytes;
+   if (!bytes || !agx_ppp_viewport_payload_core_supported(chip) ||
+       size < AGX_PPP_VIEWPORT_PAYLOAD_MIN_LENGTH ||
+       size > AGX_PPP_VIEWPORT_PAYLOAD_MAX_LENGTH) {
+      memset(fields, 0, sizeof(*fields));
+      return false;
+   }
+
    uint32_t base_header;
    unsigned shift;
-   if (!agx_ppp_viewport_header_layout(chip, &base_header, &shift))
+   if (!agx_ppp_viewport_header_layout(chip, &base_header, &shift)) {
+      memset(fields, 0, sizeof(*fields));
       return false;
+   }
+
+   uint8_t raw[AGX_PPP_VIEWPORT_PAYLOAD_MAX_LENGTH];
+   memcpy(raw, bytes, size);
 
    const uint32_t count_mask = UINT32_C(0xf) << shift;
    const uint32_t header = agx_load_le32(raw);
 
-   if ((header & ~count_mask) != base_header)
+   if ((header & ~count_mask) != base_header) {
+      memset(fields, 0, sizeof(*fields));
       return false;
+   }
 
    const unsigned viewport_count = ((header & count_mask) >> shift) + 1;
-   if (size != agx_ppp_viewport_payload_length(viewport_count))
+   if (size != agx_ppp_viewport_payload_length(viewport_count)) {
+      memset(fields, 0, sizeof(*fields));
       return false;
+   }
 
-   fields->viewport_count = (uint8_t)viewport_count;
+   struct agx_ppp_viewport_payload_fields staged = {0};
+   staged.viewport_count = (uint8_t)viewport_count;
    size_t offset = 4;
 
    for (unsigned i = 0; i < viewport_count; ++i) {
-      fields->region_clip_raw[i] = agx_load_le64(&raw[offset]);
+      staged.region_clip_raw[i] = agx_load_le64(&raw[offset]);
       offset += 8;
    }
 
-   fields->viewport_control_raw = agx_load_le32(&raw[offset]);
+   staged.viewport_control_raw = agx_load_le32(&raw[offset]);
    offset += 4;
 
    for (unsigned i = 0; i < viewport_count; ++i) {
-      struct agx_ppp_viewport_transform_raw *viewport = &fields->viewports[i];
+      struct agx_ppp_viewport_transform_raw *viewport = &staged.viewports[i];
       uint32_t *const words[6] = {
          &viewport->translate_x, &viewport->scale_x,     &viewport->translate_y,
          &viewport->scale_y,     &viewport->translate_z, &viewport->scale_z,
@@ -162,5 +194,6 @@ agx_ppp_viewport_payload_core_unpack(
       return false;
    }
 
+   *fields = staged;
    return true;
 }

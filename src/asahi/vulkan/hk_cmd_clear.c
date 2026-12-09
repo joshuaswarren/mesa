@@ -21,10 +21,33 @@
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
 
-void
-hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
-               enum pipe_format view_format, const uint32_t *clear_value,
-               const VkImageSubresourceRange *range, bool whole_3d)
+/* libagx_fill_uint4() and libagx_fast_clear() index body/metadata arrays with
+ * 32-bit unsigned offsets. Check whether all layers of a dispatch fit in
+ * uint32_t without wrapping so oversized clears can split across 64-bit base
+ * addresses. */
+static bool
+hk_stride_span_fits_u32(uint64_t elem_count, uint64_t layer_stride,
+                        uint32_t layer_count)
+{
+   if (elem_count == 0 || layer_count == 0)
+      return true;
+   if (elem_count - 1 > UINT32_MAX)
+      return false;
+   if (layer_count == 1)
+      return true;
+   if (layer_stride > UINT32_MAX)
+      return false;
+
+   const uint64_t max_layer_offset = UINT32_MAX - (elem_count - 1);
+   return layer_stride == 0 ||
+          (uint64_t)(layer_count - 1) <= max_layer_offset / layer_stride;
+}
+
+static void
+hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                      enum pipe_format view_format, const uint32_t *clear_value,
+                      const VkImageSubresourceRange *range, bool whole_3d,
+                      bool compressed_only)
 {
    const uint32_t level_count =
       vk_image_subresource_level_count(&image->vk, range);
@@ -40,8 +63,15 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
       last_plane = 0;
    }
 
+   const enum agx_barrier barrier =
+      agx_chip_elide_app_dispatch_barrier(hk_cmd_buffer_device(cmd)->dev.chip)
+         ? AGX_BARRIER_OVERLAP
+         : AGX_BARRIER_ALL;
+
    for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
       struct ail_layout *layout = &image->planes[plane].layout;
+      if (compressed_only && !layout->compressed)
+         continue;
       perf_debug(cmd, "Image clear (%scompressed)",
                  layout->compressed ? "" : "un");
       if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy)) {
@@ -57,6 +87,9 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
 
       for (uint32_t l = 0; l < level_count; l++) {
          const uint32_t level = range->baseMipLevel + l;
+         if (compressed_only &&
+             !ail_is_level_logically_compressed(layout, level))
+            continue;
 
          const VkExtent3D level_extent =
             vk_image_mip_level_extent(&image->vk, level);
@@ -113,17 +146,22 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
             source = (const uint32_t *)scaled_value;
          }
 
-         uint32_t c[4];
-         util_format_pack_rgba(format, c, source, 1);
-
          unsigned blocksize_B = util_format_get_blocksize(format);
          assert(util_is_power_of_two_nonzero(blocksize_B) && blocksize_B <= 16);
-         uint32_t size = ail_get_level_size_B(layout, level);
+         uint64_t size = ail_get_level_size_B(layout, level);
+         if (size == 0 || layer_count == 0)
+            continue;
+         uint64_t size_uint4 = DIV_ROUND_UP(size, 16);
 
-         /* Splat out to 128-bit */
-         uint8_t *bytes = (uint8_t *)c;
-         for (unsigned i = 1; i < 16; ++i) {
-            bytes[i] = bytes[i % blocksize_B];
+         uint32_t c[4] = {0};
+         if (!compressed_only) {
+            util_format_pack_rgba(format, c, source, 1);
+
+            /* Splat out to 128-bit */
+            uint8_t *bytes = (uint8_t *)c;
+            for (unsigned i = 1; i < 16; ++i) {
+               bytes[i] = bytes[i % blocksize_B];
+            }
          }
 
          uint64_t address =
@@ -131,41 +169,109 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
             ail_get_layer_level_B(layout, base_array_layer, level);
 
          assert((layout->layer_stride_B % 16) == 0 && "aligned");
-         uint32_t layer_stride_uint4 = layout->layer_stride_B / 16;
+         const uint64_t layer_stride_uint4_64 = layout->layer_stride_B / 16;
 
          if (ail_is_level_logically_compressed(layout, level)) {
             assert((layout->compression_layer_stride_B % 16) == 0 && "aligned");
-            uint32_t meta_layer_stride_tl =
+            const uint64_t meta_layer_stride_tl_64 =
                layout->compression_layer_stride_B / 8;
 
             uint64_t meta_addr =
                image->planes[plane].addr + layout->metadata_offset_B +
-               (base_array_layer * layout->compression_layer_stride_B) +
+               ((uint64_t)base_array_layer *
+                layout->compression_layer_stride_B) +
                layout->level_offsets_compressed_B[level];
 
             uint32_t word = (uint32_t)ail_tile_mode_solid(format);
-
-            struct agx_grid grid =
-               agx_3d(ail_metadata_width_tl(layout, level),
-                      ail_metadata_height_tl(layout, level), layer_count);
-
+            const uint32_t meta_w = ail_metadata_width_tl(layout, level);
+            const uint32_t meta_h = ail_metadata_height_tl(layout, level);
+            const uint64_t meta_level_tl =
+               (uint64_t)util_next_power_of_two(meta_w) *
+               util_next_power_of_two(meta_h);
             struct ail_tile tilesize = layout->tilesize_el[level];
+            const uint32_t meta_tile_h_log2 =
+               util_logbase2(ail_metadata_tile(layout).height_el);
+            const uint32_t blocksize_log2 = util_logbase2(blocksize_B);
+            const uint32_t samples_log2 = util_logbase2(layout->sample_count_sa);
 
-            libagx_fast_clear(cmd, grid, AGX_BARRIER_ALL, meta_addr, address,
-                              grid.count[0], grid.count[1], tilesize.width_el,
-                              tilesize.height_el, meta_layer_stride_tl,
-                              layer_stride_uint4,
-                              util_logbase2(ail_metadata_tile(layout).height_el),
-                              util_logbase2(blocksize_B),
-                              util_logbase2(layout->sample_count_sa), c[0],
-                              c[1], c[2], c[3], word);
-         } else {
-            libagx_fill_uint4(cmd, agx_2d(DIV_ROUND_UP(size, 16), layer_count),
-                              AGX_BARRIER_ALL, address, layer_stride_uint4,
+            if (hk_stride_span_fits_u32(size_uint4, layer_stride_uint4_64,
+                                        layer_count) &&
+                hk_stride_span_fits_u32(meta_level_tl, meta_layer_stride_tl_64,
+                                        layer_count)) {
+               const uint32_t layer_stride_uint4 =
+                  layer_stride_uint4_64 <= UINT32_MAX
+                     ? (uint32_t)layer_stride_uint4_64
+                     : 0;
+               const uint32_t meta_layer_stride_tl =
+                  meta_layer_stride_tl_64 <= UINT32_MAX
+                     ? (uint32_t)meta_layer_stride_tl_64
+                     : 0;
+               struct agx_grid grid = agx_3d(meta_w, meta_h, layer_count);
+               libagx_fast_clear(cmd, grid, barrier, meta_addr, address,
+                                 meta_w, meta_h, tilesize.width_el,
+                                 tilesize.height_el, meta_layer_stride_tl,
+                                 layer_stride_uint4, meta_tile_h_log2,
+                                 blocksize_log2, samples_log2, c[0], c[1], c[2],
+                                 c[3], word);
+            } else {
+               for (uint32_t layer = 0; layer < layer_count; ++layer) {
+                  const uint64_t layer_meta_addr =
+                     meta_addr +
+                     (uint64_t)layer * layout->compression_layer_stride_B;
+                  const uint64_t layer_addr =
+                     address + (uint64_t)layer * layout->layer_stride_B;
+                  struct agx_grid grid = agx_3d(meta_w, meta_h, 1);
+                  libagx_fast_clear(cmd, grid, barrier, layer_meta_addr,
+                                    layer_addr, meta_w, meta_h,
+                                    tilesize.width_el, tilesize.height_el, 0, 0,
+                                    meta_tile_h_log2, blocksize_log2,
+                                    samples_log2, c[0], c[1], c[2], c[3], word);
+               }
+            }
+         } else if (size_uint4 <= UINT32_MAX &&
+                    hk_stride_span_fits_u32(size_uint4, layer_stride_uint4_64,
+                                            layer_count)) {
+            const uint32_t layer_stride_uint4 =
+               layer_stride_uint4_64 <= UINT32_MAX
+                  ? (uint32_t)layer_stride_uint4_64
+                  : 0;
+            libagx_fill_uint4(cmd, agx_2d((uint32_t)size_uint4, layer_count),
+                              barrier, address, layer_stride_uint4,
                               c[0], c[1], c[2], c[3]);
+         } else {
+            for (uint32_t layer = 0; layer < layer_count; ++layer) {
+               uint64_t chunk_addr =
+                  address + (uint64_t)layer * layout->layer_stride_B;
+               uint64_t remaining = size_uint4;
+               while (remaining > 0) {
+                  const uint32_t chunk =
+                     (uint32_t)MIN2(remaining, (uint64_t)UINT32_MAX);
+                  libagx_fill_uint4(cmd, agx_2d(chunk, 1), barrier,
+                                    chunk_addr, 0, c[0], c[1], c[2], c[3]);
+                  chunk_addr += (uint64_t)chunk * 16;
+                  remaining -= chunk;
+               }
+            }
          }
       }
    }
+}
+
+void
+hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
+               enum pipe_format view_format, const uint32_t *clear_value,
+               const VkImageSubresourceRange *range, bool whole_3d)
+{
+   hk_clear_image_planes(cmd, image, view_format, clear_value, range, whole_3d,
+                         false);
+}
+
+void
+hk_init_zero_compressed_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                              const VkImageSubresourceRange *range)
+{
+   const uint32_t zero[4] = {0};
+   hk_clear_image_planes(cmd, image, PIPE_FORMAT_NONE, zero, range, true, true);
 }
 
 static void
@@ -207,6 +313,7 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
                       const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_image, image, _image);
 
    const VkClearValue value = {.color = *pColor};
@@ -228,7 +335,7 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
     * class for every recorded dependency. */
    uint64_t lo, hi;
    hk_image_va_range(image, &lo, &hi);
-   hk_sync_xfer_begin_dst(cmd, lo, hi, false);
+   hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false, hk_image_att_bloom(&image->vk));
    hk_xfer_clearcolorimage(commandBuffer, _image, imageLayout, pColor, rangeCount, pRanges);
    hk_sync_xfer_end(cmd);
 }
@@ -241,6 +348,7 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
                              const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_copy_pending_drain(cmd);
    VK_FROM_HANDLE(hk_image, image, _image);
 
    const VkClearValue value = {.depthStencil = *pDepthStencil};
@@ -253,7 +361,7 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
     * class for every recorded dependency. */
    uint64_t lo, hi;
    hk_image_va_range(image, &lo, &hi);
-   hk_sync_xfer_begin_dst(cmd, lo, hi, false);
+   hk_sync_xfer_begin_dst_bloom(cmd, lo, hi, false, hk_image_att_bloom(&image->vk));
    hk_xfer_cleardepthstencilimage(commandBuffer, _image, imageLayout, pDepthStencil, rangeCount, pRanges);
    hk_sync_xfer_end(cmd);
 }

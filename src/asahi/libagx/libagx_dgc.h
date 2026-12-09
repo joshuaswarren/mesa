@@ -138,6 +138,12 @@ enum agx_barrier {
     */
    AGX_PREGFX = (1 << 1),
    AGX_POSTGFX = (1 << 2),
+
+   /* Disjoint internal precompiled launch (e.g. consecutive query resets) that
+    * may overlap an immediately preceding AGX_BARRIER_OVERLAP launch in the
+    * same AGX3/M5 CDM stream while leaving a trailing weak ordering barrier at
+    * the end of the batch. */
+   AGX_BARRIER_OVERLAP = (1 << 3),
 };
 
 struct agx_draw {
@@ -960,10 +966,10 @@ static inline uint32_t
 agx_robust_index_available(uint32_t first, uint64_t range_B,
                            enum agx_index_size index_size)
 {
-   const uint64_t start_B = (uint64_t)first << index_size;
-   if (start_B >= range_B)
+   const uint64_t range_el = range_B >> index_size;
+   if (range_el <= first)
       return 0;
-   const uint64_t avail = (range_B - start_B) >> index_size;
+   const uint64_t avail = range_el - first;
    return avail > 0xffffffffu ? 0xffffffffu : (uint32_t)avail;
 }
 
@@ -1121,11 +1127,86 @@ struct libagx_robust_index_draw {
 static_assert(sizeof(struct libagx_robust_index_draw) == 32,
               "robust index batch host/device ABI");
 
+/* A record of a launch that repairs draws of several API commands: as
+ * libagx_robust_index_draw, with the draw's own index binding. The slots of
+ * such draws need not follow one another in the control stream, so each
+ * record's empty-draw link is used as recorded. */
+struct libagx_robust_index_job {
+   uint64_t vdm;
+   uint64_t command;
+   uint64_t empty_draw_jump;
+   uint32_t draw_state_offset;
+   uint32_t render_state_emitted;
+   uint64_t index_buffer;
+   uint64_t index_buffer_range_B;
+};
+static_assert(sizeof(struct libagx_robust_index_job) == 48,
+              "robust index job host/device ABI");
+
+/* G17P indirect mesh draw tail-skip job (libagx_g17p_patch_mesh_skip). */
+struct libagx_g17p_mesh_skip_job {
+   uint64_t patch_addr;
+   uint64_t grid_addr;
+   uint64_t count_addr;
+   uint64_t pred_addr;
+   uint32_t draw_id;
+   uint32_t inverted;
+   uint32_t orig_w0;
+   uint32_t orig_w1;
+   uint32_t skip_w0;
+   uint32_t skip_w1;
+};
+static_assert(sizeof(struct libagx_g17p_mesh_skip_job) == 56,
+              "G17P mesh skip job host/device ABI");
+
+static inline void
+libagx_g17p_patch_mesh_skip_one(CONST struct libagx_g17p_mesh_skip_job *job)
+{
+   /* Check indirect count and conditional rendering before dereferencing
+    * grid_addr: for vkCmdDrawMeshTasksIndirectCountEXT, entries at
+    * draw_id >= *draw_count may lie past the end of the indirect buffer. */
+   bool enabled = true;
+   if (job->count_addr != 0) {
+      CONST uint32_t *draw_count =
+         (CONST uint32_t *)(uintptr_t)job->count_addr;
+      enabled = job->draw_id < *draw_count;
+   }
+   if (enabled && job->pred_addr != 0) {
+      CONST uint32_t *pred = (CONST uint32_t *)(uintptr_t)job->pred_addr;
+      enabled = ((*pred != 0u) != (job->inverted != 0u));
+   }
+
+   bool needs_tail = false;
+   if (enabled) {
+      CONST uint32_t *grid = (CONST uint32_t *)(uintptr_t)job->grid_addr;
+      const uint32_t x = grid[0];
+      const uint32_t y = grid[1];
+      const uint32_t z = grid[2];
+      if (x != 0u && y != 0u && z != 0u) {
+         if (y > 65535u || z > 524287u / y) {
+            needs_tail = true;
+         } else {
+            const uint32_t rows = y * z;
+            needs_tail = x > 524287u / rows;
+         }
+      }
+   }
+
+   GLOBAL uint32_t *dst = (GLOBAL uint32_t *)(uintptr_t)job->patch_addr;
+   dst[0] = needs_tail ? job->orig_w0 : job->skip_w0;
+   dst[1] = needs_tail ? job->orig_w1 : job->skip_w1;
+}
+
 static inline bool
 libagx_robust_index_cmd_is_empty(uint64_t command)
 {
    CONST uint32_t *words = (CONST uint32_t *)(uintptr_t)command;
+#ifdef __OPENCL_VERSION__
+   const uint2 counts = vload2(0, words);
+   return counts.x == 0u || counts.y == 0u;
+#else
    return words[0] == 0u || words[1] == 0u;
+#endif
 }
 
 /* On AGX3 (G15/G16/G17P) and HAL300 (M5/G18G) hardware,
@@ -1144,13 +1225,12 @@ libagx_robust_index_cmd_is_empty(uint64_t command)
 static inline uint64_t
 libagx_robust_index_coalesce_empty_jump(
    CONST struct libagx_robust_index_draw *draws, uint32_t g,
-   uint32_t batch_count, enum agx_chip chip)
+   uint32_t batch_count, enum agx_chip chip, bool empty)
 {
    uint64_t empty_draw_jump = draws[g].empty_draw_jump;
    if (!(agx_chip_native_hal200(chip) ||
          agx_vdm_index_list_direct_is_hal300_inline(chip)) ||
-       batch_count <= 1u || g >= batch_count ||
-       !libagx_robust_index_cmd_is_empty(draws[g].command))
+       batch_count <= 1u || g >= batch_count || !empty)
       return empty_draw_jump;
 
    const uint32_t block = LIBAGX_ROBUST_INDEX_COALESCE_BLOCK;
@@ -1495,6 +1575,9 @@ libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
 #define LIBAGX_LOCAL
 #endif
 
+#define LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED     (1u << 0)
+#define LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE (1u << 1)
+
 struct libagx_indirect_vdm_coalesce_desc {
    struct libagx_indirect_vdm_desc base;
    /* Dense output buffer for coalesced VkDrawIndirectCommand (16B) or
@@ -1504,6 +1587,7 @@ struct libagx_indirect_vdm_coalesce_desc {
    uint64_t sub_vdm_compact;
    /* Byte stride between consecutive 256-draw chunk slices inside base.sub_vdm. */
    uint32_t chunk_vdm_stride_B;
+   /* Bitmask of LIBAGX_INDIRECT_VDM_COALESCE_FLAG_*. */
    uint32_t indexed;
 };
 static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 320,
@@ -1609,7 +1693,8 @@ libagx_indirect_vdm_coalesce_chunk_load(
    if (idx >= count)
       return 0u;
    *cmd_out = libagx_indirect_cmd_load(
-      desc->base.in_buffer, desc->base.in_stride_B, idx, desc->indexed != 0u);
+      desc->base.in_buffer, desc->base.in_stride_B, idx,
+      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED) != 0u);
    return libagx_indirect_cmd_nonempty(*cmd_out) ? 1u : 0u;
 }
 
@@ -1621,11 +1706,17 @@ libagx_indirect_vdm_coalesce_chunk_load(
 static inline void
 libagx_indirect_vdm_coalesce_chunk_classify(
    LIBAGX_LOCAL const struct libagx_indirect_cmd_u32 *sh_cmd, uint32_t lid,
-   uint32_t num_nonempty, uint32_t *is_start_out, uint32_t *is_end_out)
+   uint32_t num_nonempty, bool allow_merge, uint32_t *is_start_out,
+   uint32_t *is_end_out)
 {
    if (lid >= num_nonempty) {
       *is_start_out = 0u;
       *is_end_out = 0u;
+      return;
+   }
+   if (!allow_merge) {
+      *is_start_out = 1u;
+      *is_end_out = 1u;
       return;
    }
    const struct libagx_indirect_cmd_u32 c = sh_cmd[lid];
@@ -1652,7 +1743,8 @@ libagx_indirect_vdm_coalesce_chunk_emit(
    LIBAGX_LOCAL const uint16_t *sh_run_start,
    LIBAGX_LOCAL const uint16_t *sh_run_end)
 {
-   const bool indexed = desc->indexed != 0u;
+   const bool indexed =
+      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED) != 0u;
    const uint32_t cmd_stride_B = indexed ? 20u : 16u;
    const uint32_t wg_start = wg * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE;
 

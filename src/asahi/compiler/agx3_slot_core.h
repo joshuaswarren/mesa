@@ -60,7 +60,7 @@ extern "C" {
  * linear, so emission retires every outstanding generation before a
  * draining control-flow boundary (agx3_slot_cf_kind() in
  * agx3_pack_binary.c). Assignment starts the code after such a boundary from
- * an empty scoreboard, and agx3_slot_retire_at_cf() reports the drains. */
+ * an empty scoreboard, and agx3_slot_cf_drains() reports the drains. */
 enum agx3_slot_cf {
    AGX3_SLOT_CF_NONE = 0,
    /* Emission retires everything outstanding before this instruction. */
@@ -91,6 +91,30 @@ enum agx3_slot_cf {
  * earlier one left in flight.
  */
 
+/* Address ordering metadata for an AGX3 non-coherent device load.
+ *
+ * Issuing two non-coherent device loads from the same base and index while
+ * the first is still in flight in descending or overlapping byte order can
+ * return stale data on AGX3. Track live non-coherent loads per scoreboard
+ * slot; a later load retires any still-pending slot that has overflowed its
+ * tracking cap or holds a live load with the same base (uniform or unmodified
+ * 64-bit GPR pair) and same index (both immediate, or same unmodified 32-bit
+ * index GPR, scale, and signedness) whose exclusive end byte is > the later
+ * load's start byte. Loads with distinct bases or distinct dynamic index
+ * registers stay in flight without serializing.
+ */
+struct agx3_slot_load_order {
+   bool active;
+   bool base_is_uniform;
+   bool has_idx_reg;
+   bool idx_signed;
+   uint8_t idx_shift;
+   uint16_t base_reg;
+   uint16_t idx_reg;
+   int32_t byte_start;
+   int32_t byte_end;
+};
+
 struct agx3_slot_instr {
    bool is_async;   /* produces a scoreboard-tracked result */
    bool drain;      /* retire preceding async operations before a fence */
@@ -114,6 +138,15 @@ struct agx3_slot_instr {
     * never sees those registers. Loads latch their address at issue and keep
     * this clear, which the native corpus requires. */
    bool latches_srcs;
+   /* This asynchronous instruction reads memory through the texture unit
+    * that a later write of the shader may alias: an image load. */
+   bool texture_read;
+   /* This instruction writes memory: an image store through the pixel
+    * backend, or a device store or atomic. Neither path is ordered with the
+    * texture unit, so a texture read issued earlier but still in flight can
+    * return the value this write stores. Retire every slot holding a
+    * texture_read generation before the write. */
+   bool after_texture_reads;
    /* Selected sources read through completion, independently of ordinary
     * issue-time GPR inputs. Native SMP uses this for its staging group while
     * its descriptor operands retain the existing issue-time contract. */
@@ -146,11 +179,13 @@ struct agx3_slot_instr {
    uint8_t join_class;
    uint8_t join_limit;
    bool prefer_join;
+   struct agx3_slot_load_order load_order;
 };
 
 struct agx3_slot_result {
    uint8_t slot;       /* 1..nslots for async instructions, 0 otherwise */
    uint16_t wait_mask; /* bit (s-1) set => wait scoreboard slot s */
+   uint16_t pending_before; /* outstanding slots on entry, before this wait */
 };
 
 /* An asynchronous producer outside this instruction region. For example,
@@ -196,17 +231,10 @@ struct agx3_slot_live_range {
 bool agx3_slot_assign(const struct agx3_slot_instr *instrs, unsigned n,
                       unsigned nslots, struct agx3_slot_result *out);
 
-/*
- * After assignment: remove any wait on a generation that a control-flow
- * drain (instrs[i].cf) already retired, until a later producer reuses the
- * slot. entry_wait holds the slots pending on entry to the region. When
- * `drained` is not NULL, drained[i] is set when the drain before instrs[i]
- * retires a generation instrs[i] does not read; such a drain costs latency
- * that state carried across the branch would not.
- */
-void agx3_slot_retire_at_cf(const struct agx3_slot_instr *instrs, unsigned n,
-                            uint16_t entry_wait, struct agx3_slot_result *res,
-                            bool *drained);
+/* Report branches that retire an outstanding slot their condition doesn't
+ * read. Use assignment's incoming state, including the joined generations. */
+void agx3_slot_cf_drains(const struct agx3_slot_instr *instrs, unsigned n,
+                         const struct agx3_slot_result *res, bool *drained);
 
 /* Import pending results into the same scoreboard ledger as instructions.
  * For example, the G17P loader publishes packed constant-program inputs in

@@ -164,7 +164,7 @@ compile_mma8(enum glsl_base_type type_a, enum glsl_base_type type_b,
                                    &dd->def, nir_imm_int(&b, 0));
    nir_store_shared(&b, elt, nir_imm_int(&b, 0), .align_mul = 4);
 
-   if (!agx_nir_lower_cmat(b.shader, native, false)) {
+   if (!agx_nir_lower_cmat(b.shader, native, false, false)) {
       fprintf(stderr, "%s: cooperative-matrix lowering did not run\n", name);
       ralloc_free(b.shader);
       return false;
@@ -583,6 +583,7 @@ main(void)
       pass = false;
 
    unsigned g16_pos = 0, g16_neg = 0, m8_pos = 0, m8_neg = 0;
+   unsigned m8_b_pos = 0, m8_b_neg = 0;
    if (!compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, false, true,
                                 &g16_pos, "gemm16 +0.0 on AGX3C") ||
        !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, true, true, false,
@@ -591,14 +592,16 @@ main(void)
                                 &m8_pos, "mma8 +0.0 on AGX3C") ||
        !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3C, false, true, false,
                                 &m8_neg, "mma8 -0.0 on AGX3C") ||
-       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3B, false, false, false,
-                                NULL, "mma8 +0.0 untouched on AGX3B"))
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3B, false, false, true,
+                                &m8_b_pos, "mma8 +0.0 on AGX3B") ||
+       !compile_zero_accum_case(AGX_ISA_ENCODING_AGX3B, false, true, false,
+                                &m8_b_neg, "mma8 -0.0 on AGX3B"))
       pass = false;
-   if (g16_pos >= g16_neg || m8_pos >= m8_neg) {
+   if (g16_pos >= g16_neg || m8_pos >= m8_neg || m8_b_pos >= m8_b_neg) {
       fprintf(stderr,
               "FAIL zero_accum did not reduce instructions: "
-              "gemm16 %u vs %u, mma8 %u vs %u\n",
-              g16_pos, g16_neg, m8_pos, m8_neg);
+              "gemm16 %u vs %u, mma8 AGX3C %u vs %u, mma8 AGX3B %u vs %u\n",
+              g16_pos, g16_neg, m8_pos, m8_neg, m8_b_pos, m8_b_neg);
       pass = false;
    }
 

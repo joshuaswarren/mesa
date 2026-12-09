@@ -3118,8 +3118,12 @@ test_g17p_robust_texel_fetch_value(void)
 
 struct buffer_metadata_fixture {
    uint32_t elements, tail, coord;
+   uint32_t sparse_word;
+   uint32_t sparse_bitmap;
    bool rgb32, saw_data;
+   bool use_handle_offset;
    unsigned loads;
+   unsigned gen10_size_loads;
 };
 
 static bool
@@ -3129,7 +3133,15 @@ fold_buffer_descriptor(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *value = NULL;
    if (intr->intrinsic == nir_intrinsic_load_from_texture_handle_agx) {
-      value = nir_imm_int64(b, 0x1000);
+      uint64_t handle_off = 0;
+      if (f->use_handle_offset) {
+         nir_intrinsic_instr *bindless = nir_src_as_intrinsic(intr->src[0]);
+         if (bindless &&
+             bindless->intrinsic == nir_intrinsic_bindless_image_agx &&
+             nir_src_is_const(bindless->src[0]))
+            handle_off = nir_src_as_uint(bindless->src[0]);
+      }
+      value = nir_imm_int64(b, 0x1000 + handle_off);
    } else if (intr->intrinsic == nir_intrinsic_load_global_constant &&
               nir_src_is_const(intr->src[0])) {
       const uint64_t address = nir_src_as_uint(intr->src[0]);
@@ -3137,13 +3149,30 @@ fold_buffer_descriptor(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       case 0x1000 + AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET:
          value = nir_imm_int(b, f->elements);
          break;
+      case 0x1000 + AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET -
+              AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET:
+         if (!f->use_handle_offset)
+            value = nir_imm_int(b, f->elements);
+         break;
+      case 0x1000 + AGX_GEN10_BUFFER_TEXTURE_SIZE_OFFSET:
+         if (f->use_handle_offset) {
+            value = nir_imm_int(b, f->elements);
+            f->gen10_size_loads++;
+         }
+         break;
       case 0x1000 + AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET:
+         value = nir_imm_int(b, f->tail);
+         break;
       case 0x1000 + AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET -
               AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET:
-         value = nir_imm_int(b, f->tail);
+         if (!f->use_handle_offset)
+            value = nir_imm_int(b, f->tail);
          break;
       case 0x1000 + AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET:
          value = nir_imm_int(b, f->rgb32);
+         break;
+      case 0x1000 + AGX_G17P_BUFFER_TEXTURE_SPARSE_OFFSET:
+         value = nir_imm_int(b, f->sparse_word);
          break;
       case 0x1000 + AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET:
       case 0x1000 + AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET -
@@ -3151,6 +3180,25 @@ fold_buffer_descriptor(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          value = nir_imm_int64(b, UINT64_C(0x123000000000));
          break;
       default:
+         if (f->sparse_word) {
+            const uint64_t map_base =
+               (uint64_t)(f->sparse_word >>
+                          AGX_G17P_BUFFER_TEXTURE_SPARSE_MAP_SHIFT)
+               << 14;
+            if (address == map_base + AGX_SPARSE_BUFFER_MAP_RESOURCE_BASE_OFFSET) {
+               value = nir_imm_int64(b, UINT64_C(0x123000000000));
+               break;
+            }
+            if (address == map_base + AGX_SPARSE_BUFFER_MAP_PAGE_COUNT_OFFSET) {
+               value = nir_imm_int(b, 1);
+               break;
+            }
+            if (address == map_base + AGX_SPARSE_BUFFER_MAP_BITMAP_OFFSET ||
+                address == AGX_ZERO_PAGE_ADDRESS) {
+               value = nir_imm_int(b, f->sparse_bitmap);
+               break;
+            }
+         }
          if (!f->rgb32 || intr->def.num_components != 3 ||
              address != UINT64_C(0x123000000000) + (uint64_t)f->coord * 12)
             return false;
@@ -3158,7 +3206,8 @@ fold_buffer_descriptor(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          f->saw_data = true;
          break;
       }
-      f->loads++;
+      if (value)
+         f->loads++;
    }
    if (!value)
       return false;
@@ -3356,7 +3405,7 @@ test_g17p_buffer_image_metadata(void)
       nir_scalar y = nir_scalar_resolved(load->src[1].ssa, 1);
       nir_scalar store_x = nir_scalar_resolved(store->src[1].ssa, 0);
       nir_scalar store_y = nir_scalar_resolved(store->src[1].ssa, 1);
-      bool ok = size_ok && f.loads == 3 &&
+      bool ok = size_ok && f.loads == 5 &&
          nir_intrinsic_image_dim(load) == GLSL_SAMPLER_DIM_2D &&
          nir_intrinsic_image_dim(store) == GLSL_SAMPLER_DIM_2D &&
          nir_scalar_is_const(x) && nir_scalar_is_const(y) &&
@@ -3372,6 +3421,420 @@ test_g17p_buffer_image_metadata(void)
       if (!ok)
          return false;
    }
+   return true;
+}
+
+/* Storage texel buffer OOB coordinates must be remapped to -1 -> (16383, 262143)
+ * AFTER adding the descriptor's tail offset:
+ *   - 0xFFF0 maps to row 3 of a 16384-wide 2D texture/PBE, which lies in bounds
+ *     for large views (> 49152 elements) and for every VK_EXT_descriptor_buffer
+ *     texel window (height = 16384, tail up to 2^27).
+ *   - Replacing before adding the tail offset would wrap -1 + tail back into
+ *     the window.
+ *   - Sparse OOB loads must still report resident.
+ */
+static bool
+test_g17p_buffer_image_bounds(void)
+{
+   /* 1. agx_nir_lower_texture_early must leave GLSL_SAMPLER_DIM_BUF alone
+    * (no 0xFFF0 rewrite before descriptor lowering). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "early buffer image");
+      nir_variable *img = nir_variable_create(
+         b.shader, nir_var_image,
+         glsl_image_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_UINT), "buf");
+      nir_deref_instr *deref = nir_build_deref_var(&b, img);
+      nir_def *coord = nir_imm_ivec4(&b, 596, 0, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *val = nir_image_deref_load(
+         &b, 4, 32, &deref->def, coord, zero, zero,
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT);
+      nir_image_deref_store(&b, &deref->def, coord, zero, val, zero,
+                            .image_dim = GLSL_SAMPLER_DIM_BUF,
+                            .format = PIPE_FORMAT_R32_UINT,
+                            .src_type = nir_type_uint32);
+      agx_nir_lower_texture_early(b.shader, false);
+
+      bool saw_size = false, saw_fff0 = false;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_image_deref_size)
+               saw_size = true;
+            if (instr->type == nir_instr_type_load_const &&
+                nir_instr_as_load_const(instr)->def.bit_size == 32 &&
+                nir_const_value_as_uint(
+                   nir_instr_as_load_const(instr)->value[0], 32) == 0xFFF0)
+               saw_fff0 = true;
+         }
+      }
+      ralloc_free(b.shader);
+      if (saw_size || saw_fff0) {
+         fprintf(stderr, "early pass touched buffer image: size=%u fff0=%u\n",
+                 saw_size, saw_fff0);
+         return false;
+      }
+   }
+
+   /* 2. Lowered load and store bounds across descriptor-buffer windows, large
+    * views (> 65520 elements), UINT32_MAX wraparound, and null descriptors. */
+   const struct {
+      uint32_t elements, tail, coord, x, y;
+   } cases[] = {
+      /* Descriptor-buffer texel window: 512 elements at tail = 2^20 */
+      {512, 1u << 20, 256, ((1u << 20) + 256) & 16383u, ((1u << 20) + 256) >> 14},
+      {512, 1u << 20, 596, 16383u, 262143u},
+      {512, 1u << 20, UINT32_MAX, 16383u, 262143u},
+      /* Large view > 0xFFF0 (65520): OOB must not alias element 65520 */
+      {100000, 3, 65520, (65520u + 3u) & 16383u, (65520u + 3u) >> 14},
+      {100000, 3, 100000, 16383u, 262143u},
+      {100000, 3, UINT32_MAX, 16383u, 262143u},
+      /* Null descriptor (elements == 0) */
+      {0, 0, 0, 16383u, 262143u},
+   };
+   const unsigned gens[] = {9, 10};
+   for (unsigned g = 0; g < ARRAY_SIZE(gens); ++g) {
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "G17P imageBuffer bounds");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+      nir_def *pbe = nir_bindless_image_agx(
+         &b, nir_imm_int(&b, AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET),
+         .desc_set = 0);
+      nir_def *coord = nir_imm_ivec4(&b, cases[c].coord, 0, 0, 0);
+      nir_def *value = nir_bindless_image_load(
+         &b, 4, 32, handle, coord, zero, zero,
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT,
+         .access = ACCESS_NON_WRITEABLE);
+      nir_intrinsic_instr *load = nir_def_as_intrinsic(value);
+      nir_intrinsic_instr *store = nir_bindless_image_store(
+         &b, pbe, coord, zero, value, zero,
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT,
+         .src_type = nir_type_uint32, .access = ACCESS_NON_READABLE);
+      agx_nir_lower_texture_with_buffer_metadata(b.shader, gens[g], false, 0,
+                                                 false);
+
+      struct buffer_metadata_fixture f = {
+         .elements = cases[c].elements,
+         .tail = cases[c].tail,
+         .coord = cases[c].coord,
+         .use_handle_offset = true,
+      };
+      bool progress;
+      do {
+         progress = nir_shader_intrinsics_pass(b.shader, fold_buffer_descriptor,
+                                               nir_metadata_control_flow, &f);
+         progress |= nir_opt_constant_folding(b.shader);
+         progress |= nir_opt_dce(b.shader);
+      } while (progress);
+
+      nir_scalar lx = nir_scalar_resolved(load->src[1].ssa, 0);
+      nir_scalar ly = nir_scalar_resolved(load->src[1].ssa, 1);
+      nir_scalar sx = nir_scalar_resolved(store->src[1].ssa, 0);
+      nir_scalar sy = nir_scalar_resolved(store->src[1].ssa, 1);
+      bool ok = nir_intrinsic_image_dim(load) == GLSL_SAMPLER_DIM_2D &&
+                nir_intrinsic_image_dim(store) == GLSL_SAMPLER_DIM_2D &&
+                nir_scalar_is_const(lx) && nir_scalar_is_const(ly) &&
+                nir_scalar_is_const(sx) && nir_scalar_is_const(sy) &&
+                nir_scalar_as_uint(lx) == cases[c].x &&
+                nir_scalar_as_uint(ly) == cases[c].y &&
+                nir_scalar_as_uint(sx) == cases[c].x &&
+                nir_scalar_as_uint(sy) == cases[c].y;
+      ralloc_free(b.shader);
+      if (!ok) {
+         fprintf(stderr, "imageBuffer bounds gen %u case %u failed\n", gens[g],
+                 c);
+         return false;
+      }
+   }
+   }
+
+   /* 3. ACCESS_IN_BOUNDS skips the redundant size load. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "imageBuffer in_bounds");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+      nir_def *coord = nir_imm_ivec4(&b, 7, 0, 0, 0);
+      nir_def *value = nir_bindless_image_load(
+         &b, 4, 32, handle, coord, zero, zero,
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_IN_BOUNDS);
+      nir_export_agx(&b, value, .base = 0);
+      agx_nir_lower_texture_with_buffer_metadata(b.shader, 10, false, 0, false);
+
+      struct buffer_metadata_fixture f = {
+         .elements = 16,
+         .tail = 10,
+         .use_handle_offset = true,
+      };
+      bool progress;
+      do {
+         progress = nir_shader_intrinsics_pass(b.shader, fold_buffer_descriptor,
+                                               nir_metadata_control_flow, &f);
+         progress |= nir_opt_constant_folding(b.shader);
+         progress |= nir_opt_dce(b.shader);
+      } while (progress);
+      ralloc_free(b.shader);
+      if (f.loads != 1) {
+         fprintf(stderr, "ACCESS_IN_BOUNDS expected 1 load (tail), got %u\n",
+                 f.loads);
+         return false;
+      }
+   }
+
+   /* 4. Sparse storage texel buffer residency with an all-zero bitmap (every
+    * page non-resident, since buffer_texel_resident() tests bit != 0):
+    *   - An in-bounds load reports non-resident (code == 1) and masks data to 0.
+    *   - An OOB load reports resident (code == 0) via nir_ior(oob, resident)
+    *     and remaps its coordinate to (16383, 262143). */
+   const uint32_t sparse_coords[] = {100u, 596u};
+   for (unsigned i = 0; i < ARRAY_SIZE(sparse_coords); ++i) {
+      const uint32_t test_coord = sparse_coords[i];
+      const bool expect_oob = test_coord >= 512u;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sparse imageBuffer");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+      nir_def *coord = nir_imm_ivec4(&b, test_coord, 0, 0, 0);
+      nir_def *res = nir_bindless_image_sparse_load(
+         &b, 5, 32, handle, coord, zero, zero,
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT,
+         .access = ACCESS_NON_WRITEABLE);
+      nir_intrinsic_instr *load = nir_def_as_intrinsic(res);
+      nir_export_agx(&b, nir_channel(&b, res, 0), .base = 0);
+      nir_export_agx(&b, nir_channel(&b, res, 4), .base = 4);
+      agx_nir_lower_texture_with_buffer_metadata(b.shader, 10, false, 0, true);
+
+      /* Nonzero map page (page 4) with 4-byte elements (elsize_log2 = 2);
+       * zero bitmap word = every page non-resident. */
+      const uint32_t tail = 1u << 20;
+      struct buffer_metadata_fixture f = {
+         .elements = 512,
+         .tail = tail,
+         .coord = test_coord,
+         .sparse_word = (4u << AGX_G17P_BUFFER_TEXTURE_SPARSE_MAP_SHIFT) | 2u,
+         .sparse_bitmap = 0,
+         .use_handle_offset = true,
+      };
+      bool progress;
+      do {
+         progress = nir_shader_intrinsics_pass(b.shader, fold_buffer_descriptor,
+                                               nir_metadata_control_flow, &f);
+         progress |= nir_opt_copy_prop(b.shader);
+         progress |= nir_opt_constant_folding(b.shader);
+         progress |= nir_opt_algebraic(b.shader);
+         progress |= nir_opt_dce(b.shader);
+      } while (progress);
+
+      bool resident_ok = false;
+      bool data_ok = expect_oob;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_export_agx &&
+                nir_intrinsic_base(intr) == 4) {
+               nir_scalar s = nir_scalar_resolved(intr->src[0].ssa, 0);
+               resident_ok = nir_scalar_is_const(s) &&
+                             nir_scalar_as_uint(s) == (expect_oob ? 0u : 1u);
+            } else if (!expect_oob &&
+                       intr->intrinsic == nir_intrinsic_export_agx &&
+                       nir_intrinsic_base(intr) == 0) {
+               nir_scalar s = nir_scalar_resolved(intr->src[0].ssa, 0);
+               data_ok = nir_scalar_is_const(s) && nir_scalar_as_uint(s) == 0u;
+            }
+         }
+      }
+      nir_scalar lx = nir_scalar_resolved(load->src[1].ssa, 0);
+      nir_scalar ly = nir_scalar_resolved(load->src[1].ssa, 1);
+      const uint32_t expect_x =
+         expect_oob ? 16383u : ((test_coord + tail) & 16383u);
+      const uint32_t expect_y =
+         expect_oob ? 262143u : ((test_coord + tail) >> 14);
+      bool ok = resident_ok && data_ok && nir_scalar_is_const(lx) &&
+                nir_scalar_is_const(ly) &&
+                nir_scalar_as_uint(lx) == expect_x &&
+                nir_scalar_as_uint(ly) == expect_y;
+      ralloc_free(b.shader);
+      if (!ok) {
+         fprintf(stderr,
+                 "sparse imageBuffer coord=%u failed (resident_ok=%u data_ok=%u)\n",
+                 test_coord, resident_ok, data_ok);
+         return false;
+      }
+   }
+
+   /* 5. Gen10 without buffer metadata (Gallium M5, which passes
+    * 10 | AGX_NIR_TEXTURE_GENERATION_G18G): 32-byte records with element count
+    * at AGX_GEN10_BUFFER_TEXTURE_SIZE_OFFSET (byte 28) and no software tail
+    * offset. Bindless image loads/stores, imageSize, txs, and txf must all
+    * read the size from byte 28 of the texture descriptor (store backs up
+    * 32 bytes from PBE). */
+   const struct {
+      uint32_t elements, coord, x, y;
+   } gen10_cases[] = {
+      {100000, 65520, 65520u & 16383u, 65520u >> 14},
+      {100000, 100000, 16383u, 262143u},
+      {100000, UINT32_MAX, 16383u, 262143u},
+      {0, 0, 16383u, 262143u},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(gen10_cases); ++c) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen10 imageBuffer bounds");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+      nir_def *pbe = nir_bindless_image_agx(
+         &b, nir_imm_int(&b, AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET),
+         .desc_set = 0);
+      nir_def *coord = nir_imm_ivec4(&b, gen10_cases[c].coord, 0, 0, 0);
+      nir_def *value = nir_bindless_image_load(
+         &b, 4, 32, handle, coord, zero, zero,
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT,
+         .access = ACCESS_NON_WRITEABLE);
+      nir_intrinsic_instr *load = nir_def_as_intrinsic(value);
+      nir_intrinsic_instr *store = nir_bindless_image_store(
+         &b, pbe, coord, zero, value, zero,
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT,
+         .src_type = nir_type_uint32, .access = ACCESS_NON_READABLE);
+      nir_def *img_sz = nir_bindless_image_size(
+         &b, 1, 32, handle, zero, .image_dim = GLSL_SAMPLER_DIM_BUF);
+      nir_export_agx(&b, img_sz, .base = 0);
+
+      nir_tex_instr *txs = nir_tex_instr_create(b.shader, 2);
+      txs->op = nir_texop_txs;
+      txs->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+      txs->dest_type = nir_type_int32;
+      txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, zero);
+      txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+      nir_def_init(&txs->instr, &txs->def, 1, 32);
+      nir_builder_instr_insert(&b, &txs->instr);
+      nir_export_agx(&b, &txs->def, .base = 4);
+
+      agx_nir_lower_texture_for_generation(
+         b.shader, 10 | AGX_NIR_TEXTURE_GENERATION_G18G);
+
+      struct buffer_metadata_fixture f = {
+         .elements = gen10_cases[c].elements,
+         .coord = gen10_cases[c].coord,
+         .use_handle_offset = true,
+      };
+      bool progress;
+      do {
+         progress = nir_shader_intrinsics_pass(b.shader, fold_buffer_descriptor,
+                                               nir_metadata_control_flow, &f);
+         progress |= nir_opt_constant_folding(b.shader);
+         progress |= nir_opt_dce(b.shader);
+      } while (progress);
+
+      bool img_sz_ok = false, txs_ok = false;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_export_agx &&
+                nir_src_is_const(intr->src[0])) {
+               if (nir_intrinsic_base(intr) == 0)
+                  img_sz_ok = nir_src_as_uint(intr->src[0]) ==
+                              gen10_cases[c].elements;
+               else if (nir_intrinsic_base(intr) == 4)
+                  txs_ok = nir_src_as_uint(intr->src[0]) ==
+                           gen10_cases[c].elements;
+            }
+         }
+      }
+
+      nir_scalar lx = nir_scalar_resolved(load->src[1].ssa, 0);
+      nir_scalar ly = nir_scalar_resolved(load->src[1].ssa, 1);
+      nir_scalar sx = nir_scalar_resolved(store->src[1].ssa, 0);
+      nir_scalar sy = nir_scalar_resolved(store->src[1].ssa, 1);
+      bool ok = f.loads == 4 && f.gen10_size_loads == 4 &&
+                img_sz_ok && txs_ok &&
+                nir_intrinsic_image_dim(load) == GLSL_SAMPLER_DIM_2D &&
+                nir_intrinsic_image_dim(store) == GLSL_SAMPLER_DIM_2D &&
+                nir_scalar_is_const(lx) && nir_scalar_is_const(ly) &&
+                nir_scalar_is_const(sx) && nir_scalar_is_const(sy) &&
+                nir_scalar_as_uint(lx) == gen10_cases[c].x &&
+                nir_scalar_as_uint(ly) == gen10_cases[c].y &&
+                nir_scalar_as_uint(sx) == gen10_cases[c].x &&
+                nir_scalar_as_uint(sy) == gen10_cases[c].y;
+      ralloc_free(b.shader);
+      if (!ok) {
+         fprintf(stderr,
+                 "Gen10 imageBuffer bounds case %u failed (loads=%u img_sz=%u txs=%u)\n",
+                 c, f.loads, img_sz_ok, txs_ok);
+         return false;
+      }
+   }
+
+   /* 6. Gen10 without buffer metadata (10 | G18G) txf on a buffer texture also
+    * reads its element count from byte 28 (via nir_get_texture_size ->
+    * lower_tex_crawl) and does not unpack AGX2 tail offset bits. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen10 txf buffer size");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+      tex->coord_components = 1;
+      tex->dest_type = nir_type_uint32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_int(&b, 50));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, zero);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_export_agx(&b, &tex->def, .base = 0);
+
+      agx_nir_lower_texture_for_generation(
+         b.shader, 10 | AGX_NIR_TEXTURE_GENERATION_G18G);
+
+      /* Verify that the bounds check reads desc + 28 (byte 28) and the lowered
+       * 2D txf coordinate folds directly to constant (50, 0) without any AGX2
+       * tail-offset descriptor load. */
+      struct buffer_metadata_fixture f = {
+         .elements = 100000,
+         .use_handle_offset = true,
+      };
+      bool progress;
+      do {
+         progress = nir_shader_intrinsics_pass(b.shader, fold_buffer_descriptor,
+                                               nir_metadata_control_flow, &f);
+         progress |= nir_opt_constant_folding(b.shader);
+         progress |= nir_opt_dce(b.shader);
+      } while (progress);
+      bool txf_ok = false;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *t = nir_instr_as_tex(instr);
+            int idx = nir_tex_instr_src_index(t, nir_tex_src_backend1);
+            if (t->op == nir_texop_txf && t->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+                idx >= 0) {
+               nir_scalar tx = nir_scalar_resolved(t->src[idx].src.ssa, 0);
+               nir_scalar ty = nir_scalar_resolved(t->src[idx].src.ssa, 1);
+               txf_ok = nir_scalar_is_const(tx) && nir_scalar_is_const(ty) &&
+                        nir_scalar_as_uint(tx) == 50u &&
+                        nir_scalar_as_uint(ty) == 0u;
+            }
+         }
+      }
+      ralloc_free(b.shader);
+      if (f.loads != 1 || f.gen10_size_loads != 1 || !txf_ok) {
+         fprintf(stderr,
+                 "Gen10 txf buffer size failed (loads=%u gen10=%u txf_ok=%u)\n",
+                 f.loads, f.gen10_size_loads, txf_ok);
+         return false;
+      }
+   }
+
    return true;
 }
 
@@ -9686,6 +10149,81 @@ test_agx3_packed_byte_word_tile_store(void)
    return true;
 }
 
+/* Native AGX3 interpolate_at_offset() lowers directly to load_pixel_coord()
+ * without routing through load_frag_coord() (which nir_lower_frag_coord_to_pixel_coord
+ * lowered back to load_pixel_coord() anyway while marking FRAG_COORD_Z/W read). */
+static bool
+test_agx3_native_interpolate_at_offset_pixel_coord(void)
+{
+   const enum agx_isa_encoding encs[] = {
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+   };
+
+   for (unsigned e = 0; e < ARRAY_SIZE(encs); ++e) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3-interp-offset");
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+      nir_def *bary = nir_load_barycentric_at_offset(
+         &b, 32, nir_imm_vec2(&b, 0.25f, -0.25f),
+         .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *val = nir_load_interpolated_input(
+         &b, 2, 32, bary, nir_imm_int(&b, 0),
+         .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      fs_store_colour(&b, nir_vec4(&b, nir_channel(&b, val, 0),
+                                   nir_channel(&b, val, 1),
+                                   nir_imm_float(&b, 0.0f),
+                                   nir_imm_float(&b, 1.0f)));
+
+      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true);
+
+      bool saw_pixel_coord = false;
+      bool saw_frag_coord = false;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+               saw_pixel_coord |= op == nir_intrinsic_load_pixel_coord;
+               saw_frag_coord |= op == nir_intrinsic_load_frag_coord;
+            }
+         }
+      }
+      if (!saw_pixel_coord || saw_frag_coord) {
+         fprintf(stderr, "native interpolate_at_offset enc=%u: pixel=%d frag=%d\n",
+                 e, saw_pixel_coord, saw_frag_coord);
+         ralloc_free(b.shader);
+         return false;
+      }
+
+      struct agx_shader_key key = {0};
+      key.dev.encoding = encs[e];
+      key.no_preamble = true;
+      key.reserved_preamble = 8;
+      key.fs.nr_samples = 4;
+
+      struct agx_shader_part part = {0};
+      const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      const bool clean_sysvals =
+         !BITSET_TEST(b.shader->info.system_values_read, SYSTEM_VALUE_FRAG_COORD) &&
+         !BITSET_TEST(b.shader->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_Z) &&
+         !BITSET_TEST(b.shader->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_W);
+      const unsigned bin_sz = part.info.binary_size;
+      free(part.binary);
+      ralloc_free(b.shader);
+      if (!ok || !bin_sz || !clean_sysvals) {
+         fprintf(stderr, "native interpolate_at_offset compile failed enc=%u ok=%d sz=%u clean=%d\n",
+                 e, ok, bin_sz, clean_sysvals);
+         return false;
+      }
+   }
+   return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -10174,7 +10712,9 @@ main(int argc, char **argv)
    RUN(test_agx3_tiny_push_vertex_preamble_inlined);
    RUN(test_agx3_vertex_set_pointer_uniform_halfs);
    RUN(test_agx3_packed_byte_word_tile_store);
+   RUN(test_agx3_native_interpolate_at_offset_pixel_coord);
    RUN(test_agx3d_texture_early_lowering);
+   RUN(test_g17p_buffer_image_bounds);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {

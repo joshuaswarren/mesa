@@ -1243,6 +1243,11 @@ struct zink_resource_object {
    bool is_buffer;
    bool exportable;
    bool exportable_dmabuf;
+   /* An import whose driver only imports its modifier (no export from the
+    * imported memory): handle keeps a dup of the producer dma-buf, and
+    * every fd zink hands out is a dup of it, never vkGetMemoryFdKHR.
+    */
+   bool kept_dmabuf;
 
    /* TODO: this should be a union */
    int handle;
@@ -1509,6 +1514,8 @@ struct zink_screen {
    uint32_t sparse_queue;
    uint32_t max_queues;
    uint32_t timestamp_valid_bits;
+   /* global priority class the device queues were created with */
+   VkQueueGlobalPriorityKHR queue_global_priority;
    VkDevice dev;
    VkQueue queue; //gfx+compute
    VkQueue queue_sparse;

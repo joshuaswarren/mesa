@@ -168,4 +168,38 @@ hk_agx3_refit_uses_direct_triangles(bool skips_leaves, bool in_place,
           leaf_node_count > 0u && primitive_count == leaf_node_count &&
           hk_agx3_refit_fused_all(leaf_node_count);
 }
+
+/* Multi-geometry in-place small/medium triangle updates can also skip prepare
+ * and triangle placement when encoded via the batched direct triangle pass
+ * using a geometry descriptor table. */
+static inline bool
+hk_agx3_refit_uses_direct_multi_triangles(bool skips_leaves, bool in_place,
+                                          uint32_t non_empty_geometries,
+                                          uint32_t total_primitives,
+                                          uint32_t leaf_node_count)
+{
+   return skips_leaves && in_place && non_empty_geometries >= 1u &&
+          leaf_node_count > 0u && total_primitives == leaf_node_count &&
+          hk_agx3_refit_fused_all(leaf_node_count);
+}
+
+/* Use the batched direct triangle encoder whenever multiple direct updates are
+ * present or a single direct update cannot use the single-geometry fast path
+ * (e.g. multiple raw geometries, even if only one is non-empty). */
+static inline bool
+hk_agx3_refit_uses_batch_direct(uint32_t direct_count,
+                                bool any_non_single_direct)
+{
+   return direct_count > 1u || (direct_count == 1u && any_non_single_direct);
+}
+
+/* Fused small-build planning dispatches node encoding directly with a host
+ * grid size, so DRAW_INDIRECT visibility is only needed after the final
+ * planning phase when at least one unfused build in the batch dispatches
+ * indirectly. */
+static inline bool
+hk_agx3_plan_barrier_needs_indirect(bool last_phase, bool any_unfused)
+{
+   return last_phase && any_unfused;
+}
 #endif

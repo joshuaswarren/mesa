@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "asahi/compiler/agx3_compute_program.h"
 #include "asahi/compiler/agx3_cprog_input.h"
 #include "asahi/lib/agx3_cdm_direct_launch_semantic_core.h"
 #include "hk_agx3_ioto_program_core.h"
@@ -194,7 +195,7 @@ test_g17p_fused_cprog_emit_matches_program(void)
    CHECK(hk_agx3_g17p_root_range(s.info.agx3_root_uniform, s.info.set_count,
                                  p.root_va, hk_shader_root_size(&s), &range));
 
-   struct hk_agx3_g17p_compute_program_desc expected_desc = {0};
+   struct agx3_g17p_compute_program_desc expected_desc = {0};
    CHECK(agx3_cdm_direct_template_sources_compute(
       false, false, false, &expected_desc.launch_sources));
    CHECK(hk_agx3_g17p_constant_program_from_binary(
@@ -225,17 +226,17 @@ test_g17p_fused_cprog_emit_matches_program(void)
    expected_desc.threadgroup_memory_size_B = 4096;
    expected_desc.ldshdr_f1 = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3;
 
-   struct hk_agx3_g17p_compute_program *expected = calloc(1, sizeof(*expected));
+   struct agx3_g17p_compute_program *expected = calloc(1, sizeof(*expected));
    CHECK(expected);
-   CHECK(hk_agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &expected_desc,
-                                               expected));
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &expected_desc,
+                                            expected));
    CHECK(ioto_used == expected->length);
    CHECK(hk_fused_compute_ioto_bound(&dev, &s, &p) >= ioto_used);
    CHECK(memcmp(ioto_buf, expected->bytes, ioto_used) == 0);
 
    /* Confirm that omitting the constant program produces different bytes, so
     * the check above proves preamble wiring was actually applied. */
-   struct hk_agx3_g17p_compute_program_desc no_cprog_desc = expected_desc;
+   struct agx3_g17p_compute_program_desc no_cprog_desc = expected_desc;
    memset(&no_cprog_desc.constant_program, 0,
           sizeof(no_cprog_desc.constant_program));
    no_cprog_desc.cprog_inputs = NULL;
@@ -244,10 +245,10 @@ test_g17p_fused_cprog_emit_matches_program(void)
    CHECK(agx3_cdm_direct_template_sources_compute(
       false, false, false, &no_cprog_desc.launch_sources));
 
-   struct hk_agx3_g17p_compute_program *no_cprog = calloc(1, sizeof(*no_cprog));
+   struct agx3_g17p_compute_program *no_cprog = calloc(1, sizeof(*no_cprog));
    CHECK(no_cprog);
-   CHECK(hk_agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &no_cprog_desc,
-                                               no_cprog));
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &no_cprog_desc,
+                                            no_cprog));
    CHECK(ioto_used != no_cprog->length ||
          memcmp(ioto_buf, no_cprog->bytes, ioto_used) != 0);
 
@@ -285,8 +286,8 @@ test_g17p_fused_cprog_emit_matches_program(void)
                                  p.root_va, hk_shader_root_size(&s), &range));
    no_cprog_desc.program_va = ioto_va2;
    no_cprog_desc.uniform_ranges = &range;
-   CHECK(hk_agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &no_cprog_desc,
-                                               no_cprog));
+   CHECK(agx3_g17p_compute_program_generate(AGX_CHIP_G17P, &no_cprog_desc,
+                                            no_cprog));
    cs.current = cs_buf;
    ioto_used = 0;
    CHECK(hk_emit_fused_compute_dispatch(&dev, &cs, &s, &p, ioto_buf, ioto_va2,
@@ -299,11 +300,148 @@ test_g17p_fused_cprog_emit_matches_program(void)
    free(expected);
 }
 
+/* AGX2 (G13/G14): the fused dispatch is the USC words of a compute dispatch
+ * (root + set pointers at u0, then the linked shader's baked words) in the
+ * Ioto buffer, and an AGX2 CDM launch of them followed by the default flush
+ * word, as hk_dispatch_with_usc_launch() emits for every AGX2 dispatch. */
+static void
+test_agx2_fused_emit(enum agx_chip chip)
+{
+   struct hk_device dev;
+   struct hk_physical_device pdev;
+   struct hk_shader s;
+   struct hk_linked_shader linked;
+   struct agx_bo shader_bo, linked_bo;
+   struct agx_va shader_va, linked_va;
+   struct hk_compute_pair_dispatch p;
+   uint8_t code[512];
+
+   init_base_fixture(&dev, &pdev, &s, &linked, &shader_bo, &shader_va,
+                     &linked_bo, &linked_va, &p, code, sizeof(code));
+   dev.dev.chip = chip;
+   dev.cdm_barrier_default_mask = 0x1ff;
+   s.b.info.push_count = 64;
+   s.b.info.nr_preamble_gprs = 16;
+   s.b.info.has_preamble = true;
+   linked.usc.size = 20;
+   for (unsigned i = 0; i < linked.usc.size; ++i)
+      linked.usc.data[i] = (uint8_t)(0xa0 + i);
+
+   CHECK(hk_fused_compute_shader_eligible(&dev, &s, &p));
+
+   /* What the queue cannot do around an AGX2 launch fails closed. */
+   s.b.info.scratch_size = 16;
+   CHECK(!hk_fused_compute_shader_eligible(&dev, &s, &p));
+   s.b.info.scratch_size = 0;
+   s.data_size = 4;
+   CHECK(!hk_fused_compute_shader_eligible(&dev, &s, &p));
+   s.data_size = 0;
+   s.b.info.texture_state_count = 1;
+   CHECK(!hk_fused_compute_shader_eligible(&dev, &s, &p));
+   s.b.info.texture_state_count = 0;
+   p.exec_local[0] = 64;
+   CHECK(!hk_fused_compute_shader_eligible(&dev, &s, &p));
+   p.exec_local[0] = 128;
+   p.exec_threads[0] = 200; /* not a multiple of the workgroup */
+   CHECK(!hk_fused_compute_shader_eligible(&dev, &s, &p));
+   p.exec_threads[0] = 256;
+   linked.usc.size = 0;
+   CHECK(!hk_fused_compute_shader_eligible(&dev, &s, &p));
+   linked.usc.size = 20;
+   s.bo = NULL; /* preamble needs its code */
+   CHECK(!hk_fused_compute_shader_eligible(&dev, &s, &p));
+   s.bo = &shader_bo;
+   CHECK(hk_fused_compute_shader_eligible(&dev, &s, &p));
+
+   const size_t usc_size = AGX_USC_UNIFORM_LENGTH + linked.usc.size;
+   CHECK(hk_fused_compute_ioto_bound(&dev, &s, &p) == ALIGN_POT(usc_size, 64));
+
+   uint8_t cs_buf[HK_CS_SPACE_PADDING + 1024] = {0};
+   struct hk_cs cs = {
+      .current = cs_buf,
+      .end = cs_buf + sizeof(cs_buf),
+   };
+   uint8_t ioto_buf[256];
+   memset(ioto_buf, 0xcc, sizeof(ioto_buf));
+   const uint64_t ioto_va = dev.dev.shader_base + 0x300000;
+   size_t ioto_used = 0;
+
+   /* Misaligned USC words, a short Ioto buffer or a full stream fail closed
+    * and leave everything untouched. */
+   size_t bad_used = 0xdead;
+   CHECK(!hk_emit_fused_compute_dispatch(&dev, &cs, &s, &p, ioto_buf,
+                                         ioto_va + 4, sizeof(ioto_buf),
+                                         &bad_used));
+   CHECK(!hk_emit_fused_compute_dispatch(&dev, &cs, &s, &p, ioto_buf, ioto_va,
+                                         usc_size - 1, &bad_used));
+   struct hk_cs full = {.current = cs_buf, .end = cs_buf + 16};
+   CHECK(!hk_emit_fused_compute_dispatch(&dev, &full, &s, &p, ioto_buf,
+                                         ioto_va, sizeof(ioto_buf), &bad_used));
+   CHECK(bad_used == 0xdead);
+   CHECK(cs.current == (void *)cs_buf && ioto_buf[0] == 0xcc);
+
+   CHECK(hk_emit_fused_compute_dispatch(&dev, &cs, &s, &p, ioto_buf, ioto_va,
+                                        sizeof(ioto_buf), &ioto_used));
+   CHECK(ioto_used == usc_size);
+
+   /* USC words: u0.. = root and the one set pointer, then the baked words. */
+   agx_unpack(NULL, ioto_buf, USC_UNIFORM, unif);
+   CHECK(unif.start_halfs == 0);
+   CHECK(unif.size_halfs == 4 * (1 + s.info.set_count));
+   CHECK(unif.buffer == p.root_va);
+   CHECK(memcmp(ioto_buf + AGX_USC_UNIFORM_LENGTH, linked.usc.data,
+                linked.usc.size) == 0);
+   CHECK(ioto_buf[usc_size] == 0xcc);
+
+   /* CDM launch of those words, the grid in threads and the flush. */
+   const uint8_t *w = cs_buf;
+   agx_unpack(NULL, w, CDM_LAUNCH_WORD_0, w0);
+   CHECK(w0.mode == AGX_CDM_MODE_DIRECT);
+   CHECK(w0.uniform_register_count == 64);
+   CHECK(w0.preshader_register_count == 16);
+   w += AGX_CDM_LAUNCH_WORD_0_LENGTH;
+   agx_unpack(NULL, w, CDM_LAUNCH_WORD_1, w1);
+   CHECK(w1.pipeline == ioto_va - dev.dev.shader_base);
+   w += AGX_CDM_LAUNCH_WORD_1_LENGTH;
+   if (chip == AGX_CHIP_G14X)
+      w += AGX_CDM_UNK_G14X_LENGTH;
+   agx_unpack(NULL, w, CDM_GLOBAL_SIZE, global);
+   CHECK(global.x == 256 && global.y == 16 && global.z == 1);
+   w += AGX_CDM_GLOBAL_SIZE_LENGTH;
+   agx_unpack(NULL, w, CDM_LOCAL_SIZE, local);
+   CHECK(local.x == 128 && local.y == 1 && local.z == 1);
+   w += AGX_CDM_LOCAL_SIZE_LENGTH;
+   uint32_t barrier;
+   memcpy(&barrier, w, sizeof(barrier));
+   CHECK(barrier == (agx2_cdm_barrier_emit_word(0x1ff, false, false) |
+                     (AGX_CDM_BLOCK_TYPE_BARRIER << 29)));
+   w += AGX_CDM_BARRIER_LENGTH;
+   CHECK(cs.current == (const void *)w);
+   CHECK((size_t)(w - cs_buf) <= AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE);
+
+   CHECK(cs.strong_flush_end == cs.current);
+   CHECK(cs.weak_barrier_end == NULL);
+   CHECK(cs.stats.cmds == 1 && cs.stats.calls == 1 && cs.stats.flushes == 1);
+   CHECK(cs.pack_dispatches == 1);
+
+   /* A sparse resource created before the submission takes the full word. */
+   dev.sparse_used = true;
+   cs.current = cs_buf;
+   CHECK(hk_emit_fused_compute_dispatch(&dev, &cs, &s, &p, ioto_buf, ioto_va,
+                                        sizeof(ioto_buf), &ioto_used));
+   memcpy(&barrier, (const uint8_t *)cs.current - 4, sizeof(barrier));
+   CHECK(barrier == (agx2_cdm_barrier_emit_word(0x1ff, true, false) |
+                     (AGX_CDM_BLOCK_TYPE_BARRIER << 29)));
+}
+
 int
 main(void)
 {
    test_g17p_fused_cprog_eligibility();
    test_g17p_fused_cprog_emit_matches_program();
+   test_agx2_fused_emit(AGX_CHIP_G13G);
+   test_agx2_fused_emit(AGX_CHIP_G14G);
+   test_agx2_fused_emit(AGX_CHIP_G14X);
    printf("PASS hk_fused_cprog (%u checks)\n", checks);
    return 0;
 }

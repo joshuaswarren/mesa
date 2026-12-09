@@ -25,6 +25,7 @@
 
 #include <fcntl.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xcb/dri3.h>
@@ -93,27 +94,15 @@ device_select_find_xcb_pci_default(struct device_pci_info *devices, uint32_t dev
    if (dri3_fd == -1)
       goto out;
 
+   struct stat st;
+   bool has_dev_id = (fstat(dri3_fd, &st) == 0);
    int ret = drmGetDevice2(dri3_fd, 0, &xdev);
    close(dri3_fd);
-   if (ret < 0)
+   if (ret < 0 && !has_dev_id)
       goto out;
 
-   for (unsigned i = 0; i < device_count; i++) {
-      if (devices[i].has_bus_info) {
-         if (xdev->businfo.pci->domain == devices[i].bus_info.domain &&
-             xdev->businfo.pci->bus == devices[i].bus_info.bus &&
-             xdev->businfo.pci->dev == devices[i].bus_info.dev &&
-             xdev->businfo.pci->func == devices[i].bus_info.func) {
-            default_idx = i;
-         }
-      } else {
-         if (xdev->deviceinfo.pci->vendor_id == devices[i].dev_info.vendor_id &&
-             xdev->deviceinfo.pci->device_id == devices[i].dev_info.device_id)
-            default_idx = i;
-      }
-      if (default_idx != -1)
-         break;
-   }
+   default_idx = device_select_match_drm_device(devices, device_count, has_dev_id,
+                                                has_dev_id ? st.st_rdev : 0, xdev);
 
 out:
    free(dri3_reply);

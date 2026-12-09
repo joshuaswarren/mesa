@@ -53,7 +53,16 @@ static bool
 def_dominates_loop(nir_def *def, nir_loop *loop)
 {
    nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre))
+      return false;
    return nir_block_dominates(nir_def_block(def), pre);
+}
+
+static bool
+block_has_phi(nir_block *blk)
+{
+   nir_instr *first = nir_block_first_instr(blk);
+   return first && first->type == nir_instr_type_phi;
 }
 
 static bool
@@ -175,6 +184,8 @@ match_counted_unit_loop(nir_loop *loop, nir_loop *dom_loop,
       return false;
 
    nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre))
+      return false;
    nir_block *hdr = nir_loop_first_block(loop);
    nir_block *latch = nir_loop_last_block(loop);
    if (util_dynarray_num_elements(&hdr->predecessors, nir_block *) != 2)
@@ -234,7 +245,8 @@ match_counted_unit_loop(nir_loop *loop, nir_loop *dom_loop,
       for (unsigned i = 0; i < 2; ++i) {
          if (chase_movs(step->src[i].src.ssa) == &phi->def &&
              nir_src_is_const(step->src[1 - i].src) &&
-             nir_src_as_uint(step->src[1 - i].src) == 1)
+             nir_src_comp_as_uint(step->src[1 - i].src,
+                                  step->src[1 - i].swizzle[0]) == 1)
             step_ok = true;
       }
       if (!step_ok)
@@ -461,6 +473,11 @@ match_dw3x3_nest(nir_loop *outer_loop, struct dw3x3_match *m)
          return false;
    }
 
+   /* Reject LCSSA phis in the outer loop's successor block: nir_cf_extract()
+    * moves them into the else branch without merging them after the guard if. */
+   if (block_has_phi(nir_loop_successor_block(outer_loop)))
+      return false;
+
    unsigned total_instrs = 0;
    bool saw_load = false;
    bool saw_fma = false;
@@ -468,7 +485,12 @@ match_dw3x3_nest(nir_loop *outer_loop, struct dw3x3_match *m)
    nir_block *inner_break = nir_if_first_then_block(m->inner.exit_if);
    nir_foreach_block_in_cf_node(blk, &outer_loop->cf_node) {
       bool in_inner = block_in_cf_node(blk, &inner_loop->cf_node);
+      bool allow_phi = blk == m->outer.hdr || blk == m->inner.hdr ||
+                       blk == m->guard_merge_blk ||
+                       blk == m->inner_tap_merge_blk;
       nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_phi && !allow_phi)
+            return false;
          if (instr->type == nir_instr_type_jump) {
             if ((blk != outer_break && blk != inner_break) ||
                 nir_instr_as_jump(instr)->type != nir_jump_break)

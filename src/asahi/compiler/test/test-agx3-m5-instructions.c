@@ -1806,6 +1806,57 @@ int main(void)
       free(part.binary);
       ralloc_free(b.shader);
    }
+   /* Signed and 16-bit saturating adds/subtracts with a small immediate must
+    * materialize the constant into a register on AGX3C (and 16-bit on AGX3B)
+    * so the register/register saturating IADD packer paths accept them. */
+   {
+      static const struct {
+         const char *name;
+         nir_op op;
+         unsigned bits;
+         bool imm_first;
+         uint32_t imm;
+      } cases[] = {
+         {"iadd_sat32_imm", nir_op_iadd_sat, 32, false, 24},
+         {"isub_sat32_imm_rhs", nir_op_isub_sat, 32, false, 24},
+         {"isub_sat32_imm_lhs", nir_op_isub_sat, 32, true, 24},
+         {"uadd_sat32_imm_high", nir_op_uadd_sat, 32, false, 0xfffffff0u},
+         {"usub_sat32_imm_lhs", nir_op_usub_sat, 32, true, 24},
+         {"iadd_sat16_imm", nir_op_iadd_sat, 16, false, 24},
+         {"uadd_sat16_imm", nir_op_uadd_sat, 16, false, 24},
+         {"isub_sat16_imm_lhs", nir_op_isub_sat, 16, true, 24},
+         {"usub_sat16_imm_lhs", nir_op_usub_sat, 16, true, 24},
+      };
+      bool all_sat_ok = true;
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "%s", cases[i].name);
+         nir_def *x = nir_load_global(&b, 1, cases[i].bits,
+            nir_imm_int64(&b, 0x100000000ull), .align_mul = 4);
+         nir_def *k = nir_imm_intN_t(&b, cases[i].imm, cases[i].bits);
+         nir_def *res = nir_build_alu2(&b, cases[i].op,
+                                       cases[i].imm_first ? k : x,
+                                       cases[i].imm_first ? x : k);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x100000010ull),
+                          .align_mul = 4);
+         agx_preprocess_nir_m5(b.shader);
+         struct agx_shader_key key = {
+            .dev.chip = AGX_CHIP_G17S, .dev.encoding = AGX_ISA_ENCODING_AGX3C,
+            .no_preamble = true,
+         };
+         struct agx_shader_part part = {0};
+         const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+         if (!compiled || part.info.binary_size == 0) {
+            fprintf(stderr, "M5_SAT_IMM_FAIL %s: %s\n", cases[i].name,
+                    agx3_last_pack_refusal());
+            all_sat_ok = false;
+         }
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+      printf("M5_SATURATING_IADD_IMMEDIATE_%s\n", all_sat_ok ? "PASS" : "FAIL");
+      ok &= all_sat_ok;
+   }
    /* Qt's curve coverage shader clamps a fused float product plus a
     * minifloat constant. Keep the all-f32 form on the native FMA path. */
    for (unsigned i = 0; i < 3; ++i) {

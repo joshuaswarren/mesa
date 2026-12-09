@@ -5,6 +5,7 @@
 
 #include "agx_va_runtime_hole.h"
 
+#include "util/bitscan.h"
 #include "util/macros.h"
 #include "util/u_math.h"
 
@@ -93,10 +94,9 @@ agx_capture_replay_heap_init(struct util_vma_heap *main_heap,
                              struct util_vma_heap *replay_heap,
                              uint64_t user_size)
 {
-   const uint64_t alignment = UINT64_C(1) << 30;
-   const uint64_t size = MIN2(user_size / 8, UINT64_C(64) << 30) &
-                         ~(alignment - 1);
-   if (!main_heap || !replay_heap || size == 0)
+   const uint64_t alignment = AGX_CAPTURE_REPLAY_HEAP_ALIGN;
+   const uint64_t size = agx_capture_replay_heap_size(user_size);
+   if (!main_heap || !replay_heap || main_heap == replay_heap || size == 0)
       return false;
 
    const uint64_t base = util_vma_heap_alloc(main_heap, size, alignment);
@@ -148,12 +148,14 @@ bool
 agx_va_split_user_window(uint64_t user_start, uint64_t user_size,
                          uint64_t *out_start, uint64_t *out_size)
 {
-   if (!out_start || !out_size || user_start == 0 || user_size == 0)
+   if (!out_start || !out_size || out_start == out_size || user_start == 0 ||
+       user_size == 0 || user_start > (UINT64_C(1) << 63))
       return false;
 
-   /* Round the user VA window to powers-of-two... */
+   /* Round the user VA window to powers-of-two without shifting by 64 or
+    * overflowing user_size + 1. */
    user_start = util_next_power_of_two64(user_start);
-   user_size = util_next_power_of_two64(user_size + 1) >> 1;
+   user_size = UINT64_C(1) << (util_last_bit64(user_size) - 1);
 
    /* ...so when we cut user size in half to emulate sparse buffers... */
    user_size /= 2;
@@ -217,9 +219,20 @@ add_intersection(struct agx_va_interval *intervals, unsigned *count,
       intervals[(*count)++] = (struct agx_va_interval){start, end};
 }
 
+static void
+rollback_intervals(struct util_vma_heap *heap,
+                   const struct agx_va_interval *intervals, unsigned count)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      util_vma_heap_free(heap, intervals[i].start,
+                         intervals[i].end - intervals[i].start);
+   }
+}
+
 static bool
 reserve_intervals(struct util_vma_heap *heap,
-                  struct agx_va_interval *intervals, unsigned count)
+                  struct agx_va_interval *intervals, unsigned count,
+                  unsigned *reserved_count)
 {
    /* The main heap may contain both a fixed kernel range and the preimage of
     * another fixed range under sparse_ro_offset.  Keep this general so adding
@@ -247,10 +260,16 @@ reserve_intervals(struct util_vma_heap *heap,
 
    for (unsigned i = 0; i < merged; ++i) {
       if (!util_vma_heap_alloc_addr(heap, intervals[i].start,
-                                    intervals[i].end - intervals[i].start))
+                                    intervals[i].end - intervals[i].start)) {
+         rollback_intervals(heap, intervals, i);
+         if (reserved_count)
+            *reserved_count = 0;
          return false;
+      }
    }
 
+   if (reserved_count)
+      *reserved_count = merged;
    return true;
 }
 
@@ -260,6 +279,9 @@ agx_va_reserve_runtime_graph_hole(
    uint64_t main_size, uint64_t sparse_ro_offset,
    struct util_vma_heap *usc_heap, uint64_t usc_start, uint64_t usc_size)
 {
+   if (!main_heap || !usc_heap || main_heap == usc_heap)
+      return false;
+
    if (!agx_chip_native_agx3(chip))
       return true;
 
@@ -289,7 +311,8 @@ agx_va_reserve_runtime_graph_hole(
       }
    }
 
-   if (!reserve_intervals(main_heap, main_intervals, main_count))
+   unsigned main_reserved = 0;
+   if (!reserve_intervals(main_heap, main_intervals, main_count, &main_reserved))
       return false;
 
    struct agx_va_interval usc_intervals[ARRAY_SIZE(g17p_kernel_reserved)];
@@ -300,5 +323,61 @@ agx_va_reserve_runtime_graph_hole(
                        g17p_kernel_reserved[i].end);
    }
 
-   return reserve_intervals(usc_heap, usc_intervals, usc_count);
+   if (!reserve_intervals(usc_heap, usc_intervals, usc_count, NULL)) {
+      rollback_intervals(main_heap, main_intervals, main_reserved);
+      return false;
+   }
+
+   return true;
+}
+
+/*
+ * Initialize an overflow VMA heap covering the usable non-sparse user VA
+ * outside [main_start, main_start + 2 * main_size): both below main_start
+ * (from raw_start) and above the sparse read-only alias window (up to
+ * user_limit), minus any chip-specific kernel-reserved holes.
+ *
+ * Returns true if extra_heap was initialized with non-zero free space;
+ * returns false (with extra_heap uninitialized) if no usable VA lies outside
+ * the sparse pair or if the arguments are invalid.
+ */
+bool
+agx_extra_user_heap_init(enum agx_chip chip, struct util_vma_heap *extra_heap,
+                         uint64_t raw_start, uint64_t user_limit,
+                         uint64_t main_start, uint64_t main_size)
+{
+   if (!extra_heap || raw_start == 0 || main_size == 0 ||
+       main_size > UINT64_MAX / 2 ||
+       main_start > UINT64_MAX - 2 * main_size)
+      return false;
+
+   const uint64_t alias_end = main_start + 2 * main_size;
+   if (raw_start > main_start || alias_end > user_limit)
+      return false;
+
+   if (raw_start == main_start && alias_end == user_limit)
+      return false;
+
+   util_vma_heap_init(extra_heap, raw_start, user_limit - raw_start);
+
+   struct agx_va_interval intervals[1 + ARRAY_SIZE(g17p_kernel_reserved)];
+   unsigned count = 0;
+   add_intersection(intervals, &count, raw_start, user_limit, main_start,
+                    alias_end);
+
+   if (agx_chip_native_agx3(chip)) {
+      for (unsigned i = 0; i < ARRAY_SIZE(g17p_kernel_reserved); ++i) {
+         add_intersection(intervals, &count, raw_start, user_limit,
+                          g17p_kernel_reserved[i].start,
+                          g17p_kernel_reserved[i].end);
+      }
+   }
+
+   if (!reserve_intervals(extra_heap, intervals, count, NULL) ||
+       extra_heap->free_size == 0) {
+      util_vma_heap_finish(extra_heap);
+      return false;
+   }
+
+   return true;
 }

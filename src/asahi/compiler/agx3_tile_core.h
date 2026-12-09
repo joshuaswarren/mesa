@@ -68,14 +68,14 @@ struct agx3_tile_sample {
 static inline struct agx3_tile_sample
 agx3_tile_sample_imm(uint16_t mask)
 {
-   struct agx3_tile_sample s = {false, false, mask};
+   struct agx3_tile_sample s = {false, false, mask, false};
    return s;
 }
 
 static inline struct agx3_tile_sample
 agx3_tile_sample_reg(uint16_t half_reg, bool kill)
 {
-   struct agx3_tile_sample s = {true, kill, half_reg};
+   struct agx3_tile_sample s = {true, kill, half_reg, false};
    return s;
 }
 

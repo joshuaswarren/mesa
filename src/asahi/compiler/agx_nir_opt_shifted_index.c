@@ -16,14 +16,15 @@
  * ((y + c0) >> s) + ((c - c0) >> s) unless y + c and y + c0 lie on opposite
  * sides of a 2^32 wrap. Then the two indices differ by 2^(32 - s) elements,
  * less the small (c - c0) >> s. Every valid index of a buffer binding is
- * below INT32_MAX / stride (bindings span at most INT32_MAX bytes on M5, see
- * agx_lin_binding_base), so when 2^(32 - s) - |c - c0| / 2^s elements of the
- * stride span at least 2^31 bytes, at most one of the two accesses is in
- * bounds. A shader that executes both, in one block with nothing between
- * them that can end the invocation, has undefined behaviour whenever they
- * are not adjacent this way, so the later index may be computed from the
- * earlier one with one add, and its constant then folds into the access
- * like any other array element addend.
+ * below max_binding_range / stride (2^31 on AGX3C/M5 where
+ * maxStorageBufferRange <= INT32_MAX, 2^32 on AGX3B where it is UINT32_MAX;
+ * see agx_lin_binding_base), so when 2^(32 - s) - |c - c0| / 2^s elements of
+ * the stride span at least max_binding_range bytes, at most one of the two
+ * accesses is in bounds. A shader that executes both, in one block with
+ * nothing between them that can end the invocation, has undefined behaviour
+ * whenever they are not adjacent this way, so the later index may be computed
+ * from the earlier one with one add, and its constant then folds into the
+ * access like any other array element addend.
  *
  * Accesses count only where the program performs them: this runs before
  * set_speculate() marks every access speculatable under soft faults, and
@@ -41,6 +42,8 @@ struct cand {
    nir_alu_instr *shr;
    unsigned seg, order, s;
    uint32_t stride;
+   uint32_t outer_const;
+   uint32_t anchor_delta;
    /* The index without the shifted term, and the shifted operand. */
    struct lin rest, y;
 };
@@ -99,18 +102,29 @@ lin_equal(const struct lin *a, const struct lin *b)
    return a->constant == b->constant && lin_same_terms(a, b);
 }
 
-/* amul(x, #stride) under a sum of terms: an array element of that stride. */
+/* amul(x, #stride) plus an optional constant byte offset (such as a struct
+ * field or static header offset). Dynamic sibling terms outside amul() can
+ * cancel a 32-bit wrap independently of the array index and are refused. */
 static void
-collect(struct util_dynarray *out, nir_scalar s, unsigned depth,
-        nir_block *block, struct hash_table *pos, unsigned seg)
+collect(struct util_dynarray *out, nir_scalar s, uint32_t outer_const,
+        unsigned depth, nir_block *block, struct hash_table *pos, unsigned seg)
 {
    s = nir_scalar_chase_movs(s);
    if (!depth || !nir_scalar_is_alu(s))
       return;
 
    if (agx_lin_is_op(s, nir_op_iadd)) {
-      collect(out, nir_scalar_chase_alu_src(s, 0), depth - 1, block, pos, seg);
-      collect(out, nir_scalar_chase_alu_src(s, 1), depth - 1, block, pos, seg);
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(a) && !nir_scalar_is_const(b)) {
+         const uint64_t sum = (uint64_t)outer_const + nir_scalar_as_uint(a);
+         if (sum <= UINT32_MAX)
+            collect(out, b, (uint32_t)sum, depth - 1, block, pos, seg);
+      } else if (nir_scalar_is_const(b) && !nir_scalar_is_const(a)) {
+         const uint64_t sum = (uint64_t)outer_const + nir_scalar_as_uint(b);
+         if (sum <= UINT32_MAX)
+            collect(out, a, (uint32_t)sum, depth - 1, block, pos, seg);
+      }
       return;
    }
    if (!agx_lin_is_op(s, nir_op_amul))
@@ -152,7 +166,8 @@ collect(struct util_dynarray *out, nir_scalar s, unsigned depth,
 
          struct cand c = {
             .shr = shr, .seg = seg, .order = p->order, .s = shift,
-            .stride = (uint32_t)stride, .rest = idx,
+            .stride = (uint32_t)stride, .outer_const = outer_const,
+            .anchor_delta = 0, .rest = idx,
             .y = {.valid = true},
          };
          c.rest.term[t] = c.rest.term[--c.rest.n];
@@ -169,7 +184,8 @@ collect(struct util_dynarray *out, nir_scalar s, unsigned depth,
 }
 
 static bool
-opt_block(nir_builder *b, nir_block *block, void *memctx)
+opt_block(nir_builder *b, nir_block *block, void *memctx,
+          uint64_t max_binding_range)
 {
    struct hash_table *pos = _mesa_pointer_hash_table_create(memctx);
    struct util_dynarray cands;
@@ -209,7 +225,7 @@ opt_block(nir_builder *b, nir_block *block, void *memctx)
       nir_def *offset;
       if (!split_address(addr->ssa, &offset))
          continue;
-      collect(&cands, nir_get_scalar(offset, 0), 8, block, pos, seg);
+      collect(&cands, nir_get_scalar(offset, 0), 0, 8, block, pos, seg);
    }
 
    bool progress = false;
@@ -238,25 +254,54 @@ opt_block(nir_builder *b, nir_block *block, void *memctx)
             continue;
 
          const int64_t d = (int32_t)(q->y.constant - a->y.constant);
-         if (d == 0 || d <= -0x10000 || d >= 0x10000 ||
-             (d & ((1 << a->s) - 1)))
+         if (d == 0 || d <= -0x10000 || d >= 0x10000)
+            continue;
+         const uint64_t mag = (uint64_t)(d < 0 ? -d : d);
+         if (mag & ((UINT64_C(1) << a->s) - 1))
             continue;
 
          /* Elements between the two indices across a wrap, in bytes. */
-         const uint64_t mag = d < 0 ? -d : d;
          const uint64_t apart = ((UINT64_C(1) << (32 - a->s)) - (mag >> a->s)) *
                                 (uint64_t)a->stride;
-         if (apart < (UINT64_C(1) << 31))
+         const uint64_t max_outer = MAX2(a->outer_const, q->outer_const);
+         const uint64_t outer_diff =
+            a->outer_const > q->outer_const ? a->outer_const - q->outer_const
+                                            : q->outer_const - a->outer_const;
+         if (max_outer >= max_binding_range)
+            continue;
+         if (apart < (UINT64_C(1) << 32)) {
+            /* Largest non-overflowing 32-bit amul product m_hi < 2^32. */
+            uint64_t max_m =
+               ((uint64_t)UINT32_MAX / (uint64_t)a->stride) *
+               (uint64_t)a->stride;
+            if (a->rest.n == 0 && a->rest.constant == 0) {
+               const uint64_t max_shift = (UINT64_C(1) << (32 - a->s)) - 1;
+               if (max_shift <= (uint64_t)UINT32_MAX / (uint64_t)a->stride)
+                  max_m = max_shift * (uint64_t)a->stride;
+            }
+            if (max_outer >= (UINT64_C(1) << 32) - max_m)
+               continue;
+         }
+         if (apart <= outer_diff || apart - outer_diff < max_binding_range)
             continue;
 
-         b->cursor = nir_after_instr(&q->shr->instr);
-         nir_def *repl = nir_iadd_imm(b, &a->shr->def, d >> a->s);
-         nir_def_rewrite_uses_after(&q->shr->def, repl);
-         /* Every candidate built on q now reads the anchor. */
+         const uint32_t step_u = (uint32_t)(mag >> a->s);
+         const uint32_t step = d < 0 ? -step_u : step_u;
+         const uint32_t rel = a->anchor_delta + step - q->anchor_delta;
+
+         nir_alu_instr *old_shr = q->shr;
+         b->cursor = nir_after_instr(&old_shr->instr);
+         nir_def *repl =
+            rel ? nir_iadd_imm(b, &a->shr->def, rel) : &a->shr->def;
+         nir_def_rewrite_uses(&old_shr->def, repl);
+         /* Every candidate built on old_shr now reads the anchor with an
+          * adjusted delta, preserving its true y.constant for later checks. */
          for (unsigned k = 0; k < n; ++k) {
-            if (c[k].shr == q->shr)
-               c[k].shr = a->shr, c[k].order = a->order,
-               c[k].y.constant = a->y.constant;
+            if (c[k].shr == old_shr) {
+               c[k].shr = a->shr;
+               c[k].order = a->order;
+               c[k].anchor_delta += rel;
+            }
          }
          progress = true;
       }
@@ -266,8 +311,11 @@ opt_block(nir_builder *b, nir_block *block, void *memctx)
 }
 
 bool
-agx_nir_opt_shifted_index(nir_shader *shader)
+agx_nir_opt_shifted_index(nir_shader *shader, uint64_t max_binding_range)
 {
+   if (!shader || !max_binding_range)
+      return false;
+
    bool any = false;
    void *memctx = ralloc_context(NULL);
 
@@ -275,7 +323,7 @@ agx_nir_opt_shifted_index(nir_shader *shader)
       nir_builder b = nir_builder_create(impl);
       bool progress = false;
       nir_foreach_block(block, impl)
-         progress |= opt_block(&b, block, memctx);
+         progress |= opt_block(&b, block, memctx, max_binding_range);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }
 

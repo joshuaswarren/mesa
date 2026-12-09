@@ -662,6 +662,17 @@ intrinsic("inclusive_scan", src_comp=[0], dest_comp=0, bit_sizes=src0,
 intrinsic("exclusive_scan", src_comp=[0], dest_comp=0, bit_sizes=src0,
           indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
 
+# Partitioned subgroup operations from SPV_NV_shader_subgroup_partitioned /
+# SPV_EXT_shader_subgroup_partitioned.
+intrinsic("subgroup_partition_nv", src_comp=[0], dest_comp=4, bit_sizes=[32],
+          indices=[SRC_TYPE], flags=SUBGROUP_FLAGS)
+intrinsic("partitioned_reduce_nv", src_comp=[0, 4], dest_comp=0, bit_sizes=src0,
+          indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
+intrinsic("partitioned_inclusive_scan_nv", src_comp=[0, 4], dest_comp=0, bit_sizes=src0,
+          indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
+intrinsic("partitioned_exclusive_scan_nv", src_comp=[0, 4], dest_comp=0, bit_sizes=src0,
+          indices=[REDUCTION_OP], flags=SUBGROUP_FLAGS)
+
 # AMD shader ballot operations
 intrinsic("quad_swizzle_amd", src_comp=[0], dest_comp=0, bit_sizes=src0,
           indices=[SWIZZLE_MASK, FETCH_INACTIVE],
@@ -2528,6 +2539,8 @@ system_value("is_first_fan_agx", 1, bit_sizes=[1])
 
 # Root descriptor address
 system_value("root_agx", 1, bit_sizes=[64])
+# A direct refit versions its reads on the execution-time sparse page count.
+system_value("physical_sparse_nonempty_agx", 1, bit_sizes=[1])
 
 # Load a bindless sampler handle mapping a binding table sampler.
 intrinsic("load_sampler_handle_agx", [1], 1, [],
@@ -3455,6 +3468,9 @@ system_value("is_viewport_z_transform_emulated_kk", 1, bit_sizes=[1])
 load("viewport_z_range_kk", [1], [], [CAN_ELIMINATE, CAN_REORDER])
 
 system_value("scs_thread_index_agx", 1, bit_sizes=[32])
+system_value("scs_batch_index_agx", 1, bit_sizes=[32])
+system_value("scs_ray_index_agx", 1, bit_sizes=[32])
+intrinsic("rt_scs_barrier_agx", src_comp=[], flags=[])
 
 # Deferred guarded global read. Source0 is the64-bit base, source1 the32-bit
 # byte offset, and source2 the exact frontend bounds predicate. False returns

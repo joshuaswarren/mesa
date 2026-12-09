@@ -43,3 +43,37 @@ TEST(NativeForms, AGX3CCollectSplitFoldingFeedsRegisterAllocator)
    ASSERT_FALSE(b->shader->ra_failed);
    ralloc_free(mem);
 }
+
+TEST(NativeForms, FragmentTrialCountsKilledVectorSplitOnce)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17S;
+   agx_context *ctx = b->shader;
+   ctx->key = &key;
+   ctx->stage = MESA_SHADER_FRAGMENT;
+
+   agx_index result = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+   agx_device_load_to(b, result, agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                      AGX_FORMAT_I32, 0xf, 0, false);
+   agx_instr *split = agx_split(b, 4, result);
+   for (unsigned i = 0; i < 4; ++i)
+      split->dest[i] = agx_temp(ctx, AGX_SIZE_32);
+   for (unsigned i = 0; i < 4; ++i)
+      agx_unit_test(b, split->dest[i]);
+
+   agx_compute_liveness(ctx);
+   ASSERT_TRUE(split->src[0].kill);
+   const unsigned base = agx_calc_register_demand(ctx, false);
+   ctx->occupancy_remat_cap = 128;
+   EXPECT_EQ(agx_calc_register_demand(ctx, false), base - 8);
+
+   /* A second use of the vector requires distinct registers for its lanes. */
+   agx_unit_test(b, result);
+   agx_compute_liveness(ctx);
+   ASSERT_FALSE(split->src[0].kill);
+   EXPECT_EQ(agx_calc_register_demand(ctx, false), base);
+   ralloc_free(mem);
+}

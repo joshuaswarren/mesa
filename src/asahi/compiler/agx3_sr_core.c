@@ -33,7 +33,7 @@ agx3_sr_witnessed(enum agx_isa_encoding enc, uint8_t sr, enum agx3_sr_width widt
       case 34: case 36: case 59:
       case 2: case 39: case 41: case 12:
          return true;
-      case 63:
+      case 57: case 58: case 63:
          return enc == AGX_ISA_ENCODING_AGX3C;
       case 65:
          return agx_isa_is_agx3(enc);

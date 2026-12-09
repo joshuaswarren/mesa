@@ -1276,3 +1276,832 @@ TEST(FeatureMatchingOpts, BoundedDmaDeclinesUnsupportedCondition)
       ralloc_free(b.shader);
    }
 }
+
+/* A compute constant program that computes over a buffer keeps its loads
+ * instead of promoting them into uniform DMA (which inflates declared
+ * uniforms and preamble TPS imports), while a forwarding-only compute shader
+ * still lowers into uniform DMA and drops its preamble. */
+TEST(FeatureMatchingOpts, ComputeComputingPreambleSkipsUniformDma)
+{
+   for (bool computes : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         computes ? "agx3-cs-cprog-computes" : "agx3-cs-cprog-forwards");
+      b.shader->info.io_lowered = true;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, nir_iadd_imm(&b, root, 64),
+         .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                         ACCESS_BUFFER_DESCRIPTOR_AGX),
+         .align_mul = 16);
+      nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                             nir_channel(&b, desc, 1));
+      nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+
+      nir_def *val;
+      if (computes) {
+         nir_def *acc = nir_imm_float(&b, 1.0f);
+         for (unsigned i = 0; i < 8; ++i) {
+            nir_def *v = nir_load_global_constant(
+               &b, 2, 32, nir_iadd_imm(&b, base, i * 8),
+               .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                               ACCESS_CAN_REORDER |
+                                               ACCESS_CAN_SPECULATE),
+               .align_mul = 8);
+            acc = nir_ffma(&b, acc, nir_channel(&b, v, 0),
+                           nir_channel(&b, v, 1));
+         }
+         val = acc;
+      } else {
+         val = nir_load_global_constant(
+            &b, 1, 32, base,
+            .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                            ACCESS_CAN_REORDER |
+                                            ACCESS_CAN_SPECULATE),
+            .align_mul = 4);
+      }
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *res = nir_fadd(&b, val, nir_u2f32(&b, gid));
+      nir_store_global(&b, res,
+                       nir_iadd(&b, out_ptr, nir_u2u64(&b, nir_imul_imm(&b, gid, 4))),
+                       .align_mul = 4);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      key.reserved_preamble = 8;
+      key.agx3_native_cprog = true;
+      key.g17p_native_uniforms = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+      key.g17p_dma_buffers_B = 64;
+      key.g17p_dma_buffer_count = 4;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      if (computes) {
+         EXPECT_TRUE(part.info.has_preamble);
+         EXPECT_EQ(part.info.agx3_uniform_dma_count, 0u);
+         EXPECT_EQ(part.info.preamble_scratch_size,
+                   part.info.agx3_preamble_inputs.storage_bytes);
+      } else {
+         EXPECT_FALSE(part.info.has_preamble);
+         EXPECT_GE(part.info.agx3_uniform_dma_count, 1u);
+      }
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Dead instructions after a guarded select root must not be pulled into the
+ * guarded `then` branch (where referencing `root` or post-root live defs
+ * violates SSA dominance). */
+TEST(FeatureMatchingOpts, GuardSelectedLoadsIgnoresDeadUsesAfterRoot)
+{
+   nir_builder b = make_compute("guard-selected-loads-dead-after-root");
+   nir_def *base = load_preamble_base(&b, 1, 64, 0);
+   nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *base_val = nir_iadd_imm(&b, x, 1);
+   nir_def *fallback = nir_imm_int(&b, 0);
+
+   auto load_ro = [&](nir_def *idx) {
+      nir_def *d = nir_load_agx(&b, 1, 32, base, idx);
+      nir_intrinsic_instr *intr = nir_def_as_intrinsic(d);
+      nir_intrinsic_set_base(intr, 0);
+      nir_intrinsic_set_format(intr, PIPE_FORMAT_R32_UINT);
+      nir_intrinsic_set_access(
+         intr, (gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
+      return d;
+   };
+
+   nir_def *ld1 = load_ro(x);
+   nir_def *ld2 = load_ro(nir_iadd_imm(&b, x, 1));
+   nir_def *c1 = nir_ult_imm(&b, ld1, 100);
+   nir_def *c2 = nir_ult_imm(&b, ld2, 100);
+   nir_def *sel1 = nir_bcsel(&b, c1, base_val, fallback);
+   nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+
+   nir_def *after_live = nir_iadd_imm(&b, root, 7);
+   nir_store_agx(&b, after_live, base, x, .format = PIPE_FORMAT_R32_UINT);
+
+   /* Dead instructions after `root` referencing `root` and `after_live`. */
+   (void)nir_iadd_imm(&b, root, 11);
+   (void)nir_iadd_imm(&b, after_live, 13);
+
+   nir_validate_shader(b.shader, "before guard_selected_loads dead_after_root");
+   EXPECT_TRUE(agx_nir_opt_guard_selected_loads(b.shader));
+   nir_validate_shader(b.shader, "after guard_selected_loads dead_after_root");
+
+   unsigned ifs = 0;
+   foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+      if (node->type == nir_cf_node_if)
+         ifs++;
+   }
+   EXPECT_EQ(ifs, 1u);
+   ralloc_free(b.shader);
+}
+
+/* Unrelated dead readonly loads in the same block must not inflate the slice
+ * load count and wrap a load-free select chain in a divergent guard branch. */
+TEST(FeatureMatchingOpts, GuardSelectedLoadsIgnoresUnrelatedDeadLoads)
+{
+   nir_builder b = make_compute("guard-selected-loads-dead-loads");
+   nir_def *base = load_preamble_base(&b, 1, 64, 0);
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *base_val = nir_iadd_imm(&b, x, 1);
+   nir_def *fallback = nir_imm_int(&b, 0);
+
+   auto load_ro = [&](nir_def *idx) {
+      nir_def *d = nir_load_agx(&b, 1, 32, base, idx);
+      nir_intrinsic_instr *intr = nir_def_as_intrinsic(d);
+      nir_intrinsic_set_base(intr, 0);
+      nir_intrinsic_set_format(intr, PIPE_FORMAT_R32_UINT);
+      nir_intrinsic_set_access(
+         intr, (gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
+      return d;
+   };
+
+   /* Two unrelated dead readonly loads. */
+   (void)load_ro(x);
+   (void)load_ro(y);
+
+   /* Pure ALU select chain with zero live loads. */
+   nir_def *c1 = nir_ult_imm(&b, x, 16);
+   nir_def *c2 = nir_ult_imm(&b, y, 16);
+   nir_def *sel1 = nir_bcsel(&b, c1, base_val, fallback);
+   nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+   nir_store_agx(&b, root, base, x, .format = PIPE_FORMAT_R32_UINT);
+
+   nir_validate_shader(b.shader, "before guard_selected_loads dead_loads");
+   EXPECT_FALSE(agx_nir_opt_guard_selected_loads(b.shader));
+   nir_validate_shader(b.shader, "after guard_selected_loads dead_loads");
+
+   unsigned ifs = 0;
+   foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+      if (node->type == nir_cf_node_if)
+         ifs++;
+   }
+   EXPECT_EQ(ifs, 0u);
+   ralloc_free(b.shader);
+}
+
+/* Atomic stores/loads must not be forwarded (straight-line or across if/else
+ * merges), and intervening volatile or atomic loads must block forwarding. */
+TEST(FeatureMatchingOpts, ForwardMergeLoadsRespectsAtomicAndVolatileAccess)
+{
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      nir_builder b = make_compute("forward-merge-atomic-volatile");
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *val = nir_iadd_imm(&b, idx, 7);
+
+      if (mode == 0) {
+         /* Straight-line atomic store/load pair must not be forwarded. */
+         nir_store_agx(&b, val, base, idx, .access = ACCESS_ATOMIC,
+                       .format = PIPE_FORMAT_R32_UINT);
+         nir_def *ld = nir_load_agx(&b, 1, 32, base, idx,
+                                    .access = ACCESS_ATOMIC,
+                                    .format = PIPE_FORMAT_R32_UINT);
+         nir_store_agx(&b, ld, base, nir_iadd_imm(&b, idx, 1),
+                       .format = PIPE_FORMAT_R32_UINT);
+      } else if (mode == 1 || mode == 2) {
+         /* Intervening volatile or atomic load must break forwarding. */
+         enum gl_access_qualifier barrier_acc =
+            mode == 1 ? ACCESS_VOLATILE : ACCESS_ATOMIC;
+         nir_store_agx(&b, val, base, idx, .format = PIPE_FORMAT_R32_UINT);
+         nir_def *obs = nir_load_agx(&b, 1, 32, base, nir_iadd_imm(&b, idx, 2),
+                                     .access = barrier_acc,
+                                     .format = PIPE_FORMAT_R32_UINT);
+         nir_def *reloaded =
+            nir_load_agx(&b, 1, 32, base, idx, .format = PIPE_FORMAT_R32_UINT);
+         nir_store_agx(&b, nir_iadd(&b, obs, reloaded), base,
+                       nir_iadd_imm(&b, idx, 1),
+                       .format = PIPE_FORMAT_R32_UINT);
+      } else {
+         /* Merge-diamond atomic stores/load must not be forwarded. */
+         nir_push_if(&b, nir_ieq_imm(&b, idx, 0));
+         {
+            nir_store_agx(&b, nir_imm_int(&b, 10), base, idx,
+                          .access = ACCESS_ATOMIC,
+                          .format = PIPE_FORMAT_R32_UINT);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_store_agx(&b, nir_imm_int(&b, 20), base, idx,
+                          .access = ACCESS_ATOMIC,
+                          .format = PIPE_FORMAT_R32_UINT);
+         }
+         nir_pop_if(&b, NULL);
+         nir_def *ld = nir_load_agx(&b, 1, 32, base, idx,
+                                    .access = ACCESS_ATOMIC,
+                                    .format = PIPE_FORMAT_R32_UINT);
+         nir_store_agx(&b, ld, base, nir_iadd_imm(&b, idx, 1),
+                       .format = PIPE_FORMAT_R32_UINT);
+      }
+
+      nir_validate_shader(b.shader, "before forward_merge_loads atomic/volatile");
+      EXPECT_FALSE(agx_nir_opt_forward_merge_loads(b.shader)) << "mode=" << mode;
+      nir_validate_shader(b.shader, "after forward_merge_loads atomic/volatile");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Pure-integer formats whose per-channel widths do not match the SSA component
+ * width (such as R10G10B10A2_UINT or R8G8B8X8_UINT with 4x8-bit values, or
+ * R16G16_UINT with 1x32-bit values) are not lossless raw bit copies and must
+ * not be forwarded. */
+TEST(FeatureMatchingOpts, ForwardMergeLoadsRejectsLossyPackedIntegerFormat)
+{
+   struct {
+      enum pipe_format fmt;
+      unsigned num_components;
+      unsigned bit_size;
+   } cases[] = {
+      {PIPE_FORMAT_R10G10B10A2_UINT, 4, 8},
+      {PIPE_FORMAT_R8G8B8X8_UINT, 4, 8},
+      {PIPE_FORMAT_R16G16_UINT, 1, 32},
+   };
+
+   for (const auto &tc : cases) {
+      nir_builder b = make_compute("forward-merge-packed-int-format");
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *val;
+      if (tc.num_components == 4) {
+         val = nir_vec4(&b, nir_imm_intN_t(&b, 1, tc.bit_size),
+                        nir_imm_intN_t(&b, 2, tc.bit_size),
+                        nir_imm_intN_t(&b, 3, tc.bit_size),
+                        nir_imm_intN_t(&b, 255, tc.bit_size));
+      } else {
+         val = nir_imm_intN_t(&b, 0x12345678, tc.bit_size);
+      }
+
+      nir_store_agx(&b, val, base, idx, .format = tc.fmt);
+      nir_def *reloaded = nir_load_agx(&b, tc.num_components, tc.bit_size,
+                                       base, idx, .format = tc.fmt);
+      nir_store_agx(&b, reloaded, base, nir_iadd_imm(&b, idx, 1),
+                    .format = tc.fmt);
+
+      nir_validate_shader(b.shader, "before forward_merge_loads packed fmt");
+      EXPECT_FALSE(agx_nir_opt_forward_merge_loads(b.shader))
+         << "fmt=" << util_format_short_name(tc.fmt);
+      nir_validate_shader(b.shader, "after forward_merge_loads packed fmt");
+      ralloc_free(b.shader);
+   }
+}
+
+/* A cooperative-matrix call between store_agx and load_agx may read or write
+ * memory and must block both straight-line and merge-diamond forwarding. */
+TEST(FeatureMatchingOpts, ForwardMergeLoadsDoesNotForwardAcrossCmatCall)
+{
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = make_compute("forward-merge-cmat-call");
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *val = nir_iadd_imm(&b, idx, 5);
+      nir_function *callee = nir_function_create(b.shader, "cmat_cb");
+
+      if (mode == 0) {
+         nir_store_agx(&b, val, base, idx, .format = PIPE_FORMAT_R32_UINT);
+         nir_cmat_call_instr *call = nir_cmat_call_instr_create(
+            b.shader, nir_cmat_call_op_per_element_op, callee);
+         nir_builder_instr_insert(&b, &call->instr);
+      } else {
+         nir_push_if(&b, nir_ieq_imm(&b, idx, 0));
+         {
+            nir_store_agx(&b, nir_imm_int(&b, 10), base, idx,
+                          .format = PIPE_FORMAT_R32_UINT);
+            nir_cmat_call_instr *call = nir_cmat_call_instr_create(
+               b.shader, nir_cmat_call_op_per_element_op, callee);
+            nir_builder_instr_insert(&b, &call->instr);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_store_agx(&b, nir_imm_int(&b, 20), base, idx,
+                          .format = PIPE_FORMAT_R32_UINT);
+         }
+         nir_pop_if(&b, NULL);
+      }
+
+      nir_def *reloaded =
+         nir_load_agx(&b, 1, 32, base, idx, .format = PIPE_FORMAT_R32_UINT);
+      nir_store_agx(&b, reloaded, base, nir_iadd_imm(&b, idx, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+
+      nir_validate_shader(b.shader, "before forward_merge_loads cmat_call");
+      EXPECT_FALSE(agx_nir_opt_forward_merge_loads(b.shader)) << "mode=" << mode;
+      nir_validate_shader(b.shader, "after forward_merge_loads cmat_call");
+      ralloc_free(b.shader);
+   }
+}
+
+/* An unreachable `if (cond)` inside a reachable loop may reference a uniform
+ * `cond` defined in a sibling `if` outside the loop. unswitch_uniform_ifs()
+ * must verify dominance against the target loop's preheader and skip
+ * unreachable candidates instead of hoisting a non-dominating def into the
+ * reachable preheader. */
+TEST(FeatureMatchingOpts, UnrollRuntimeLoopsUnswitchRejectsNonDominatingDeadCond)
+{
+   nir_builder b = make_compute("unswitch-non-dominating-dead-cond");
+   nir_def *gate = nir_ine_imm(&b, load_push_u32(&b, 0), 0);
+   nir_def *n = load_push_u32(&b, 4);
+   nir_def *base = load_preamble_base(&b, 1, 64, 0);
+   nir_def *tid = nir_load_local_invocation_index(&b);
+
+   nir_def *sibling_val = NULL;
+   nir_push_if(&b, gate);
+   {
+      sibling_val = load_push_u32(&b, 8);
+      store_global_ex(&b, sibling_val, base, 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_push_if(&b, nir_uge(&b, tid, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      /* Keep the loop side-effectful so nir_opt_dead_cf cannot delete the
+       * unswitched `if` after unswitch_uniform_ifs() hoists it into the
+       * reachable preheader. */
+      store_global_ex(&b, tid, base, 4);
+
+      /* Both arms break, making the following merge block and `if` unreachable
+       * while keeping the loop itself reachable. */
+      nir_push_if(&b, gate);
+      nir_jump(&b, nir_jump_break);
+      nir_push_else(&b, NULL);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *dead_cond = nir_ine_imm(&b, sibling_val, 0);
+      nir_push_if(&b, dead_cond);
+      {
+         nir_def *t0 = nir_iadd_imm(&b, tid, 1);
+         nir_def *t1 = nir_imul_imm(&b, t0, 3);
+         nir_def *t2 = nir_iadd(&b, t1, n);
+         nir_def *t3 = nir_ior_imm(&b, t2, 7);
+         store_global_ex(&b, t3, base, 4);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *e0 = nir_iadd_imm(&b, tid, 2);
+         nir_def *e1 = nir_imul_imm(&b, e0, 5);
+         nir_def *e2 = nir_iadd(&b, e1, n);
+         nir_def *e3 = nir_ior_imm(&b, e2, 11);
+         store_global_ex(&b, e3, base, 4);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before unswitch non-dominating dead cond");
+   EXPECT_FALSE(agx_nir_unroll_runtime_loops(b.shader, 4, 256, NULL));
+   nir_validate_shader(b.shader, "after unswitch non-dominating dead cond");
+   ralloc_free(b.shader);
+}
+
+/* An unreachable block after a no-exit inner loop inside a reachable read-only
+ * loop may load from an address defined in a sibling `if` outside the loop.
+ * agx_nir_hoist_readonly_loop_loads() must verify dominance against the
+ * preheader and skip unreachable blocks instead of hoisting a non-dominating
+ * address into the reachable preheader. */
+TEST(FeatureMatchingOpts, HoistReadonlyLoopLoadsRejectsNonDominatingDeadLoad)
+{
+   nir_builder b = make_compute("hoist-readonly-non-dominating-dead-load");
+   nir_def *gate = nir_ine_imm(&b, load_push_u32(&b, 0), 0);
+   nir_def *n = load_push_u32(&b, 4);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_def *sibling_addr = NULL;
+   nir_push_if(&b, gate);
+   {
+      sibling_addr = load_preamble_base(&b, 1, 64, 0);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv->instr, &iv->def, 1, 32);
+      nir_phi_instr_add_src(iv, nir_loop_predecessor_block(loop), zero);
+
+      nir_push_if(&b, nir_uge(&b, &iv->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      /* No-exit inner loop makes the subsequent top-level block unreachable
+       * while keeping the outer loop reachable and single-break. */
+      nir_loop *inner_inf = nir_push_loop(&b);
+      nir_pop_loop(&b, inner_inf);
+
+      nir_def *val = load_global_ex(&b, 1, 32, sibling_addr, 4);
+      nir_def *next = nir_iadd(&b, &iv->def, val);
+      nir_phi_instr_add_src(iv, nir_cursor_current_block(b.cursor), next);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &iv->instr);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before hoist non-dominating dead load");
+   EXPECT_FALSE(agx_nir_hoist_readonly_loop_loads(b.shader));
+   nir_validate_shader(b.shader, "after hoist non-dominating dead load");
+   ralloc_free(b.shader);
+}
+
+/* A loop whose preheader ends in a jump (e.g. `break`) is dead. Unswitching
+ * must not insert instructions or `if` nodes after a jump-terminated
+ * preheader. */
+TEST(FeatureMatchingOpts, UnrollRuntimeLoopsUnswitchRejectsJumpPreheader)
+{
+   nir_builder b = make_compute("unswitch-jump-preheader");
+   nir_def *ucond = nir_ine_imm(&b, load_push_u32(&b, 0), 0);
+   nir_def *n = load_push_u32(&b, 4);
+   nir_def *base = load_preamble_base(&b, 1, 64, 0);
+   nir_def *tid = nir_load_local_invocation_index(&b);
+
+   nir_loop *outer = nir_push_loop(&b);
+   {
+      nir_jump(&b, nir_jump_break);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_push_if(&b, nir_uge(&b, tid, n));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_push_if(&b, ucond);
+         {
+            nir_def *t0 = nir_iadd_imm(&b, tid, 1);
+            nir_def *t1 = nir_imul_imm(&b, t0, 3);
+            nir_def *t2 = nir_iadd(&b, t1, n);
+            nir_def *t3 = nir_ior_imm(&b, t2, 7);
+            store_global_ex(&b, t3, base, 4);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_def *e0 = nir_iadd_imm(&b, tid, 2);
+            nir_def *e1 = nir_imul_imm(&b, e0, 5);
+            nir_def *e2 = nir_iadd(&b, e1, n);
+            nir_def *e3 = nir_ior_imm(&b, e2, 11);
+            store_global_ex(&b, e3, base, 4);
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_loop(&b, loop);
+   }
+   nir_pop_loop(&b, outer);
+
+   nir_validate_shader(b.shader, "before unswitch jump preheader");
+   EXPECT_FALSE(agx_nir_unroll_runtime_loops(b.shader, 4, 256, NULL));
+   nir_validate_shader(b.shader, "after unswitch jump preheader");
+   ralloc_free(b.shader);
+}
+
+/* agx_nir_hoist_readonly_loop_loads() must not hoist a global load out of a
+ * dead loop past a jump-terminated preheader (which would place the load
+ * before `return` and execute it unconditionally). */
+TEST(FeatureMatchingOpts, HoistReadonlyLoopLoadsRejectsJumpPreheader)
+{
+   nir_builder b = make_compute("hoist-readonly-jump-preheader");
+   nir_def *src = load_preamble_base(&b, 1, 64, 0);
+   nir_def *n = load_push_u32(&b, 0);
+   nir_def *tid = nir_load_local_invocation_index(&b);
+
+   nir_jump(&b, nir_jump_return);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *val = load_global_ex(&b, 1, 32, src, 4);
+      nir_push_if(&b, nir_uge(&b, nir_iadd(&b, tid, val), n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before hoist jump preheader");
+   EXPECT_FALSE(agx_nir_hoist_readonly_loop_loads(b.shader));
+   nir_validate_shader(b.shader, "after hoist jump preheader");
+   ralloc_free(b.shader);
+}
+
+/* Volatile/atomic/coherent loads must never be hoisted as loop-invariant
+ * conditions by unswitch_uniform_ifs() or by agx_nir_hoist_readonly_loop_loads(). */
+TEST(FeatureMatchingOpts, UnrollAndHoistRejectVolatileAndAtomicLoads)
+{
+   /* Case 1: header_invariant() must not hoist an ACCESS_ATOMIC bound load
+    * into the preheader even if ACCESS_CAN_REORDER is set. */
+   {
+      nir_builder b = make_compute("unroll-atomic-header-bound");
+      nir_def *src = load_preamble_base(&b, 1, 64, 0);
+      nir_def *dst = load_preamble_base(&b, 1, 64, 8);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+         nir_def_init(&iv->instr, &iv->def, 1, 32);
+         nir_phi_instr_add_src(iv, nir_loop_predecessor_block(loop), zero);
+
+         nir_def *bound = nir_load_global_constant(&b, 1, 32, src);
+         nir_intrinsic_instr *bintr = nir_def_as_intrinsic(bound);
+         nir_intrinsic_set_align(bintr, 4, 0);
+         nir_intrinsic_set_access(
+            bintr, (gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_ATOMIC));
+
+         nir_push_if(&b, nir_uge(&b, &iv->def, bound));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_def *addr = nir_iadd(&b, dst, nir_u2u64(&b, nir_ishl_imm(&b, &iv->def, 2)));
+         store_global_ex(&b, &iv->def, addr, 4);
+
+         nir_def *next = nir_iadd_imm(&b, &iv->def, 1);
+         nir_phi_instr_add_src(iv, nir_cursor_current_block(b.cursor), next);
+         nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                          &iv->instr);
+      }
+      nir_pop_loop(&b, loop);
+
+      nir_validate_shader(b.shader, "before unroll atomic header bound");
+      EXPECT_FALSE(agx_nir_unroll_runtime_loops(b.shader, 4, 256, NULL));
+      EXPECT_EQ(count_in_loops(b.shader, nir_intrinsic_load_global_constant), 1u);
+      nir_validate_shader(b.shader, "after unroll atomic header bound");
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: agx_nir_hoist_readonly_loop_loads() must not hoist ACCESS_ATOMIC
+    * global loads out of a read-only loop. */
+   {
+      nir_builder b = make_compute("hoist-readonly-atomic-load");
+      nir_def *src = load_preamble_base(&b, 1, 64, 0);
+      nir_def *n = load_push_u32(&b, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+         nir_def_init(&iv->instr, &iv->def, 1, 32);
+         nir_phi_instr_add_src(iv, nir_loop_predecessor_block(loop), zero);
+
+         nir_def *val = load_global_ex(&b, 1, 32, src, 4, ACCESS_ATOMIC);
+         nir_push_if(&b, nir_uge(&b, nir_iadd(&b, &iv->def, val), n));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_def *next = nir_iadd_imm(&b, &iv->def, 1);
+         nir_phi_instr_add_src(iv, nir_cursor_current_block(b.cursor), next);
+         nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                          &iv->instr);
+      }
+      nir_pop_loop(&b, loop);
+
+      nir_validate_shader(b.shader, "before hoist atomic load");
+      EXPECT_FALSE(agx_nir_hoist_readonly_loop_loads(b.shader));
+      nir_validate_shader(b.shader, "after hoist atomic load");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Loops whose preheader is unreachable (e.g. after a no-exit loop) must not
+ * be transformed by runtime unrolling or readonly loop-load hoisting. */
+TEST(FeatureMatchingOpts, UnrollAndHoistRejectUnreachablePreheader)
+{
+   nir_builder b = make_compute("unroll-unreachable-preheader");
+   nir_def *src = load_preamble_base(&b, 1, 64, 0);
+   nir_def *n = load_push_u32(&b, 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   /* No-exit loop makes the following block unreachable without ending in a
+    * jump. */
+   nir_loop *inf = nir_push_loop(&b);
+   nir_pop_loop(&b, inf);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv->instr, &iv->def, 1, 32);
+      nir_phi_instr_add_src(iv, nir_loop_predecessor_block(loop), zero);
+
+      nir_def *val = load_global_ex(&b, 1, 32, src, 4);
+      nir_push_if(&b, nir_uge(&b, &iv->def, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *next = nir_iadd(&b, &iv->def, val);
+      (void)next;
+      nir_phi_instr_add_src(iv, nir_cursor_current_block(b.cursor),
+                            nir_iadd_imm(&b, &iv->def, 1));
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &iv->instr);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before unreachable preheader");
+   EXPECT_FALSE(agx_nir_hoist_readonly_loop_loads(b.shader));
+   EXPECT_FALSE(agx_nir_unroll_runtime_loops(b.shader, 4, 256, NULL));
+   nir_validate_shader(b.shader, "after unreachable preheader");
+   ralloc_free(b.shader);
+}
+
+/* agx_nir_opt_forward_merge_loads must skip unreachable blocks rather than
+ * mutating IR after a non-terminating loop. */
+TEST(FeatureMatchingOpts, ForwardMergeLoadsSkipsUnreachableBlock)
+{
+   nir_builder b = make_compute("forward-merge-unreachable");
+   nir_def *base = load_preamble_base(&b, 1, 64, 0);
+   nir_def *x = nir_load_local_invocation_index(&b);
+
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_store_agx(&b, x, base, x, .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_loop(&b, loop);
+
+   /* Unreachable after the no-exit loop. */
+   nir_store_agx(&b, nir_imm_int(&b, 42), base, x,
+                 .format = PIPE_FORMAT_R32_UINT);
+   nir_def *ld = nir_load_agx(&b, 1, 32, base, x,
+                              .format = PIPE_FORMAT_R32_UINT);
+   nir_store_agx(&b, ld, base, nir_iadd_imm(&b, x, 1),
+                 .format = PIPE_FORMAT_R32_UINT);
+
+   nir_validate_shader(b.shader, "before forward_merge_loads unreachable");
+   EXPECT_FALSE(agx_nir_opt_forward_merge_loads(b.shader));
+   nir_validate_shader(b.shader, "after forward_merge_loads unreachable");
+   ralloc_free(b.shader);
+}
+
+/* Volatile, coherent, or atomic load_constant_agx must not be wrapped behind
+ * a newly introduced guard branch. */
+TEST(FeatureMatchingOpts, GuardSelectedLoadsRejectsVolatileLoadConstant)
+{
+   const enum gl_access_qualifier bad_flags[] = {
+      ACCESS_VOLATILE,
+      ACCESS_COHERENT,
+      ACCESS_ATOMIC,
+   };
+
+   for (enum gl_access_qualifier flag : bad_flags) {
+      nir_builder b = make_compute("guard-selected-volatile-const");
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *x = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_iadd_imm(&b, x, 1);
+      nir_def *base_val = nir_iadd_imm(&b, x, 100);
+      nir_def *fallback = nir_imm_int(&b, 0);
+
+      nir_def *l1 = nir_load_constant_agx(&b, 1, 32, base, x,
+                                          .access = flag,
+                                          .format = PIPE_FORMAT_R32_UINT);
+      nir_def *l2 = nir_load_constant_agx(&b, 1, 32, base, y,
+                                          .access = flag,
+                                          .format = PIPE_FORMAT_R32_UINT);
+      nir_def *c1 = nir_ult_imm(&b, l1, 16);
+      nir_def *c2 = nir_ult_imm(&b, l2, 16);
+      nir_def *sel1 = nir_bcsel(&b, c1, base_val, fallback);
+      nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+      nir_store_agx(&b, root, base, x, .format = PIPE_FORMAT_R32_UINT);
+
+      nir_validate_shader(b.shader, "before guard_selected_loads const access");
+      EXPECT_FALSE(agx_nir_opt_guard_selected_loads(b.shader));
+      nir_validate_shader(b.shader, "after guard_selected_loads const access");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Volatile, coherent, or atomic load_agx must not be wrapped behind a guard
+ * branch even if ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE are also present. */
+TEST(FeatureMatchingOpts, GuardSelectedLoadsRejectsVolatileAtomicCoherentLoadAgx)
+{
+   const enum gl_access_qualifier bad_flags[] = {
+      ACCESS_VOLATILE,
+      ACCESS_COHERENT,
+      ACCESS_ATOMIC,
+   };
+
+   for (enum gl_access_qualifier flag : bad_flags) {
+      nir_builder b = make_compute("guard-selected-volatile-agx");
+      nir_def *base = load_preamble_base(&b, 1, 64, 0);
+      nir_def *x = nir_load_local_invocation_index(&b);
+      nir_def *y = nir_iadd_imm(&b, x, 1);
+      nir_def *base_val = nir_iadd_imm(&b, x, 100);
+      nir_def *fallback = nir_imm_int(&b, 0);
+
+      enum gl_access_qualifier acc = (enum gl_access_qualifier)(
+         ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE | flag);
+      nir_def *l1 = nir_load_agx(&b, 1, 32, base, x, .access = acc,
+                                 .format = PIPE_FORMAT_R32_UINT);
+      nir_def *l2 = nir_load_agx(&b, 1, 32, base, y, .access = acc,
+                                 .format = PIPE_FORMAT_R32_UINT);
+      nir_def *c1 = nir_ult_imm(&b, l1, 16);
+      nir_def *c2 = nir_ult_imm(&b, l2, 16);
+      nir_def *sel1 = nir_bcsel(&b, c1, base_val, fallback);
+      nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+      nir_store_agx(&b, root, base, x, .format = PIPE_FORMAT_R32_UINT);
+
+      nir_validate_shader(b.shader, "before guard_selected_loads agx access");
+      EXPECT_FALSE(agx_nir_opt_guard_selected_loads(b.shader));
+      nir_validate_shader(b.shader, "after guard_selected_loads agx access");
+      ralloc_free(b.shader);
+   }
+}
+
+/* Unreachable blocks (e.g. after a no-exit loop) must not be rewritten by
+ * agx_nir_opt_guard_selected_loads(). */
+TEST(FeatureMatchingOpts, GuardSelectedLoadsSkipsUnreachableBlock)
+{
+   nir_builder b = make_compute("guard-selected-unreachable-block");
+   nir_def *base = load_preamble_base(&b, 1, 64, 0);
+   nir_def *x = nir_load_local_invocation_index(&b);
+   nir_def *y = nir_iadd_imm(&b, x, 1);
+   nir_def *base_val = nir_iadd_imm(&b, x, 100);
+   nir_def *fallback = nir_imm_int(&b, 0);
+
+   nir_loop *inf = nir_push_loop(&b);
+   nir_pop_loop(&b, inf);
+
+   enum gl_access_qualifier acc =
+      (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
+   nir_def *l1 = nir_load_agx(&b, 1, 32, base, x, .access = acc,
+                              .format = PIPE_FORMAT_R32_UINT);
+   nir_def *l2 = nir_load_agx(&b, 1, 32, base, y, .access = acc,
+                              .format = PIPE_FORMAT_R32_UINT);
+   nir_def *c1 = nir_ult_imm(&b, l1, 16);
+   nir_def *c2 = nir_ult_imm(&b, l2, 16);
+   nir_def *sel1 = nir_bcsel(&b, c1, base_val, fallback);
+   nir_def *root = nir_bcsel(&b, c2, sel1, fallback);
+   nir_store_agx(&b, root, base, x, .format = PIPE_FORMAT_R32_UINT);
+
+   nir_validate_shader(b.shader, "before guard_selected_loads unreachable");
+   EXPECT_FALSE(agx_nir_opt_guard_selected_loads(b.shader));
+   nir_validate_shader(b.shader, "after guard_selected_loads unreachable");
+   ralloc_free(b.shader);
+}
+
+/* Non-buffer 64-bit descriptors at 16-byte-aligned static-set offsets (such as
+ * VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, which is an 8-byte GPU VA
+ * with no trailing size dword and carries neither ACCESS_BUFFER_DESCRIPTOR_AGX
+ * nor ACCESS_BUFFER_BINDING_AGX) must never promote to AGX3_UNIFORM_DMA_BUFFER;
+ * otherwise hk_g17p_dma_buffer_in() reads size == 0 from trailing padding and
+ * redirects BVH loads to AGX_ZERO_PAGE_ADDRESS. Buffer descriptors tagged with
+ * ACCESS_BUFFER_BINDING_AGX at the same offset still promote. */
+TEST(FeatureMatchingOpts, UniformDmaBufferRequiresBufferDescriptorAccess)
+{
+   for (int tagged = 0; tagged < 2; ++tagged) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options,
+         tagged ? "agx3-dma-tagged-buf-desc" : "agx3-dma-untagged-as-desc");
+      b.shader->info.io_lowered = true;
+      b.shader->info.outputs_written = VARYING_BIT_POS;
+
+      nir_def *set0 = nir_load_preamble(&b, 1, 64, .base = 4);
+      enum gl_access_qualifier acc = (enum gl_access_qualifier)(
+         ACCESS_CAN_SPECULATE | (tagged ? ACCESS_BUFFER_BINDING_AGX : 0));
+      nir_def *desc = nir_load_global_constant(
+         &b, tagged ? 4 : 2, 32, nir_iadd_imm(&b, set0, 32),
+         .access = acc, .align_mul = 16);
+      nir_def *addr = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                             nir_channel(&b, desc, 1));
+      nir_def *hdr = nir_load_global_constant(
+         &b, 1, 32, nir_iadd_imm(&b, addr, 0x20),
+         .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                         ACCESS_CAN_REORDER |
+                                         ACCESS_CAN_SPECULATE),
+         .align_mul = 4);
+      nir_def *x = nir_u2f32(&b, hdr);
+      nir_def *pos[4] = {x, nir_imm_float(&b, 0.0f),
+                         nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)};
+      for (unsigned c = 0; c < 4; ++c)
+         nir_store_uvs_agx(&b, pos[c], nir_imm_intN_t(&b, c, 16));
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G16G;
+      key.reserved_preamble = 8;
+      key.no_preamble = true;
+      key.g17p_uniform_dma = true;
+      key.g17p_dma_root = 0;
+      key.g17p_dma_set_mask = 1;
+      key.g17p_dma_static_set_mask = 1;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      bool has_buf_dma = false;
+      for (unsigned i = 0; i < part.info.agx3_uniform_dma_count; ++i)
+         has_buf_dma |=
+            part.info.agx3_uniform_dma[i].source == AGX3_UNIFORM_DMA_BUFFER;
+      EXPECT_EQ(has_buf_dma, tagged != 0) << "tagged=" << tagged;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}

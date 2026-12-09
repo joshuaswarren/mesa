@@ -86,13 +86,24 @@ hk_g17p_patch_plan_init(struct hk_g17p_patch_plan *plan,
 
    uint64_t end = 0;
    unsigned leader = 0;
+   bool have_cluster = false;
    plan->shared = false;
    for (unsigned k = 0; k < range_count; ++k) {
       const unsigned i = order[k];
+      if (independent && ranges[i].size_halfs == 0) {
+         plan->leader[i] = i;
+         continue;
+      }
       const uint64_t start = ranges[i].address;
-      if (k == 0 || independent || start > end + HK_G17P_PATCH_CLUSTER_GAP) {
+      /* Even an independent plan must keep overlapping ranges coupled under one
+       * shared leader: relocation matching below resolves by address, so two
+       * aliased ranges cannot move independently without losing range identity. */
+      if (!have_cluster ||
+          (independent ? start >= end
+                       : start > end + HK_G17P_PATCH_CLUSTER_GAP)) {
          leader = i;
          end = 0;
+         have_cluster = true;
       }
       plan->leader[i] = leader;
       plan->shared |= leader != i;
@@ -133,6 +144,8 @@ static inline bool
 hk_g17p_patch_plan_fits(const struct hk_g17p_patch_plan *plan,
                         const struct agx3_ioto_uniform_range *ranges)
 {
+   if (likely(!plan->shared && !plan->short_count))
+      return true;
    for (unsigned i = 0; plan->shared && i < plan->range_count; ++i) {
       const unsigned l = plan->leader[i];
       if (ranges[i].address - plan->address[i] !=

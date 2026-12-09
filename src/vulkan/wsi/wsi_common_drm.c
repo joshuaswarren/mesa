@@ -30,6 +30,7 @@
 #include "util/u_atomic.h"
 #include "util/xmlconfig.h"
 #include "vk_device.h"
+#include "vk_drm_syncobj.h"
 #include "vk_physical_device.h"
 #include "vk_log.h"
 #include "vk_util.h"
@@ -420,6 +421,41 @@ done:
    return result;
 }
 
+static VkResult
+wsi_copy_image_syncobj(struct vk_device *device, const struct wsi_image *image,
+                       const struct vk_sync_type *type, struct vk_sync **out)
+{
+   struct vk_sync *sync;
+   VkResult result = vk_sync_create(device, type, VK_SYNC_IS_SHAREABLE, 0, &sync);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct vk_drm_syncobj sources[WSI_ES_COUNT];
+   struct vk_sync_wait waits[WSI_ES_COUNT];
+   for (unsigned i = 0; i < WSI_ES_COUNT; i++) {
+      /* These are borrowed handles. The payload copy only reads the type,
+       * handle and timeline point of each source. */
+      sources[i] = (struct vk_drm_syncobj){
+         .base = {.type = type, .flags = VK_SYNC_IS_TIMELINE},
+         .syncobj = image->explicit_sync[i].handle,
+      };
+      waits[i] = (struct vk_sync_wait){
+         .sync = &sources[i].base,
+         .wait_value = image->explicit_sync[i].timeline,
+      };
+   }
+
+   const struct vk_sync_signal signal = {.sync = sync};
+   result = vk_drm_syncobj_copy_payloads(device, WSI_ES_COUNT, waits, 1, &signal);
+   if (result != VK_SUCCESS) {
+      vk_sync_destroy(device, sync);
+      return result;
+   }
+
+   *out = sync;
+   return VK_SUCCESS;
+}
+
 /**
  * Merges the explicit sync acquire/release timeline points for the image into
  * vk_sync, for the purpose of creating the AcquireNextImage fence/semaphores.
@@ -445,6 +481,13 @@ wsi_create_sync_for_image_syncobj(const struct wsi_swapchain *chain,
       /* Signal immediately, there is no release to forward. */
       return wsi_create_sync_imm(device, sync_out);
    }
+
+   /* Join both points on the DRM timeline and take a binary snapshot.
+    * Both points matter: the compositor may release a skipped frame before
+    * the application's rendering completes. */
+   if (vk_sync_type_is_drm_syncobj(sync_type) &&
+       !((req_features | VK_SYNC_FEATURE_TIMELINE) & ~sync_type->features))
+      return wsi_copy_image_syncobj(device, image, sync_type, sync_out);
 
    /* Transfer over to a new sync file with a
     * surrogate handle.

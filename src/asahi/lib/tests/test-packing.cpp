@@ -7,10 +7,15 @@
 #include "agx_uvs.h"
 #include "asahi/compiler/agx_compile.h"
 #include "agx_vdm_mesh_core.h"
+#include "util/format/format_utils.h"
 #include <cstring>
 #include <array>
 
 #include <gtest/gtest.h>
+
+extern "C" void agx_pack_border(struct agx_border_packed *out,
+                                const uint32_t in[4],
+                                enum pipe_format format);
 
 const struct {
    float f;
@@ -169,7 +174,12 @@ TEST(Gen1Mesh, G16GPacksG17PRecords)
    ASSERT_TRUE(agx_vdm_mesh_dispatch_pack(AGX_CHIP_G16G, &dispatch, d16));
    EXPECT_EQ(memcmp(d17, d16, sizeof(d17)), 0);
 
-   for (agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G16S, AGX_CHIP_G13G}) {
+   for (agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C}) {
+      EXPECT_TRUE(agx_chip_gen1_mesh(chip));
+      ASSERT_TRUE(agx_vdm_mesh_dispatch_pack(chip, &dispatch, d16));
+      EXPECT_EQ(memcmp(d17, d16, sizeof(d17)), 0);
+   }
+   for (agx_chip chip : {AGX_CHIP_G15P, AGX_CHIP_G16S, AGX_CHIP_G13G}) {
       EXPECT_FALSE(agx_vdm_mesh_dispatch_pack(chip, &dispatch, d16));
       EXPECT_FALSE(agx_chip_gen1_mesh(chip));
    }
@@ -271,4 +281,78 @@ TEST(Packing, CfBindingsSelectPerspective)
    EXPECT_EQ(packed[1].opaque[0] & ~BITFIELD_RANGE(2, 3), 0x456u << 5);
    EXPECT_EQ((packed[2].opaque[0] >> 2) & 0x7u, (unsigned)AGX_SHADE_MODEL_FLAT_VERTEX_0);
    EXPECT_EQ(packed[2].opaque[0] & ~BITFIELD_RANGE(2, 3), 0x789u << 5);
+}
+
+TEST(Border, InverseSwizzleNonSelfInverseAndReplicated)
+{
+   const float r = 0.25f, g = 0.50f, b = 0.75f, a = 1.0f;
+   const uint32_t in[4] = {fui(r), fui(g), fui(b), fui(a)};
+   const uint32_t r8 = _mesa_float_to_unorm(r, 8);
+   const uint32_t g8 = _mesa_float_to_unorm(g, 8);
+   const uint32_t b8 = _mesa_float_to_unorm(b, 8);
+   const uint32_t a8 = _mesa_float_to_unorm(a, 8);
+
+   const struct {
+      enum pipe_format format;
+      uint32_t expected[4];
+   } cases[] = {
+      /* Self-inverse baselines */
+      {PIPE_FORMAT_R8G8B8A8_UNORM, {r8, g8, b8, a8}},
+      {PIPE_FORMAT_B8G8R8A8_UNORM, {b8, g8, r8, a8}},
+      /* 4-cycle swizzle {Y, Z, W, X}: memory order is [A, R, G, B] */
+      {PIPE_FORMAT_A8R8G8B8_UNORM, {a8, r8, g8, b8}},
+      /* VOID chan 0 with non-self-inverse swizzles */
+      {PIPE_FORMAT_X8R8G8B8_UNORM, {0, r8, g8, b8}},
+      {PIPE_FORMAT_X8B8G8R8_UNORM, {0, b8, g8, r8}},
+      /* Replicated luminance + alpha {X, X, X, Y}: memory order is [R, A, 0, 0] */
+      {PIPE_FORMAT_L8A8_UNORM, {r8, a8, 0, 0}},
+      /* Alpha-only {0, 0, 0, X}: memory order is [A, 0, 0, 0] */
+      {PIPE_FORMAT_A8_UNORM, {a8, 0, 0, 0}},
+   };
+
+   for (const auto &c : cases) {
+      struct agx_border_packed packed = {};
+      agx_pack_border(&packed, in, c.format);
+      agx_unpack(NULL, packed.opaque, BORDER, unpacked);
+      EXPECT_EQ(unpacked.channel_0, c.expected[0]) << util_format_name(c.format);
+      EXPECT_EQ(unpacked.channel_1, c.expected[1]) << util_format_name(c.format);
+      EXPECT_EQ(unpacked.channel_2, c.expected[2]) << util_format_name(c.format);
+      EXPECT_EQ(unpacked.channel_3, c.expected[3]) << util_format_name(c.format);
+   }
+}
+
+TEST(Border, SrgbChannelPrecisionFollowsLogicalRgb)
+{
+   const float r = 0.25f, g = 0.50f, b = 0.75f, a = 1.0f;
+   const uint32_t in[4] = {fui(r), fui(g), fui(b), fui(a)};
+   const uint32_t a8 = _mesa_float_to_unorm(a, 8);
+   const uint32_t r12 = _mesa_float_to_unorm(r, 12);
+   const uint32_t g12 = _mesa_float_to_unorm(g, 12);
+   const uint32_t b12 = _mesa_float_to_unorm(b, 12);
+
+   const struct {
+      enum pipe_format format;
+      uint32_t expected[4];
+   } cases[] = {
+      /* Self-inverse baselines: RGB are 12-bit sRGB, alpha is 8-bit linear */
+      {PIPE_FORMAT_R8G8B8A8_SRGB, {r12, g12, b12, a8}},
+      {PIPE_FORMAT_B8G8R8A8_SRGB, {b12, g12, r12, a8}},
+      /* Alpha is memory channel 0 (8-bit); R, G, B are channels 1..3 (12-bit) */
+      {PIPE_FORMAT_A8R8G8B8_SRGB, {a8, r12, g12, b12}},
+      /* VOID channel 0; R, G, B are channels 1..3 (all 12-bit sRGB) */
+      {PIPE_FORMAT_X8R8G8B8_SRGB, {0, r12, g12, b12}},
+      {PIPE_FORMAT_X8B8G8R8_SRGB, {0, b12, g12, r12}},
+      /* L is memory channel 0 (12-bit sRGB); A is memory channel 1 (8-bit linear) */
+      {PIPE_FORMAT_L8A8_SRGB, {r12, a8, 0, 0}},
+   };
+
+   for (const auto &c : cases) {
+      struct agx_border_packed packed = {};
+      agx_pack_border(&packed, in, c.format);
+      agx_unpack(NULL, packed.opaque, BORDER, unpacked);
+      EXPECT_EQ(unpacked.channel_0, c.expected[0]) << util_format_name(c.format);
+      EXPECT_EQ(unpacked.channel_1, c.expected[1]) << util_format_name(c.format);
+      EXPECT_EQ(unpacked.channel_2, c.expected[2]) << util_format_name(c.format);
+      EXPECT_EQ(unpacked.channel_3, c.expected[3]) << util_format_name(c.format);
+   }
 }

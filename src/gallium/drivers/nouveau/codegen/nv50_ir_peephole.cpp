@@ -3173,6 +3173,8 @@ MemoryOpt::runOpt(BasicBlock *bb)
          purgeRecords(ldst, ldst->src(0).getFile());
          continue;
       }
+      if (ldst->op == OP_LOAD && typeSizeof(ldst->dType) < 4)
+         continue;
 
       if (ldst->op == OP_LOAD || ldst->op == OP_VFETCH) {
          if (ldst->subOp == NV50_IR_SUBOP_LOAD_LOCKED) {

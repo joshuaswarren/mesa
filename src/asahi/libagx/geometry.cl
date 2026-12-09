@@ -49,10 +49,14 @@ increment_ia_restart(global uint32_t *ia_vertices,
          partial++;
    }
 
-   /* Accumulate the partials across the workgroup */
+   /* Reduce within each subgroup first, then accumulate across subgroups
+    * with a single atomic per subgroup instead of one per thread. */
+   uint sg_partial = sub_group_scan_exclusive_add(partial) + partial;
+   sg_partial = sub_group_broadcast(sg_partial, get_sub_group_size() - 1u);
    *scratch = 0;
    barrier(CLK_LOCAL_MEM_FENCE);
-   atomic_add(scratch, partial);
+   if (get_sub_group_local_id() == 0)
+      atomic_add(scratch, sg_partial);
    barrier(CLK_LOCAL_MEM_FENCE);
 
    /* Elect a single thread from the workgroup to increment the counters */
@@ -147,6 +151,97 @@ libagx_unroll_restart(global struct poly_heap *heap, uint64_t index_buffer,
    poly_unroll_restart(out_draw, heap, in_draw, index_buffer,
                        index_buffer_size_el, index_size_B, restart_index,
                        flatshade_first, mode, scratch);
+}
+
+/* Unroll primitive restart for MESA_PRIM_PATCHES: each contiguous non-restart
+ * run emits floor(subcount / verts_per_patch) complete patches and discards
+ * any trailing incomplete control points before a restart or end of draw. */
+KERNEL(1024)
+libagx_unroll_restart_patches(global struct poly_heap *heap,
+                              uint64_t index_buffer, constant uint *in_draw,
+                              global uint32_t *out_draw, uint32_t restart_index,
+                              uint32_t index_buffer_size_el,
+                              uint32_t index_size_log2,
+                              uint32_t verts_per_patch)
+{
+   uint tid = cl_local_id.x;
+   uint count = in_draw[0];
+   uint index_size_B = 1u << index_size_log2;
+
+   POLY_DECL_UNROLL_RESTART_SCRATCH(scratch, 1024);
+
+   uintptr_t out_ptr = 0;
+   if (tid == 0) {
+      uint max_patches = verts_per_patch ? (count / verts_per_patch) : 0;
+      uint64_t max_verts = (uint64_t)max_patches * verts_per_patch;
+      uint old_heap_bottom_B = 0;
+      if (poly_heap_try_alloc_offs(heap, max_verts * index_size_B,
+                                   &old_heap_bottom_B)) {
+         out_draw[1] = in_draw[1];                       /* instance count */
+         out_draw[2] = old_heap_bottom_B / index_size_B; /* index offset */
+         out_draw[3] = in_draw[3];                       /* index bias */
+         out_draw[4] = in_draw[4];                       /* base instance */
+         out_ptr = (uintptr_t)((global uchar *)heap->base + old_heap_bottom_B);
+      } else {
+         out_draw[0] = 0;
+         out_draw[1] = 0;
+         out_draw[2] = 0;
+         out_draw[3] = 0;
+         out_draw[4] = 0;
+      }
+      if (get_num_sub_groups() > 1)
+         *(uintptr_t *)scratch = out_ptr;
+   }
+
+   if (get_num_sub_groups() > 1) {
+      barrier(CLK_LOCAL_MEM_FENCE);
+      out_ptr = *(uintptr_t *)scratch;
+   } else {
+      out_ptr = sub_group_broadcast(out_ptr, 0);
+   }
+
+   if (out_ptr == 0)
+      return;
+
+   uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
+      index_buffer, index_buffer_size_el, in_draw[2], index_size_B));
+   uint in_range_el =
+      poly_index_buffer_range_el(index_buffer_size_el, in_draw[2]);
+
+   uint out_verts = 0;
+   uint needle = 0;
+   while (needle < count) {
+      uint next_restart = needle;
+      for (;;) {
+         uint idx = next_restart + tid;
+         bool restart =
+            idx >= count || poly_load_index(in_ptr, in_range_el, idx,
+                                            index_size_B) == restart_index;
+
+         uint next_offs = poly_work_group_first_true(restart, scratch);
+
+         next_restart += next_offs;
+         if (next_offs < cl_local_size.x)
+            break;
+      }
+
+      uint subcount = next_restart - needle;
+      uint subverts =
+         verts_per_patch ? ((subcount / verts_per_patch) * verts_per_patch) : 0;
+      for (uint i = tid; i < subverts; i += cl_local_size.x) {
+         uint idx = poly_load_index(in_ptr, in_range_el, needle + i,
+                                    index_size_B);
+         poly_store_index(out_ptr, index_size_B, out_verts + i, idx);
+      }
+
+      out_verts += subverts;
+      if (next_restart >= count)
+         break;
+      needle = next_restart + 1;
+   }
+
+   if (tid == 0)
+      out_draw[0] = out_verts;
 }
 
 KERNEL(1)

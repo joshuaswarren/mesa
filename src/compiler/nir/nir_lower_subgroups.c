@@ -836,7 +836,9 @@ build_scan_reduce(nir_builder *b, nir_intrinsic_op op, nir_op red_op,
       /* At each step, our buddy channel is the first channel we have yet to
        * take into account in the accumulator.
        */
-      nir_def *has_buddy = nir_bany_inequal(b, remaining, nir_imm_int(b, 0));
+      nir_def *zero = nir_imm_zero(b, remaining->num_components,
+                                   remaining->bit_size);
+      nir_def *has_buddy = nir_bany_inequal(b, remaining, zero);
       nir_def *buddy = nir_ballot_find_msb(b, remaining);
 
       /* Accumulate with our buddy channel, if any */
@@ -848,13 +850,16 @@ build_scan_reduce(nir_builder *b, nir_intrinsic_op op, nir_op red_op,
        * the previous step.  The only things remaining are whatever channels
        * were remaining for our buddy.
        */
-      nir_def *buddy_remaining = nir_shuffle(b, remaining, buddy);
-      remaining = nir_bcsel(b, has_buddy, buddy_remaining, nir_imm_int(b, 0));
+      if (i * 2 < max_mask_bits) {
+         nir_def *buddy_remaining = nir_shuffle(b, remaining, buddy);
+         remaining = nir_bcsel(b, has_buddy, buddy_remaining, zero);
+      }
 
       if (unknown_size) {
          nir_pop_if(b, NULL);
          data = nir_if_phi(b, data, old_data);
-         remaining = nir_if_phi(b, remaining, old_remaining);
+         if (i * 2 < max_mask_bits)
+            remaining = nir_if_phi(b, remaining, old_remaining);
       }
    }
 
@@ -867,7 +872,8 @@ build_scan_reduce(nir_builder *b, nir_intrinsic_op op, nir_op red_op,
        * code is cleaner this way.
        */
       nir_def *lower = nir_iand(b, mask, lt_mask);
-      nir_def *has_buddy = nir_bany_inequal(b, lower, nir_imm_int(b, 0));
+      nir_def *zero = nir_imm_zero(b, lower->num_components, lower->bit_size);
+      nir_def *has_buddy = nir_bany_inequal(b, lower, zero);
       nir_def *buddy = nir_ballot_find_msb(b, lower);
 
       nir_def *buddy_data = nir_shuffle(b, data, buddy);
@@ -964,6 +970,86 @@ lower_scan_reduce(nir_builder *b, nir_intrinsic_instr *intrin,
    }
    nir_pop_if(b, NULL);
    return nir_if_phi(b, full, partial);
+}
+
+static nir_def *
+lower_subgroup_partition_nv(nir_builder *b, nir_intrinsic_instr *intrin,
+                            const nir_lower_subgroups_options *options)
+{
+   nir_def *val = intrin->src[0].ssa;
+   const bool is_float =
+      nir_alu_type_get_base_type(nir_intrinsic_src_type(intrin)) ==
+      nir_type_float;
+
+   /* Peel off one partition per iteration using a waterfall loop.  Because the
+    * single break is inside the matching branch, its block strictly dominates
+    * the block after the loop and `mask` stays pure SSA without temporaries.
+    */
+   nir_def *mask = NULL;
+   nir_loop *loop = nir_push_loop(b);
+   {
+      nir_def *first = nir_read_first_invocation(b, val);
+      nir_def *eq;
+      if (is_float) {
+         nir_def *cmp = nir_feq(b, val, first);
+         eq = val->num_components == 1 ? cmp : nir_ball(b, cmp);
+      } else {
+         eq = nir_ball_iequal(b, val, first);
+      }
+
+      /* For floating-point values, NaN never compares equal to itself; include
+       * elect() so an elected NaN invocation forms a singleton partition and
+       * exits instead of spinning forever.
+       */
+      if (is_float)
+         eq = nir_ior(b, eq, nir_elect(b, 1));
+
+      nir_if *nif = nir_push_if(b, eq);
+      {
+         mask = nir_ballot(b, options->ballot_components,
+                           options->ballot_bit_size, nir_imm_true(b));
+         nir_jump(b, nir_jump_break);
+      }
+      nir_pop_if(b, nif);
+   }
+   nir_pop_loop(b, loop);
+
+   return uint_to_ballot_type(b, mask, intrin->def.num_components,
+                              intrin->def.bit_size);
+}
+
+static nir_def *
+lower_partitioned_scan_reduce(nir_builder *b, nir_intrinsic_instr *intrin,
+                              const nir_lower_subgroups_options *options)
+{
+   const nir_op red_op = nir_intrinsic_reduction_op(intrin);
+   const unsigned subgroup_size = get_max_subgroup_size(options);
+
+   /* Intersect the partition ballot with active invocations so inactive bits
+    * supplied by the application are ignored.
+    */
+   nir_def *active = nir_ballot(b, options->ballot_components,
+                                options->ballot_bit_size, nir_imm_true(b));
+   nir_def *mask =
+      nir_iand(b, ballot_type_to_uint(b, intrin->src[1].ssa, options), active);
+
+   nir_intrinsic_op base_op;
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_partitioned_reduce_nv:
+      base_op = nir_intrinsic_reduce;
+      break;
+   case nir_intrinsic_partitioned_inclusive_scan_nv:
+      base_op = nir_intrinsic_inclusive_scan;
+      break;
+   case nir_intrinsic_partitioned_exclusive_scan_nv:
+      base_op = nir_intrinsic_exclusive_scan;
+      break;
+   default:
+      UNREACHABLE("Invalid partitioned subgroup op");
+   }
+
+   return build_scan_reduce(b, base_op, red_op, intrin->src[0].ssa, mask,
+                            subgroup_size, options);
 }
 
 static bool
@@ -1416,6 +1502,20 @@ lower_subgroups_instr(nir_builder *b, nir_instr *instr, void *_options)
          return lower_boolean_reduce(b, intrin, options);
       if (options->lower_reduce)
          return lower_scan_reduce(b, intrin, options);
+      break;
+
+   case nir_intrinsic_subgroup_partition_nv:
+      if (options->lower_partitioned)
+         return lower_subgroup_partition_nv(b, intrin, options);
+      break;
+
+   case nir_intrinsic_partitioned_reduce_nv:
+   case nir_intrinsic_partitioned_inclusive_scan_nv:
+   case nir_intrinsic_partitioned_exclusive_scan_nv:
+      if (options->lower_to_scalar && intrin->num_components > 1)
+         return lower_subgroup_op_to_scalar(b, intrin, is_bitwise(nir_intrinsic_reduction_op(intrin)));
+      if (options->lower_partitioned)
+         return lower_partitioned_scan_reduce(b, intrin, options);
       break;
 
    case nir_intrinsic_rotate:

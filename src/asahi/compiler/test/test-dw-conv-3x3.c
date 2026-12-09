@@ -39,6 +39,9 @@ struct dw_test_opts {
    bool add_preamble_func;
    bool early_inner_break;
    bool inner_header_live_out;
+   bool vec_const_step;
+   bool unreachable_preheader;
+   bool lcssa_phi_after_outer;
    enum {
       PREAMBLE_BOUNDS,
       DOMINATING_MEMORY_BOUNDS,
@@ -101,6 +104,15 @@ build_dw_conv_shader(const struct dw_test_opts *opts)
    nir_def *zero_f = nir_imm_float(&b, 0.0f);
 
    unsigned n_acc = opts->sliding_window_2px ? 8 : 4;
+   nir_loop *wrapper_loop = NULL;
+   if (opts->unreachable_preheader) {
+      wrapper_loop = nir_push_loop(&b);
+      nir_if *dead = nir_push_if(&b, nir_ieq_imm(&b, gid_x, 0));
+      nir_jump(&b, nir_jump_break);
+      nir_push_else(&b, dead);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, dead);
+   }
    nir_loop *outer = nir_push_loop(&b);
    nir_block *outer_pre = nir_cf_node_as_block(nir_cf_node_prev(&outer->cf_node));
    outer->control = nir_loop_control_dont_unroll;
@@ -308,7 +320,19 @@ build_dw_conv_shader(const struct dw_test_opts *opts)
          acc_after_inner[c] = &acc_x[c]->def;
    }
 
-   nir_def *kh_next = nir_iadd_imm(&b, &kh_phi->def, 1);
+   nir_def *kh_next;
+   if (opts->vec_const_step) {
+      nir_def *step_vec = nir_imm_ivec2(&b, 0, 1);
+      nir_alu_instr *add = nir_alu_instr_create(b.shader, nir_op_iadd);
+      nir_def_init(&add->instr, &add->def, 1, 32);
+      add->src[0].src = nir_src_for_ssa(&kh_phi->def);
+      add->src[1].src = nir_src_for_ssa(step_vec);
+      add->src[1].swizzle[0] = 1;
+      nir_builder_instr_insert(&b, &add->instr);
+      kh_next = &add->def;
+   } else {
+      kh_next = nir_iadd_imm(&b, &kh_phi->def, 1);
+   }
    nir_def *in_y_next = nir_iadd(&b, &in_y_phi->def, step_y);
    nir_def *w_y_next = nir_iadd(&b, &w_y_phi->def, w_step_y);
    nir_block *outer_latch = nir_loop_last_block(outer);
@@ -320,7 +344,17 @@ build_dw_conv_shader(const struct dw_test_opts *opts)
       add_latch_phi_src(acc_y[i], outer_latch, acc_after_inner[i]);
    nir_pop_loop(&b, outer);
 
-   nir_def *out0 = nir_vec4(&b, &acc_y[0]->def, &acc_y[1]->def,
+   nir_def *acc0_out = &acc_y[0]->def;
+   if (opts->lcssa_phi_after_outer) {
+      nir_phi_instr *lcssa = nir_phi_instr_create(b.shader);
+      nir_def_init(&lcssa->instr, &lcssa->def, 1, 32);
+      nir_phi_instr_add_src(lcssa, nir_if_first_then_block(outer_exit),
+                            &acc_y[0]->def);
+      nir_builder_instr_insert(&b, &lcssa->instr);
+      acc0_out = &lcssa->def;
+   }
+
+   nir_def *out0 = nir_vec4(&b, acc0_out, &acc_y[1]->def,
                             &acc_y[2]->def, &acc_y[3]->def);
    nir_store_agx(&b, out0, dst_ptr, gid_x, .access = ACCESS_NON_READABLE,
                  .base = 2, .format = PIPE_FORMAT_R32_UINT,
@@ -331,6 +365,11 @@ build_dw_conv_shader(const struct dw_test_opts *opts)
       nir_store_agx(&b, out1, dst_ptr, nir_iadd_imm(&b, gid_x, 1),
                     .access = ACCESS_NON_READABLE, .base = 2,
                     .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+   }
+
+   if (wrapper_loop) {
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, wrapper_loop);
    }
 
    nir_validate_shader(b.shader, "initial");
@@ -373,30 +412,46 @@ inspect_specialized_if(nir_shader *s, unsigned *then_loops,
 static void
 check_compiles_both_agx3(nir_shader *proto)
 {
-   const struct {
-      enum agx_chip chip;
-      enum agx_isa_encoding encoding;
-   } targets[2] = {
-      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B},
-      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C},
+   const enum agx_chip targets[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
    };
 
-   for (unsigned t = 0; t < 2; ++t) {
+   for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
       nir_shader *clone = nir_shader_clone(NULL, proto);
       clone->info.io_lowered = true;
       struct agx_shader_key key = {
-         .dev.chip = targets[t].chip,
-         .dev.encoding = targets[t].encoding,
          .dev.soft_fault = true,
          .reserved_preamble = 40,
          .no_preamble = true,
       };
+      agx_device_key_set_target(&key.dev, targets[t]);
       struct agx_shader_part part = {0};
-      bool ok = agx_compile_shader_nir(clone, &key, &part);
+      nir_shader *post_opt = NULL;
+      bool ok = agx_compile_shader_nir_capture_ex(clone, &key, &part, NULL,
+                                                  &post_opt);
       CHECK(ok);
+      CHECK(post_opt != NULL);
+      /* The 3x3 depthwise conv pass must unroll the 3x3 inner loops on every
+       * target, including AGX2 and G18G (AGX3D). */
+      if (post_opt) {
+         bool has_loop = false;
+         nir_foreach_function_impl(impl, post_opt) {
+            foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+               if (node->type == nir_cf_node_loop)
+                  has_loop = true;
+            }
+         }
+         CHECK(!has_loop);
+         ralloc_free(post_opt);
+      }
       CHECK(part.info.binary_size > 0);
       CHECK(part.info.scratch_size == 0);
-      CHECK(part.info.nr_gprs <= 104);
+      const unsigned max_gprs =
+         key.dev.encoding == AGX_ISA_ENCODING_AGX2 ? 192 : 104;
+      CHECK(part.info.nr_gprs <= max_gprs);
       free(part.binary);
       ralloc_free(clone);
    }
@@ -629,6 +684,41 @@ main(void)
       nir_shader *s = build_dw_conv_shader(&opts);
       CHECK(!agx_nir_opt_dw_conv_3x3(s));
       nir_validate_shader(s, "after rejecting top-tested inner live-out");
+      ralloc_free(s);
+   }
+
+   /* Multi-component constant swizzle on IV step (`iv + vec2(0, 1).y`). */
+   {
+      struct dw_test_opts opts = {.vec_const_step = true};
+      nir_shader *s = build_dw_conv_shader(&opts);
+      CHECK(agx_nir_opt_dw_conv_3x3(s));
+      nir_validate_shader(s, "after vector-const step");
+      unsigned then_loops = 0, then_fmas = 0, else_loops = 0;
+      inspect_specialized_if(s, &then_loops, &then_fmas, &else_loops);
+      CHECK(then_loops == 0);
+      CHECK(then_fmas == 36);
+      CHECK(else_loops == 1);
+      ralloc_free(s);
+   }
+
+   /* Unreachable outer preheader must not treat in-loop bounds as dominating. */
+   {
+      struct dw_test_opts opts = {
+         .unreachable_preheader = true,
+         .bounds = CONDITIONAL_MEMORY_BOUNDS,
+      };
+      nir_shader *s = build_dw_conv_shader(&opts);
+      CHECK(!agx_nir_opt_dw_conv_3x3(s));
+      nir_validate_shader(s, "after rejecting unreachable preheader");
+      ralloc_free(s);
+   }
+
+   /* LCSSA phi in the outer loop successor block must be rejected cleanly. */
+   {
+      struct dw_test_opts opts = {.lcssa_phi_after_outer = true};
+      nir_shader *s = build_dw_conv_shader(&opts);
+      CHECK(!agx_nir_opt_dw_conv_3x3(s));
+      nir_validate_shader(s, "after rejecting outer LCSSA phi");
       ralloc_free(s);
    }
 

@@ -174,6 +174,9 @@ struct hk_push_descriptor_set {
    VkDescriptorSetLayoutCreateFlags layout_flags;
    /* Bytes of data the last update's layout uses */
    uint32_t size;
+   /* High-water mark of bytes written into data[] since allocation/reset,
+    * so pool recycling only zeroes the touched prefix instead of all 16 KiB. */
+   uint32_t dirty_size;
    /* Snapshot of the last pool upload for this push set in this command
     * buffer; populated only when backed by CPU-cached (AGX_BO_WRITEBACK)
     * command memory so a subsequent flush can compare bytes without reading
@@ -181,6 +184,8 @@ struct hk_push_descriptor_set {
    uint64_t last_gpu_addr;
    const void *last_cpu_ptr;
    uint32_t last_size;
+   /* True whenever push_set->data or layout size changed since last upload. */
+   bool data_dirty;
    uint64_t vs_img_bloom;
    bool vs_img_unsafe;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
@@ -192,6 +197,7 @@ hk_push_descriptor_set_reset_upload(struct hk_push_descriptor_set *push_set)
    push_set->last_gpu_addr = 0;
    push_set->last_cpu_ptr = NULL;
    push_set->last_size = 0;
+   push_set->data_dirty = true;
 }
 
 bool hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,

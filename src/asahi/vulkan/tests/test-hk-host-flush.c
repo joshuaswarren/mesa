@@ -214,6 +214,31 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+/* No robust-index repairs are queued here. */
+void
+hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
 void
 hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
                        uint64_t address, uint64_t size, uint32_t value)
@@ -827,6 +852,39 @@ test_flush_lists(void)
    util_dynarray_fini(&p);
 }
 
+/* Host-availability flush gating by chip: G17P and M5 take deferred host
+ * flushes; G16G keeps hk_cdm_memory_scope_form() for intra-stream VA-alias
+ * flushes but must not submit standalone shader-less host-flush streams. */
+static void
+test_chip_gating(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      bool memory_scope;
+      bool host_flush;
+   } cases[] = {
+      {AGX_CHIP_G13G, false, false},
+      {AGX_CHIP_G15S, false, false},
+      {AGX_CHIP_G16G, true, false},
+      {AGX_CHIP_G17A, false, false},
+      {AGX_CHIP_G17P, true, true},
+      {AGX_CHIP_G17G, true, true},
+      {AGX_CHIP_G17S, true, true},
+      {AGX_CHIP_G17C, true, true},
+      {AGX_CHIP_G17D, true, true},
+      {AGX_CHIP_G18G, false, false},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct hk_device dev = {0};
+      dev.dev.chip = cases[i].chip;
+      T("chip memory-scope form matches",
+        hk_cdm_memory_scope_form(&dev) == cases[i].memory_scope);
+      T("chip host-flush gating matches",
+        hk_cdm_host_flush_needed(&dev) == cases[i].host_flush);
+   }
+}
+
 int
 main(void)
 {
@@ -847,6 +905,7 @@ main(void)
    test_prefix();
    test_flush_stream_storage();
    test_flush_lists();
+   test_chip_gating();
    ralloc_free(ctx);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

@@ -26,7 +26,10 @@
       }                                                                        \
    } while (0)
 
-#define NUM_KEYS 12
+static_assert(HK_SHADER_FAST_LINK_SLOTS == 16,
+              "fast-link cache widened to 16 lock-free slots");
+
+#define NUM_KEYS (HK_SHADER_FAST_LINK_SLOTS + 8)
 #define NUM_THREADS 8
 #define NUM_ROUNDS 32
 #define CANARY_MAGIC 0x5a3c96a5u
@@ -105,6 +108,7 @@ destroy_shader(struct hk_shader *shader)
 {
    simple_mtx_destroy(&shader->linked.lock);
    memset(shader->linked.fast, 0, sizeof(shader->linked.fast));
+   memset(shader->linked.fast_hash, 0, sizeof(shader->linked.fast_hash));
    shader->linked.fast_count = 0;
    if (shader->linked.ht) {
       hash_table_foreach(shader->linked.ht, entry) {
@@ -167,8 +171,48 @@ test_stage_basic_and_lockfree(struct hk_device *dev, mesa_shader_stage stage)
    }
    destroy_shader(&shader);
 
-   /* Populate NUM_KEYS variants (first HK_SHADER_FAST_LINK_SLOTS publish into
-    * shader->linked.fast[], the rest live only in shader->linked.ht). */
+   /* Single-variant shader: verify slot 0 hits and misses without computing a
+    * key hash. */
+   init_shader(&shader, stage, true);
+   simple_mtx_lock(&shader.linked.lock);
+   CHECK(hk_shader_ensure_link_ht_locked(&shader));
+   struct hk_linked_shader *single = make_fake_linked(stage, 0);
+   if (stage == MESA_SHADER_VERTEX) {
+      struct hk_fast_link_key_vs key0 = make_vs_key(0);
+      struct hk_fast_link_key_vs key1 = make_vs_key(1);
+      hk_shader_fast_link_publish_locked(&shader, single, &key0, key_size, true);
+      simple_mtx_unlock(&shader.linked.lock);
+
+      uint32_t h = 0xdeadbeefu;
+      bool h_valid = true;
+      CHECK(hk_shader_fast_link_lookup_lockfree_hashed(
+               &shader, &key0, key_size, &h, &h_valid) == single);
+      CHECK(!h_valid);
+      h_valid = true;
+      CHECK(hk_shader_fast_link_lookup_lockfree_hashed(
+               &shader, &key1, key_size, &h, &h_valid) == NULL);
+      CHECK(!h_valid);
+   } else {
+      struct hk_fast_link_key_fs key0 = make_fs_key(0);
+      struct hk_fast_link_key_fs key1 = make_fs_key(1);
+      hk_shader_fast_link_publish_locked(&shader, single, &key0, key_size, true);
+      simple_mtx_unlock(&shader.linked.lock);
+
+      uint32_t h = 0xdeadbeefu;
+      bool h_valid = true;
+      CHECK(hk_shader_fast_link_lookup_lockfree_hashed(
+               &shader, &key0, key_size, &h, &h_valid) == single);
+      CHECK(!h_valid);
+      h_valid = true;
+      CHECK(hk_shader_fast_link_lookup_lockfree_hashed(
+               &shader, &key1, key_size, &h, &h_valid) == NULL);
+      CHECK(!h_valid);
+   }
+   destroy_shader(&shader);
+
+   /* Populate NUM_KEYS (24) variants: first 16 publish into
+    * shader->linked.fast[] + fast_hash[], while #17..#24 live only in
+    * shader->linked.ht. */
    init_shader(&shader, stage, true);
    struct hk_linked_shader *created[NUM_KEYS];
 
@@ -180,14 +224,43 @@ test_stage_basic_and_lockfree(struct hk_device *dev, mesa_shader_stage stage)
          struct hk_fast_link_key_vs key = make_vs_key(i);
          hk_shader_fast_link_publish_locked(&shader, created[i], &key, key_size,
                                             true);
+         const uint32_t expected_hash =
+            hk_shader_fast_link_key_hash(&key, key_size);
+         CHECK(created[i]->fast_key_hash == expected_hash);
+         if (i < HK_SHADER_FAST_LINK_SLOTS)
+            CHECK(shader.linked.fast_hash[i] == expected_hash);
       } else {
          struct hk_fast_link_key_fs key = make_fs_key(i);
          hk_shader_fast_link_publish_locked(&shader, created[i], &key, key_size,
                                             true);
+         const uint32_t expected_hash =
+            hk_shader_fast_link_key_hash(&key, key_size);
+         CHECK(created[i]->fast_key_hash == expected_hash);
+         if (i < HK_SHADER_FAST_LINK_SLOTS)
+            CHECK(shader.linked.fast_hash[i] == expected_hash);
       }
    }
    CHECK(shader.linked.fast_count == HK_SHADER_FAST_LINK_SLOTS);
    simple_mtx_unlock(&shader.linked.lock);
+
+   /* Prove all 16 fast-link variants hit lock-free without touching
+    * shader->linked.ht (temporarily detach ht while testing lock-free hits). */
+   struct hash_table *saved_ht = shader.linked.ht;
+   shader.linked.ht = NULL;
+   shader.linked.lazy_ht = false;
+   for (unsigned i = 0; i < HK_SHADER_FAST_LINK_SLOTS; ++i) {
+      struct hk_linked_shader *got;
+      if (stage == MESA_SHADER_VERTEX) {
+         struct hk_fast_link_key_vs key = make_vs_key(i);
+         got = hk_get_fast_linked(dev, &shader, &key);
+      } else {
+         struct hk_fast_link_key_fs key = make_fs_key(i);
+         got = hk_get_fast_linked(dev, &shader, &key);
+      }
+      CHECK(got == created[i]);
+      verify_linked(got, stage, i);
+   }
+   shader.linked.ht = saved_ht;
 
    /* Prove hk_get_fast_linked() hits fast[0..HK_SHADER_FAST_LINK_SLOTS-1]
     * without acquiring shader->linked.lock by holding the mutex on this thread
@@ -213,23 +286,37 @@ test_stage_basic_and_lockfree(struct hk_device *dev, mesa_shader_stage stage)
    simple_mtx_unlock(&shader.linked.lock);
    pthread_barrier_destroy(&ctx.ready);
 
-   /* Verify lock-free lookup hits 0..SLOTS-1, misses SLOTS..NUM_KEYS-1, and
-    * hk_get_fast_linked() hits ALL 0..NUM_KEYS-1 via fast path or hash table. */
+   /* Verify lock-free lookup hits 0..SLOTS-1, misses SLOTS..NUM_KEYS-1 (and
+    * passes out the precomputed hash for ht fallback), and hk_get_fast_linked()
+    * hits ALL 0..NUM_KEYS-1 via fast path or hash table. */
    for (unsigned i = 0; i < NUM_KEYS; ++i) {
       struct hk_linked_shader *lf, *full;
+      uint32_t out_hash = 0;
+      bool out_hash_valid = false;
+      uint32_t expected_hash;
       if (stage == MESA_SHADER_VERTEX) {
          struct hk_fast_link_key_vs key = make_vs_key(i);
-         lf = hk_shader_fast_link_lookup_lockfree(&shader, &key, key_size);
+         expected_hash = hk_shader_fast_link_key_hash(&key, key_size);
+         lf = hk_shader_fast_link_lookup_lockfree_hashed(
+            &shader, &key, key_size, &out_hash, &out_hash_valid);
          full = hk_get_fast_linked(dev, &shader, &key);
       } else {
          struct hk_fast_link_key_fs key = make_fs_key(i);
-         lf = hk_shader_fast_link_lookup_lockfree(&shader, &key, key_size);
+         expected_hash = hk_shader_fast_link_key_hash(&key, key_size);
+         lf = hk_shader_fast_link_lookup_lockfree_hashed(
+            &shader, &key, key_size, &out_hash, &out_hash_valid);
          full = hk_get_fast_linked(dev, &shader, &key);
       }
-      if (i < HK_SHADER_FAST_LINK_SLOTS)
+      if (i < HK_SHADER_FAST_LINK_SLOTS) {
          CHECK(lf == created[i]);
-      else
+         if (i == 0)
+            CHECK(!out_hash_valid);
+         else
+            CHECK(out_hash_valid && out_hash == expected_hash);
+      } else {
          CHECK(lf == NULL);
+         CHECK(out_hash_valid && out_hash == expected_hash);
+      }
       CHECK(full == created[i]);
       verify_linked(full, stage, i);
    }
@@ -289,19 +376,28 @@ lookup_or_create_test(struct stress_ctx *ctx, unsigned idx)
    else
       key.fs = make_fs_key(idx);
 
+   uint32_t key_hash = 0;
+   bool key_hash_valid = false;
    struct hk_linked_shader *linked =
-      hk_shader_fast_link_lookup_lockfree(shader, &key, key_size);
+      hk_shader_fast_link_lookup_lockfree_hashed(shader, &key, key_size,
+                                                 &key_hash, &key_hash_valid);
    if (linked)
       return linked;
 
+   if (!key_hash_valid)
+      key_hash = hk_shader_fast_link_key_hash(&key, key_size);
+
    simple_mtx_lock(&shader->linked.lock);
    CHECK(hk_shader_ensure_link_ht_locked(shader));
-   struct hash_entry *ent = _mesa_hash_table_search(shader->linked.ht, &key);
+   struct hash_entry *ent =
+      _mesa_hash_table_search_pre_hashed(shader->linked.ht, key_hash, &key);
    if (ent) {
       linked = ent->data;
+      hk_shader_fast_link_promote_locked(shader, linked);
    } else {
       linked = make_fake_linked(ctx->stage, idx);
-      hk_shader_fast_link_publish_locked(shader, linked, &key, key_size, true);
+      hk_shader_fast_link_publish_locked_hashed(shader, linked, &key, key_size,
+                                                key_hash, true);
       atomic_fetch_add_explicit(&ctx->created_count, 1, memory_order_relaxed);
    }
    simple_mtx_unlock(&shader->linked.lock);
@@ -431,7 +527,7 @@ test_stage_prelink_promotion(struct hk_device *dev, mesa_shader_stage stage)
       }
    }
 
-   /* Drawing the later variants (indices 2..5) via hk_get_fast_linked() must
+   /* Drawing the later variants (indices 2..N-1) via hk_get_fast_linked() must
     * promote ONLY those drawn variants from ht into fast[]. */
    for (unsigned i = 2; i < N; ++i) {
       struct hk_linked_shader *got;
@@ -469,6 +565,77 @@ test_stage_prelink_promotion(struct hk_device *dev, mesa_shader_stage stage)
    destroy_shader(&shader);
 }
 
+static void
+test_stage_hash_collision(mesa_shader_stage stage)
+{
+   const size_t key_size = hk_fast_link_key_size(stage);
+   struct hk_shader shader;
+   init_shader(&shader, stage, true);
+
+   struct hk_linked_shader *created[HK_SHADER_FAST_LINK_SLOTS];
+   simple_mtx_lock(&shader.linked.lock);
+   CHECK(hk_shader_ensure_link_ht_locked(&shader));
+   for (unsigned i = 0; i < HK_SHADER_FAST_LINK_SLOTS; ++i) {
+      created[i] = make_fake_linked(stage, i);
+      if (stage == MESA_SHADER_VERTEX) {
+         struct hk_fast_link_key_vs key = make_vs_key(i);
+         hk_shader_fast_link_publish_locked(&shader, created[i], &key, key_size,
+                                            true);
+      } else {
+         struct hk_fast_link_key_fs key = make_fs_key(i);
+         hk_shader_fast_link_publish_locked(&shader, created[i], &key, key_size,
+                                            true);
+      }
+   }
+   CHECK(shader.linked.fast_count == HK_SHADER_FAST_LINK_SLOTS);
+   simple_mtx_unlock(&shader.linked.lock);
+
+   /* Force earlier slots (1 and 7) to collide with slot 15's hash: looking up
+    * slot 15 must reject the earlier hash-matching slots via full memcmp and
+    * still return created[15]. */
+   const uint32_t target_hash =
+      shader.linked.fast_hash[HK_SHADER_FAST_LINK_SLOTS - 1];
+   shader.linked.fast_hash[1] = target_hash;
+   shader.linked.fast_hash[7] = target_hash;
+
+   if (stage == MESA_SHADER_VERTEX) {
+      struct hk_fast_link_key_vs key_last =
+         make_vs_key(HK_SHADER_FAST_LINK_SLOTS - 1);
+      CHECK(hk_shader_fast_link_lookup_lockfree(&shader, &key_last, key_size) ==
+            created[HK_SHADER_FAST_LINK_SLOTS - 1]);
+
+      /* Force an unpublished key's hash into multiple slots (including slot 0
+       * and later slots): full memcmp must reject every slot (zero false
+       * hits). */
+      struct hk_fast_link_key_vs key_unpub =
+         make_vs_key(HK_SHADER_FAST_LINK_SLOTS + 5);
+      const uint32_t unpub_hash =
+         hk_shader_fast_link_key_hash(&key_unpub, key_size);
+      shader.linked.fast_hash[0] = unpub_hash;
+      shader.linked.fast_hash[3] = unpub_hash;
+      shader.linked.fast_hash[12] = unpub_hash;
+      CHECK(hk_shader_fast_link_lookup_lockfree(&shader, &key_unpub,
+                                                key_size) == NULL);
+   } else {
+      struct hk_fast_link_key_fs key_last =
+         make_fs_key(HK_SHADER_FAST_LINK_SLOTS - 1);
+      CHECK(hk_shader_fast_link_lookup_lockfree(&shader, &key_last, key_size) ==
+            created[HK_SHADER_FAST_LINK_SLOTS - 1]);
+
+      struct hk_fast_link_key_fs key_unpub =
+         make_fs_key(HK_SHADER_FAST_LINK_SLOTS + 5);
+      const uint32_t unpub_hash =
+         hk_shader_fast_link_key_hash(&key_unpub, key_size);
+      shader.linked.fast_hash[0] = unpub_hash;
+      shader.linked.fast_hash[3] = unpub_hash;
+      shader.linked.fast_hash[12] = unpub_hash;
+      CHECK(hk_shader_fast_link_lookup_lockfree(&shader, &key_unpub,
+                                                key_size) == NULL);
+   }
+
+   destroy_shader(&shader);
+}
+
 int
 main(void)
 {
@@ -478,12 +645,14 @@ main(void)
 
    test_stage_basic_and_lockfree(dev, MESA_SHADER_VERTEX);
    test_stage_basic_and_lockfree(dev, MESA_SHADER_FRAGMENT);
+   test_stage_hash_collision(MESA_SHADER_VERTEX);
+   test_stage_hash_collision(MESA_SHADER_FRAGMENT);
    test_stage_prelink_promotion(dev, MESA_SHADER_VERTEX);
    test_stage_prelink_promotion(dev, MESA_SHADER_FRAGMENT);
    test_stage_concurrent(dev, MESA_SHADER_VERTEX);
    test_stage_concurrent(dev, MESA_SHADER_FRAGMENT);
 
    free(dev);
-   puts("PASS: lock-free fast-link cache VS/FS hit/miss, prelink promotion, overflow, and 8-thread stress verified");
+   puts("PASS: lock-free fast-link cache (16-slot + hash pre-filter) VS/FS hit/miss, hash-collision, prelink promotion, overflow, and 8-thread stress verified");
    return 0;
 }

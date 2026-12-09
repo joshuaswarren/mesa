@@ -244,11 +244,12 @@ struct drm_asahi_params_global {
 	/**
 	 * @max_mesh_workgroups: Upper bound on the mesh shader workgroups the
 	 * GPU runs at once, across all its cores, whatever their shape.
-	 * Userspace may size per-workgroup storage from it; a workgroup that
-	 * finds no free slot still makes progress once another one finishes,
-	 * so the bound decides speed, not correctness. Zero means unknown.
-	 * Older kernels leave it untouched, so userspace must zero-initialize
-	 * the reply buffer.
+	 * Userspace sizes per-workgroup storage from it and relies on it: a
+	 * workgroup may hold its storage while it waits on other workgroups,
+	 * so fewer slots than running workgroups can deadlock. It must never
+	 * be lower than the real concurrency. Zero means unknown. Older
+	 * kernels leave it untouched, so userspace must zero-initialize the
+	 * reply buffer.
 	 */
 	__u32 max_mesh_workgroups;
 
@@ -480,6 +481,17 @@ enum drm_asahi_feature {
 #define DRM_ASAHI_FEATURE_USERPTR_NO_MEMLOCK ((1ULL) << 43)
 
 /*
+ * DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED: ENOMEM (no memory) and ENOSPC
+ * (no GPU capacity) from DRM_IOCTL_ASAHI_SUBMIT mean that the ioctl queued no
+ * command and changed no output sync object: userspace may report the error
+ * and submit again. A failure after the ioctl queued a command or changed an
+ * output returns another errno and leaves a failed fence on every output.
+ * Without this bit, any failure may leave a failed fence on the outputs. A
+ * feature bit like those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED ((1ULL) << 48)
+
+/*
  * DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT: render commands accept
  * DRM_ASAHI_RENDER_MESH_OUTPUT. A feature bit like those of enum
  * drm_asahi_feature, defined here like bit 32.
@@ -533,6 +545,18 @@ enum drm_asahi_feature {
 #define DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH ((1ULL) << 47)
 
 /*
+ * DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM: before populating new user backing past
+ * the device's held-memory threshold, the kernel attempts to reclaim idle GPU
+ * VM backing. The threshold itself never refuses an allocation; a per-client
+ * or device allocation limit set by the administrator, the limits on memory
+ * that idle reclaim never releases (such as GEM_USERPTR and shareable
+ * objects), or the caller's memory cgroup, still can. Reclaim is best effort
+ * and may release no pages. A feature bit like those of enum
+ * drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM ((1ULL) << 49)
+
+/*
  * DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL: the kernel itself runs the
  * independent compute commands of one queue on several firmware compute
  * queues of its context, so that they overlap. Userspace needs no further
@@ -540,6 +564,17 @@ enum drm_asahi_feature {
  * drm_asahi_feature, defined here like bit 32.
  */
 #define DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL ((1ULL) << 42)
+
+/*
+ * DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS: a render command that sets
+ * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS still waits for the earlier renders its
+ * barriers name: the fragment half waits for them to finish before it
+ * starts. Kernels that report DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS without
+ * this bit may drop that wait, so userspace that uses the flag to order a
+ * render after earlier ones must check for this bit. A feature bit like
+ * those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS ((1ULL) << 44)
 
 /*
  * DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS: every fragment pass of a render
@@ -552,6 +587,32 @@ enum drm_asahi_feature {
  * like those of enum drm_asahi_feature, defined here like bit 32.
  */
 #define DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS ((1ULL) << 45)
+
+/*
+ * DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES: G18: compute commands accept
+ * DRM_ASAHI_COMPUTE_G18_RESOURCES. The payload is a complete struct
+ * drm_asahi_cmd_compute_g18: the 200-byte compute command followed by the
+ * versioned struct drm_asahi_g18_compute_resources suffix, from which the
+ * kernel sizes the shared compute private-memory pool and SMA launch pair.
+ * Without this bit, userspace sends the plain compute command without the
+ * flag or suffix. A feature bit like those of enum drm_asahi_feature,
+ * defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES ((1ULL) << 52)
+
+/*
+ * DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS: a render command's stage
+ * timestamps (ts_vtx, ts_frag) are written by the host after the whole render
+ * (both stages, with their end-of-render work) has retired: before its
+ * completion fence signals, before any later compute command of the queue
+ * starts and before a later render's fragment stage starts (only a later
+ * render's vertex stage, under DRM_ASAHI_RENDER_FRAGMENT_BARRIERS, may
+ * overlap it). A nonzero stamp therefore means the render retired,
+ * e.g. for occlusion query availability. Without this bit the firmware may
+ * write a stage's stamps while the render still runs. A feature bit like
+ * those of enum drm_asahi_feature, defined here like bit 32.
+ */
+#define DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS ((1ULL) << 53)
 
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
@@ -2263,7 +2324,8 @@ enum drm_asahi_compute_flags {
 	DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE = (1L << 18),
 
 	/**
-	 * @DRM_ASAHI_COMPUTE_G18_RESOURCES: G18 only. The payload is a
+	 * @DRM_ASAHI_COMPUTE_G18_RESOURCES: G18 only; requires
+	 * DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES. The payload is a
 	 * drm_asahi_cmd_compute_g18: the complete compute command followed by
 	 * the versioned drm_asahi_g18_compute_resources suffix.
 	 */

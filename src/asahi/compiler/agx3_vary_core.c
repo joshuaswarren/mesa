@@ -11,6 +11,7 @@
 #include "agx3_binder.h"
 
 static_assert(sizeof(struct agx3_uvs_reloc) == AGX3_UVS_RELOC_SIZE, "packed");
+static_assert(AGX3_MAX_WORDS * 2 >= AGX3_VARY_MAX_LENGTH, "staging size");
 
 #define KV(f, v) {(uint16_t)(f), (uint64_t)(v)}
 
@@ -32,6 +33,43 @@ static bool
 single_wait(uint16_t wait_mask)
 {
    return (wait_mask & (wait_mask - 1)) == 0;
+}
+
+static bool
+agx3_vary_ranges_overlap(const void *a, size_t a_len,
+                         const void *b, size_t b_len)
+{
+   if (!a_len || !b_len)
+      return false;
+   const uintptr_t a_start = (uintptr_t)a;
+   const uintptr_t b_start = (uintptr_t)b;
+   if (a_start <= b_start)
+      return (b_start - a_start) < a_len;
+   return (a_start - b_start) < b_len;
+}
+
+static bool
+agx3_vary_compose(enum agx_isa_encoding enc, enum agx3_mnemonic mnemonic,
+                  int ep, const struct agx3_field_kv *baseline,
+                  unsigned nbaseline,
+                  const struct agx3_field_kv *overrides,
+                  unsigned noverrides, uint8_t out[AGX3_VARY_MAX_LENGTH],
+                  uint8_t *len)
+{
+   if (!out || !len ||
+       agx3_vary_ranges_overlap(out, AGX3_VARY_MAX_LENGTH, len, sizeof(*len)))
+      return false;
+
+   uint8_t staged[AGX3_MAX_WORDS * 2];
+   uint8_t staged_len = 0;
+   if (!agx3_bind_compose(enc, mnemonic, ep, baseline, nbaseline, overrides,
+                          noverrides, staged, &staged_len) ||
+       !staged_len || staged_len > AGX3_VARY_MAX_LENGTH)
+      return false;
+
+   memcpy(out, staged, staged_len);
+   *len = staged_len;
+   return true;
 }
 
 static bool
@@ -100,7 +138,7 @@ agx3_vary_interp_mode(enum agx_isa_encoding enc, uint16_t dest,
       ov[n++] = (struct agx3_field_kv)KV(54, 1);
    if (first)
       ov[n++] = (struct agx3_field_kv)KV(63, 1);
-   return agx3_bind_compose(enc, AGX3_MN_f32interp, agx3_bind_ep(enc, 0),
+   return agx3_vary_compose(enc, AGX3_MN_f32interp, agx3_bind_ep(enc, 0),
                             is_b(enc) ? base_b : base_c, is_b(enc) ? 5 : 7,
                             ov, n, out, len);
 }
@@ -141,7 +179,7 @@ agx3_vary_coords(enum agx_isa_encoding enc, uint16_t dest, uint8_t mode,
       if (wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(30 + i, 1);
 
-   return agx3_bind_compose(enc, AGX3_MN_itrcoords, agx3_bind_ep(enc, 0), base,
+   return agx3_vary_compose(enc, AGX3_MN_itrcoords, agx3_bind_ep(enc, 0), base,
                             is_b(enc) ? 6 : 8, ov, n, out, len);
 }
 
@@ -247,7 +285,7 @@ agx3_vary_ldcf_at_start(enum agx_isa_encoding enc, uint16_t dest,
                                           KV(49, 2)};
    const struct agx3_field_kv ov[] = {KV(2, dest), KV(15, coef_index),
                                       KV(12, slot), KV(48, first)};
-   return agx3_bind_compose(enc, AGX3_MN_ldcfr, agx3_bind_ep(enc, 0),
+   return agx3_vary_compose(enc, AGX3_MN_ldcfr, agx3_bind_ep(enc, 0),
                             is_b(enc) ? base_b : is_d(enc) ? base_d : base_c,
                             is_b(enc) ? 5 : is_d(enc) ? 7 : 6, ov,
                             first ? 4 : 3, out, len);
@@ -291,7 +329,7 @@ agx3_vary_uvsw(enum agx_isa_encoding enc, uint16_t value, uint16_t uvs_index,
       if (wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(30 + i, 1);
 
-   return agx3_bind_compose(enc, AGX3_MN_uvsw, agx3_bind_ep(enc, 0),
+   return agx3_vary_compose(enc, AGX3_MN_uvsw, agx3_bind_ep(enc, 0),
                             is_b(enc) ? base_b : base_c, is_b(enc) ? 3 : 6,
                             ov, n, out, len);
 }
@@ -327,7 +365,7 @@ agx3_vary_uvsw_register_index(enum agx_isa_encoding enc, uint16_t value,
       if (wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(30 + i, 1);
 
-   return agx3_bind_compose(enc, AGX3_MN_uvsw, agx3_bind_ep(enc, 0),
+   return agx3_vary_compose(enc, AGX3_MN_uvsw, agx3_bind_ep(enc, 0),
                             is_b(enc) ? base_b : base_c, is_b(enc) ? 3 : 6,
                             ov, n, out, len);
 }
@@ -359,7 +397,7 @@ agx3_vary_uvsw_uniform_index(enum agx_isa_encoding enc, uint16_t value,
       if (wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(30 + i, 1);
 
-   return agx3_bind_compose(enc, AGX3_MN_uvsw, 0, m5 ? base_c : base, m5 ? 6 : 3, ov, n, out, len);
+   return agx3_vary_compose(enc, AGX3_MN_uvsw, 0, m5 ? base_c : base, m5 ? 6 : 3, ov, n, out, len);
 }
 
 bool
@@ -380,22 +418,46 @@ agx3_vary_relocated_uvsw(enum agx_isa_encoding enc,
                          len);
 }
 
+static bool
+agx3_vary_reloc_spans_overlap(uint32_t a_off, uint8_t a_len,
+                              uint32_t b_off, uint8_t b_len)
+{
+   if (a_off == b_off)
+      return true;
+   if (a_off < b_off)
+      return (b_off - a_off) < a_len;
+   return (a_off - b_off) < b_len;
+}
+
 bool
 agx3_vary_relocate_uvsw(enum agx_isa_encoding enc, uint8_t *code, size_t size,
                         const uint8_t *relocs, unsigned count,
                         const uint8_t map[AGX3_UVS_RELOC_MAP_SIZE])
 {
-   if (count && (!code || !relocs))
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !agx_encoding_is_g17_class(enc)) ||
+       (size && !code))
+      return false;
+   if (!count)
+      return true;
+   if (!code || !relocs)
+      return false;
+   const size_t relocs_bytes = (size_t)count * AGX3_UVS_RELOC_SIZE;
+   if (relocs_bytes / AGX3_UVS_RELOC_SIZE != count)
+      return false;
+   if (agx3_vary_ranges_overlap(code, size, relocs, relocs_bytes) ||
+       (map &&
+        agx3_vary_ranges_overlap(code, size, map, AGX3_UVS_RELOC_MAP_SIZE)))
       return false;
 
-   /* Check every write, and that its new form encodes at the same length,
-    * before changing any: an encoding's length follows from its form, not
-    * from the index, so a failure here means the list does not describe
-    * this code. */
+   /* Check every write, that relocation targets do not overlap, and that each
+    * new form encodes at the same length, before changing any byte: an
+    * encoding's length follows from its form, not from the index, so a
+    * failure here means the list does not describe this code. */
+   uint8_t seen_len[256];
    for (unsigned pass = 0; pass < 2; ++pass) {
       for (unsigned i = 0; i < count; ++i) {
          struct agx3_uvs_reloc r;
-         memcpy(&r, relocs + i * AGX3_UVS_RELOC_SIZE, sizeof(r));
+         memcpy(&r, relocs + (size_t)i * AGX3_UVS_RELOC_SIZE, sizeof(r));
 
          uint8_t old[AGX3_VARY_MAX_LENGTH], moved[AGX3_VARY_MAX_LENGTH];
          uint8_t old_len = 0, moved_len = 0;
@@ -409,10 +471,40 @@ agx3_vary_relocate_uvsw(enum agx_isa_encoding enc, uint8_t *code, size_t size,
          if (pass == 0) {
             if (memcmp(code + r.offset, old, old_len))
                return false;
+            if (i < sizeof(seen_len))
+               seen_len[i] = old_len;
+            for (unsigned j = 0; j < i; ++j) {
+               struct agx3_uvs_reloc prev;
+               memcpy(&prev, relocs + (size_t)j * AGX3_UVS_RELOC_SIZE,
+                      sizeof(prev));
+               if (prev.offset == r.offset)
+                  return false;
+               if (r.offset < prev.offset) {
+                  if (prev.offset - r.offset < old_len)
+                     return false;
+                  continue;
+               }
+               if (r.offset - prev.offset >= AGX3_VARY_MAX_LENGTH)
+                  continue;
+               uint8_t prev_len = 0;
+               if (j < sizeof(seen_len)) {
+                  prev_len = seen_len[j];
+               } else {
+                  uint8_t prev_old[AGX3_VARY_MAX_LENGTH];
+                  if (!agx3_vary_relocated_uvsw(enc, &prev, prev.index,
+                                                prev_old, &prev_len))
+                     return false;
+               }
+               if (agx3_vary_reloc_spans_overlap(prev.offset, prev_len,
+                                                 r.offset, old_len))
+                  return false;
+            }
          } else {
             memcpy(code + r.offset, moved, moved_len);
          }
       }
+      if (pass == 0 && !map)
+         return true;
    }
 
    return true;

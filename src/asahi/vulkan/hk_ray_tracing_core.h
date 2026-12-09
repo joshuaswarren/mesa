@@ -59,7 +59,7 @@ extern "C" {
  * pipelines run their stages as continuations from one scheduler loop, which
  * holds one copy of every stage and of traversal at any depth. */
 #define HK_RT_INLINE_MAX_RAY_RECURSION_DEPTH 3
-/* The specification's maximum; KHR requires at least one level. */
+/* Matches D3D12's maximum declarable recursion depth and RADV; KHR requires at least 1. */
 #define HK_G17P_MAX_RAY_RECURSION_DEPTH 31
 /* Defensive ceiling for invalid requests from older stage-library clients. */
 #define HK_G17P_MAX_REQUESTED_RAY_RECURSION_DEPTH 31
@@ -205,6 +205,16 @@ uint32_t hk_rt_continuation_stack_size(const struct hk_rt_stack_sizes *sizes,
                                        bool has_callables,
                                        uint32_t traversing_frame,
                                        uint32_t *max_frame);
+
+/*
+ * Combine a kernel's own scratch reservation with its ray-tracing stack
+ * reservation (optionally 16-byte aligning the base first for continuation
+ * frames).  Returns false when alignment overflows, when `stack_size` is the
+ * saturated UINT32_MAX sentinel, or when the combined total exceeds UINT32_MAX.
+ */
+bool hk_rt_total_scratch_size(uint32_t base_scratch, uint32_t stack_size,
+                              bool align_base_16, uint32_t *out_base,
+                              uint32_t *out_total);
 
 /*
  * vkGetRayTracingShaderGroupStackSizeKHR: the scratch one shader of one group

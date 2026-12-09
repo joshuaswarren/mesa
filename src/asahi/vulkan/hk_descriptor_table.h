@@ -23,6 +23,7 @@ struct hk_device;
 
 struct hk_descriptor_table {
    simple_mtx_t mutex;
+   bool mutex_initialized;
 
    uint32_t desc_size;  /**< Size of a descriptor */
    uint32_t alloc;      /**< Number of descriptors backed by memory */
@@ -62,13 +63,22 @@ static inline void *
 hk_descriptor_table_entry(const struct hk_descriptor_table *table,
                           uint32_t index)
 {
-   assert(index < table->alloc);
+   if (!table || index >= table->alloc)
+      return NULL;
 
    if (table->va) {
+      if (table->chunk_shift >= 32)
+         return NULL;
+      const uint32_t chunk = index >> table->chunk_shift;
+      if (chunk >= table->chunk_count || !table->chunk_maps[chunk])
+         return NULL;
       const uint32_t mask = (1u << table->chunk_shift) - 1;
-      return (char *)table->chunk_maps[index >> table->chunk_shift] +
+      return (char *)table->chunk_maps[chunk] +
              (size_t)(index & mask) * table->desc_size;
    }
+
+   if (!table->map)
+      return NULL;
 
    return (char *)table->map + (size_t)index * table->desc_size;
 }

@@ -8,6 +8,7 @@
 #include "asahi/compiler/agx_nir_texture.h"
 #include "agx_pack.h"
 #include "compression.h"
+#include "compression_subtile.h"
 #include "libagx_intrinsics.h"
 
 /*
@@ -191,13 +192,16 @@ libagx_reset_compression_metadata(global uint64_t *metadata,
                                   uint64_t tile_uncompressed,
                                   uint32_t metadata_layer_stride_tl,
                                   uint16_t metadata_width_tl,
-                                  uint16_t metadata_height_tl)
+                                  uint16_t metadata_height_tl,
+                                  uint dense__2)
 {
-   if (cl_global_id.x < metadata_width_tl &&
-       cl_global_id.y < metadata_height_tl) {
-      uint index_tl = index_metadata(cl_global_id, metadata_width_tl,
-                                     metadata_height_tl,
-                                     metadata_layer_stride_tl);
+   uint3 c = cl_global_id;
+   if (c.x < metadata_width_tl && c.y < metadata_height_tl) {
+      /* A dense reset writes the same value to the entire footprint. */
+      uint index_tl = dense__2
+         ? c.y * metadata_width_tl + c.x + c.z * metadata_layer_stride_tl
+         : index_metadata(c, metadata_width_tl, metadata_height_tl,
+                          metadata_layer_stride_tl);
       metadata[index_tl] = tile_uncompressed;
    }
 
@@ -286,11 +290,52 @@ libagx_m5_decompress_rgba16f(global void *texture_heap,
       metadata[index_tl] = ~(uint64_t)0;
 }
 
+/* Exact pack of a promoted R11G11B10 float channel back to its 11- or 10-bit
+ * unsigned float encoding, keeping NaN, +inf, subnormals and zero intact. */
+static uint
+libagx_pack_uf11_uf10(uint value, uint mant_bits)
+{
+   const uint abs_val = value & 0x7fffffffu;
+   if (abs_val > 0x7f800000u) {
+      const uint mant = (value >> (23u - mant_bits)) & ((1u << mant_bits) - 1u);
+      return (31u << mant_bits) | (mant ? mant : (1u << (mant_bits - 1u)));
+   }
+   if (value & 0x80000000u)
+      return 0u;
+   const uint exponent = (value >> 23) & 0xffu;
+   const uint fraction = value & 0x7fffffu;
+   if (exponent == 255u)
+      return 31u << mant_bits;
+   const uint drop = 10u - mant_bits;
+   if (exponent < 103u + drop)
+      return 0u;
+   if (exponent < 113u)
+      return (fraction | 0x800000u) >> (126u + drop - exponent);
+   if (exponent > 142u)
+      return (31u << mant_bits) - 1u;
+   return ((exponent - 112u) << mant_bits) | (fraction >> (23u - mant_bits));
+}
+
+static uint
+libagx_pack_r11g11b10f(uint3 v)
+{
+   return libagx_pack_uf11_uf10(v.x, 6u) |
+          (libagx_pack_uf11_uf10(v.y, 6u) << 11) |
+          (libagx_pack_uf11_uf10(v.z, 5u) << 22);
+}
+
+uint32_t
+libagx_r11_raw_subtile_offset_B(uint64_t metadata, uint32_t x, uint32_t y)
+{
+   return agx3_r11_raw_subtile_offset_B(metadata, x, y);
+}
+
 /*
  * AGX3 in-place decompression for spilled compressed colour attachments.
  * Reads each compression tile (16 x tile_height_sa samples; 16x16 on HAL200)
  * through a canonical compressed native texture descriptor (UINT of the
- * image's exact channel class, or UNORM for R5G6B5), waits for all fetches
+ * image's exact channel class, UNORM for R5G6B5, or FLOAT for R11G11B10)
+ * or directly from the body for raw R11G11B10 subtiles. Waits for all reads
  * across the tile, writes the raw GPU-tiled body directly, drains the global
  * stores, and marks the metadata tile uncompressed with a device-scope memory
  * and image fence.
@@ -313,7 +358,8 @@ libagx_agx3_decompress(global void *texture_heap, global void *sampler_heap,
    const uint index_tl = index_metadata(
       cl_group_id, metadata_width_tl, metadata_height_tl,
       layered__2 ? metadata_layer_stride_tl : 0u);
-   if (metadata[index_tl] == tile_uncompressed)
+   const uint64_t tile_metadata = metadata[index_tl];
+   if (tile_metadata == tile_uncompressed)
       return;
 
    const uint handle = nir_bindless_image_agx(read_index, 0);
@@ -321,6 +367,23 @@ libagx_agx3_decompress(global void *texture_heap, global void *sampler_heap,
       (uint2)(cl_group_id.x * 16u, cl_group_id.y * (uint)tile_height_sa);
    const uint2 lane = (uint2)((cl_local_id.x & 1u) * 8u, cl_local_id.x >> 1);
    const bool active_row = lane.y < (uint)tile_height_sa;
+   global uchar *layer_body =
+      body + (layered__2 ? (uint64_t)layer * body_layer_stride_B : 0ul);
+   const bool packed_r11 = pack_mode == LIBAGX_AGX3_DECOMPRESS_R11G11B10 &&
+                           samples == 1;
+   uint raw_subtile_offset_B = AGX3_R11_SUBTILE_NO_RAW;
+   if (packed_r11)
+      raw_subtile_offset_B =
+         agx3_r11_raw_subtile_offset_B(tile_metadata, lane.x, lane.y);
+
+   const bool raw_r11 = raw_subtile_offset_B != AGX3_R11_SUBTILE_NO_RAW;
+   global const uchar *raw_subtile = layer_body;
+   if (raw_r11) {
+      const uint tile_offset_px = libagx_twiddle_coordinates(
+         convert_ushort2(origin), tile_width_px, tile_height_px,
+         aligned_width_px);
+      raw_subtile += (uint64_t)tile_offset_px * 4 + raw_subtile_offset_B;
+   }
 
    uint4 texels[8];
    if (active_row) {
@@ -329,7 +392,11 @@ libagx_agx3_decompress(global void *texture_heap, global void *sampler_heap,
             (int4)(origin.x + lane.x + i, origin.y + lane.y, layer, 0);
          const int4 px = samples == 1 ? c_sa : decompose_px(c_sa, samples);
          if ((uint)px.x < level_width_px && (uint)px.y < level_height_px) {
-            if (samples == 1) {
+            if (raw_r11) {
+               const uint intra_px = nir_interleave(i, lane.y & 3u);
+               /* Packed offsets are in bytes and can be unaligned. */
+               texels[i] = (uint4)(as_uint(vload4(intra_px, raw_subtile)), 0, 0, 0);
+            } else if (samples == 1) {
                if (layered__2) {
                   texels[i] = nir_bindless_image_load(
                      handle, px, 0, 0, GLSL_SAMPLER_DIM_2D, true, 0,
@@ -355,12 +422,11 @@ libagx_agx3_decompress(global void *texture_heap, global void *sampler_heap,
       }
    }
 
-   /* Wait for all compressed fetches across the tile before overwriting its
-    * body memory in place. */
-   barrier(CLK_LOCAL_MEM_FENCE);
-
-   global uchar *layer_body =
-      body + (layered__2 ? (uint64_t)layer * body_layer_stride_B : 0ul);
+   /* All reads must finish before any lane overwrites the packed tile. */
+   if (packed_r11)
+      barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE | CLK_IMAGE_MEM_FENCE);
+   else
+      barrier(CLK_LOCAL_MEM_FENCE);
 
    if (active_row) {
       for (uint i = 0; i < 8; ++i) {
@@ -427,6 +493,10 @@ libagx_agx3_decompress(global void *texture_heap, global void *sampler_heap,
             break;
          case LIBAGX_AGX3_DECOMPRESS_R32G32B32A32:
             ((global uint4 *)layer_body)[elem] = v;
+            break;
+         case LIBAGX_AGX3_DECOMPRESS_R11G11B10:
+            ((global uint *)layer_body)[elem] =
+               raw_r11 ? v.x : libagx_pack_r11g11b10f(v.xyz);
             break;
          }
       }
@@ -512,8 +582,8 @@ libagx_fast_clear(global uint2 *meta, global uint4 *body, uint width_tl,
     * TODO: Check that this is actually right? Passes CTS at least.
     */
    blocksize_B *= samples;
-   uint body_offs = (twiddled * blocksize_B) / sizeof(uint4);
-   body_offs += cl_global_id.z * body_layer_stride_uint4;
+   uint64_t body_offs = ((uint64_t)twiddled * blocksize_B) / sizeof(uint4);
+   body_offs += (uint64_t)cl_global_id.z * body_layer_stride_uint4;
 
    /* Write 8 copies of the clear colour. We vectorize with 128-bit writes,
     * unless 8 copies would be less than 128-bit which only occurs for 8-bit
