@@ -4,7 +4,9 @@
  *
  * Verify that hk_render_pack_runs() falls back to the original command buffers
  * without modifying stream links when building a prefix, middle, inter-run
- * suffix, or trailing suffix slice fails to grow slice->sync_pass_records.
+ * suffix, or trailing suffix slice fails to grow slice->sync_pass_records,
+ * and that a member's lone timestamp takes the packet's stamp slot, with no
+ * overflow carrier.
  */
 
 #undef NDEBUG
@@ -395,6 +397,115 @@ test_trailing_suffix_slice_oom(struct hk_device *dev)
    active_queue = NULL;
 }
 
+/* Where two packable command buffers' fragment-end stamps land when they are
+ * submitted together: bit 0 is cb0's stamp (offset 0), bit 1 cb1's
+ * (offset 8). */
+struct stamp_landing {
+   bool packed;
+   unsigned packets;
+   unsigned carriers;    /* compute commands on queue->ts_carrier_bo */
+   unsigned carried;     /* their stamps */
+   unsigned on_render;   /* the packet render's stamps */
+   bool cb0_linked;
+};
+
+static struct stamp_landing
+pack_stamped_pair(struct hk_device *dev, bool stamp0, bool stamp1,
+                  bool have_carrier)
+{
+   struct hk_cmd_buffer *cb[2] = {
+      make_single_split(dev, 3, NULL),
+      make_single_split(dev, 4, NULL),
+   };
+   const bool stamp[2] = {stamp0, stamp1};
+   for (unsigned i = 0; i < 2; ++i) {
+      struct hk_cs *v =
+         list_last_entry(&cb[i]->control_streams, struct hk_cs, node);
+      if (stamp[i])
+         v->timestamp.end = (struct agx_timestamp_req){
+            .addr = UINT64_C(0x5000000) + 8 * i, .handle = 7,
+            .offset_B = 8 * i};
+   }
+
+   struct vk_command_buffer *cbs[] = {&cb[0]->vk, &cb[1]->vk};
+   struct vk_queue_submit submit = {
+      .command_buffers = cbs,
+      .command_buffer_count = 2,
+   };
+   struct vk_queue_submit eff = {0};
+
+   /* A carrier that is already set up, so the queue maps nothing. Without
+    * one, a carrier the planner did not count would dereference NULL. */
+   static uint8_t carrier_map[4096];
+   static struct agx_va carrier_va = {.addr = UINT64_C(0x6000000),
+                                      .size_B = sizeof(carrier_map)};
+   static struct agx_bo carrier = {
+      .size = sizeof(carrier_map),
+      .va = &carrier_va,
+      ._map = carrier_map,
+   };
+   struct hk_queue q = {0};
+   q.ts_carrier_bo = have_carrier ? &carrier : NULL;
+   active_queue = &q;
+
+   const uint64_t features = dev->dev.params.features;
+   dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+   struct stamp_landing l = {
+      .packed = hk_render_pack_runs(dev, &q, &submit, &eff),
+   };
+   dev->dev.params.features = features;
+
+   if (l.packed) {
+      for (unsigned i = 0; i < eff.command_buffer_count; ++i) {
+         struct hk_cmd_buffer *cmd =
+            container_of(eff.command_buffers[i], struct hk_cmd_buffer, vk);
+         if (cmd != cb[0] && cmd != cb[1])
+            l.packets++;
+         list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+            if (cs->type == HK_CS_CDM && cs->addr == carrier_va.addr)
+               l.carriers++;
+            if (!cs->timestamp.end.handle)
+               continue;
+            const unsigned bit = 1u << (cs->timestamp.end.offset_B / 8);
+            if (cs->type == HK_CS_CDM && cs->addr == carrier_va.addr) {
+               assert(!(l.carried & bit));
+               l.carried |= bit;
+            } else if (cs->type == HK_CS_VDM) {
+               assert(!(l.on_render & bit));
+               l.on_render |= bit;
+            }
+         }
+      }
+   }
+   l.cb0_linked = cb[0]->render_pack.linked != 0;
+   cleanup_queue_rpack(&q);
+   active_queue = NULL;
+   return l;
+}
+
+/* Only the first command buffer has a stamp: it takes the packet's slot on
+ * every chip, with no carrier. The packet render starts as a copy of the
+ * first member's stream (hk_render_pack_init()); had it kept that member's
+ * stamp, adding the member would find the slot taken and also emit the stamp
+ * as an overflow carrier the planner never counted: the barrier-only command
+ * on G15S/G16G, and a NULL queue->ts_carrier_bo where nothing set one up. */
+static void
+test_first_member_stamp_has_slot(struct hk_device *dev)
+{
+   const struct stamp_landing l = pack_stamped_pair(dev, true, false, false);
+   assert(l.packed && l.packets == 1 && l.cb0_linked);
+   assert(l.on_render == 1u && l.carried == 0 && l.carriers == 0);
+}
+
+/* Only the second one has a stamp: it takes the slot, with no carrier. */
+static void
+test_last_member_stamp_has_slot(struct hk_device *dev)
+{
+   const struct stamp_landing l = pack_stamped_pair(dev, false, true, false);
+   assert(l.packed && l.packets == 1 && l.cb0_linked);
+   assert(l.on_render == 2u && l.carried == 0 && l.carriers == 0);
+}
+
 int
 main(void)
 {
@@ -412,6 +523,8 @@ main(void)
       test_middle_slice_oom(&dev);
       test_inter_run_suffix_slice_oom(&dev);
       test_trailing_suffix_slice_oom(&dev);
+      test_first_member_stamp_has_slot(&dev);
+      test_last_member_stamp_has_slot(&dev);
    }
 
    ralloc_free(test_ctx);

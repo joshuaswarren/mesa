@@ -9317,6 +9317,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          run_count = 0;
          break;
       }
+      /* The carriers are exactly the overflow stamps the run was planned
+       * with, which only overflow_stamps_ok admits. */
+      assert(n_stamps == run->overflow_stamps);
       if (run->ends_pass)
          p->cs.g17p_pass_ends = true;
       p->cs.uploaded_scissor = run->scissor->uploaded_scissor;
