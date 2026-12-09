@@ -154,6 +154,8 @@ bool agx_nir_lower_fminmax(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_fminmax_signed_zero(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_g18_ftz(struct nir_shader *s);
 bool agx_nir_lower_fp16_rtz(struct nir_shader *s);
+bool agx_nir_lower_fp16_ftz_early(struct nir_shader *s);
+bool agx_nir_lower_fp16_ftz(struct nir_shader *s);
 bool agx_nir_lower_fp32_rtz(struct nir_shader *s);
 bool agx_nir_drop_operand_flushes(struct nir_shader *s);
 bool agx_nir_lower_word_bounds(struct nir_shader *s);

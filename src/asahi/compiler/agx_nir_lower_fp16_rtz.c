@@ -27,12 +27,27 @@
 #include "agx_nir.h"
 
 static nir_def *
+maybe_flush_fp16(nir_builder *b, nir_def *h)
+{
+   if (!nir_is_denorm_flush_to_zero(b->shader->info.float_controls_execution_mode,
+                                    16))
+      return h;
+
+   /* Stepping down from ±2^-14 (0x0400 / 0x8400) or narrowing a subnormal-range
+    * value yields an fp16 denormal via integer bcsel/iadd, which the subsequent
+    * agx_nir_lower_fp16_ftz() pass will not see as a float op. Flush here. */
+   nir_def *subnormal = nir_ieq_imm(b, nir_iand_imm(b, h, 0x7c00u), 0);
+   return nir_bcsel(b, subnormal, nir_iand_imm(b, h, 0x8000u), h);
+}
+
+static nir_def *
 f2f16_rtz_from_f32(nir_builder *b, nir_def *x)
 {
    nir_def *r = nir_f2f16_rtne(b, x);
    nir_def *rf = nir_f2f32(b, r);
    nir_def *rounded_up = nir_flt(b, nir_fabs(b, x), nir_fabs(b, rf));
-   return nir_bcsel(b, rounded_up, nir_iadd_imm(b, r, -1), r);
+   nir_def *res = nir_bcsel(b, rounded_up, nir_iadd_imm(b, r, -1), r);
+   return maybe_flush_fp16(b, res);
 }
 
 static nir_def *
@@ -63,8 +78,9 @@ f2f16_rtz_from_twosum(nir_builder *b, nir_def *x, nir_def *y)
       nir_iand(b, finite_exact,
                nir_iand(b, nir_fneu(b, err, nir_imm_float(b, 0.0f)), opp_sign));
 
-   return nir_bcsel(b, nir_ior(b, rounded_up, err_pulls_back),
-                    nir_iadd_imm(b, r, -1), r);
+   nir_def *res = nir_bcsel(b, nir_ior(b, rounded_up, err_pulls_back),
+                            nir_iadd_imm(b, r, -1), r);
+   return maybe_flush_fp16(b, res);
 }
 
 static bool

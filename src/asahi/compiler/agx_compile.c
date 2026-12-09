@@ -11951,15 +11951,13 @@ agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
        * the value anyway, and lowers what is left to a multiply by one, which
        * the ALU flushes like any other arithmetic.
        *
-       * This flushes at fp32.  A 16-bit sine is widened to fp32 above, so an
-       * fp16 denormal argument is a normal fp32 value here and reappears when
-       * the result is narrowed below; fp16 would need the flush after that
-       * conversion.  shaderDenormFlushToZeroFloat16 is not advertised, so
-       * nothing reaches that path today -- but it would bite the moment it is.
+       * This flushes at fp32.  A 16-bit sine is widened from fp16 above and
+       * narrowed back to fp16 below, where agx_nir_lower_fp16_ftz() flushes
+       * both the f2f32 input and the f2f16 output under DenormFlushToZero(16).
        */
-      if (!cosine &&
+      if (!cosine && bits == 32 &&
           nir_is_denorm_flush_to_zero(
-             b->shader->info.float_controls_execution_mode, bits))
+             b->shader->info.float_controls_execution_mode, 32))
          small = nir_fcanonicalize(b, small);
 
       result = nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, x), 0x1p-12f),
@@ -15210,11 +15208,20 @@ pre_preamble:
 
    /* AGX fp16 arithmetic rounds to nearest even on every generation, so shaders
     * declaring RoundingModeRTZ(16) lower fp16 arithmetic and conversions in
-    * software after the last float-changing optimization. */
+    * software after the last float-changing optimization. Run RTZ(16) before
+    * FTZ(16) so agx_nir_lower_fp16_ftz() flushes the fp16 inputs widened by
+    * f2f32 in RTZ lowering (while RTZ lowering itself flushes its own step-back
+    * outputs when DenormFlushToZero(16) is also active). */
    if (nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 16))
       NIR_PASS(_, nir, agx_nir_lower_fp16_rtz);
+
+   /* AGX fp16 hardware preserves denormals on every generation, so shaders
+    * requesting DenormFlushToZero(16) flush fp16 operands and results in
+    * software after the last float-changing optimization and after RTZ(16). */
+   if (nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode, 16))
+      NIR_PASS(_, nir, agx_nir_lower_fp16_ftz);
    /* Passes below must not introduce new 16-bit float arithmetic or
-    * conversions that rely on RoundingModeRTZ(16). */
+    * conversions that rely on RoundingModeRTZ(16) or DenormFlushToZero(16). */
 
    /* The AGX3 byte-address backend cannot encode 64-bit shifted adds.
     * Lower remaining 64x64 multiplies before fusion turns x * 3 into one; the
@@ -20440,6 +20447,9 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
                   agx_nir_lower_g17p_f16_classify,
                   nir_metadata_control_flow, NULL);
       }
+      if (nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode,
+                                      16))
+         NIR_PASS(_, nir, agx_nir_lower_fp16_ftz_early);
       NIR_PASS(_, nir, nir_lower_frexp);
       /* Before nir_lower_alu's generic lower_fminmax_signed_zero, on chips with
        * AGX_CAP_SIGNED_ZERO_MINMAX_SELECT; other chips keep the generic

@@ -29,6 +29,9 @@ struct agx_subgroup_lower_options {
    /* Quad ops stay native, so a lane-function shuffle may become one
     * (lower_lane_function_shuffle). G18G lowers them before this pass. */
    bool native_quad;
+   /* Under DenormFlushToZero(16), lower 16-bit float fadd/fmul reductions and
+    * scans to shuffle + ALU so software FP16 FTZ flushes every step. */
+   bool ftz16;
    /* Under RoundingModeRTZ(16), lower 16-bit fadd/fmul reductions and scans
     * through shuffle + ALU so software FP16 RTZ rounds every step. */
    bool rtz16;
@@ -661,7 +664,8 @@ lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
 
    case nir_op_fadd:
    case nir_op_fmul:
-      if ((agx_options->rtz16 && intr->def.bit_size == 16) ||
+      if (((agx_options->ftz16 || agx_options->rtz16) &&
+           intr->def.bit_size == 16) ||
           (agx_options->rtz32 && intr->def.bit_size == 32))
          return true;
       return intr->def.bit_size == 64;
@@ -746,6 +750,8 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
     * identically across compute and graphics stages on AGX3B and AGX3C. */
    const bool preserve32 =
       nir_is_denorm_preserve(s->info.float_controls_execution_mode, 32);
+   const bool ftz16 =
+      nir_is_denorm_flush_to_zero(s->info.float_controls_execution_mode, 16);
    const bool rtz16 =
       nir_is_rounding_mode_rtz(s->info.float_controls_execution_mode, 16);
    const bool rtz32 =
@@ -759,6 +765,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .native_shuffle_xor = true,
          .m5_float_minmax = !preserve32,
          .native_quad = true,
+         .ftz16 = ftz16,
          .rtz16 = rtz16,
          .rtz32 = rtz32,
       };
@@ -769,6 +776,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .native_shuffle_xor = !g18g,
          .m5_float_minmax = !g18g && !preserve32,
          .native_quad = !g18g,
+         .ftz16 = ftz16,
          .rtz16 = rtz16,
          .rtz32 = rtz32,
       };
@@ -779,6 +787,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .native_shuffle_xor = false,
          .m5_float_minmax = false,
          .native_quad = !g18g,
+         .ftz16 = ftz16,
          .rtz16 = rtz16,
          .rtz32 = rtz32,
       };
