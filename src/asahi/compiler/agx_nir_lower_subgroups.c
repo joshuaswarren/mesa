@@ -32,6 +32,9 @@ struct agx_subgroup_lower_options {
    /* Under RoundingModeRTZ(16), lower 16-bit fadd/fmul reductions and scans
     * through shuffle + ALU so software FP16 RTZ rounds every step. */
    bool rtz16;
+   /* Under RoundingModeRTZ(32), lower 32-bit fadd/fmul reductions and scans
+    * through shuffle + ALU so software FP32 RTZ rounds every step. */
+   bool rtz32;
 };
 
 static nir_intrinsic_instr *
@@ -658,7 +661,8 @@ lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
 
    case nir_op_fadd:
    case nir_op_fmul:
-      if (agx_options->rtz16 && intr->def.bit_size == 16)
+      if ((agx_options->rtz16 && intr->def.bit_size == 16) ||
+          (agx_options->rtz32 && intr->def.bit_size == 32))
          return true;
       return intr->def.bit_size == 64;
 
@@ -744,6 +748,8 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
       nir_is_denorm_preserve(s->info.float_controls_execution_mode, 32);
    const bool rtz16 =
       nir_is_rounding_mode_rtz(s->info.float_controls_execution_mode, 16);
+   const bool rtz32 =
+      nir_is_rounding_mode_rtz(s->info.float_controls_execution_mode, 32);
 
    if (g17p) {
       return (struct agx_subgroup_lower_options){
@@ -754,6 +760,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .m5_float_minmax = !preserve32,
          .native_quad = true,
          .rtz16 = rtz16,
+         .rtz32 = rtz32,
       };
    } else if (m5) {
       return (struct agx_subgroup_lower_options){
@@ -763,6 +770,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .m5_float_minmax = !g18g && !preserve32,
          .native_quad = !g18g,
          .rtz16 = rtz16,
+         .rtz32 = rtz32,
       };
    } else {
       return (struct agx_subgroup_lower_options){
@@ -772,6 +780,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .m5_float_minmax = false,
          .native_quad = !g18g,
          .rtz16 = rtz16,
+         .rtz32 = rtz32,
       };
    }
 }

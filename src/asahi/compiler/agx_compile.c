@@ -15191,6 +15191,17 @@ pre_preamble:
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
    NIR_PASS(late_progress, nir, agx_nir_lower_fminmax, agx2_late || agx3b || m5);
 
+   /* AGX fp32 arithmetic and 32-bit int->fp32 conversions round to nearest
+    * even on every generation, so shaders declaring RoundingModeRTZ(32) lower
+    * them in software after the last float-changing optimization. This pass
+    * must run before any fp16 RTZ lowering (which widens fp16 ops to fp32
+    * RTNE TwoSum) and before agx_nir_lower_g18_ftz(), so a shader declaring
+    * both RoundingModeRTZ(16) and RoundingModeRTZ(32) keeps the fp16 lowering's
+    * internal fp32 ops in RTNE. Passes below must not introduce new 32-bit
+    * float arithmetic relying on RTZ(32). */
+   if (nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 32))
+      NIR_PASS(_, nir, agx_nir_lower_fp32_rtz);
+
    /* G18G fp32 arithmetic preserves denorms and nothing in the encoding
     * flushes them, so DenormFlushToZero(32) shaders need the flush in
     * software. Runs after the last float-changing optimization. */
