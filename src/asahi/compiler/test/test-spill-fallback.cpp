@@ -1008,3 +1008,97 @@ TEST(SpillPhi, InLoopMergePhiUsesSpareEntryRoom)
       ralloc_free(mem);
    }
 }
+
+static agx_builder *
+build_wide_explicit_lod_sample_shader(void *mem, agx_shader_key *key,
+                                      bool remat_sources)
+{
+   agx_builder *b = agx_test_builder(mem);
+   *key = {};
+   key->dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key->dev.chip = AGX_CHIP_G16G;
+   key->has_scratch = true;
+   b->shader->key = key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->nir->info.workgroup_size[0] = 32;
+   b->shader->nir->info.workgroup_size[1] = 1;
+   b->shader->nir->info.workgroup_size[2] = 1;
+
+   agx_index tex =
+      remat_sources ? agx_mov_imm(b, 64, 1) : agx_dfdx(b, agx_uniform(0, AGX_SIZE_64));
+   agx_index smp =
+      remat_sources ? agx_mov_imm(b, 64, 2) : agx_dfdx(b, agx_uniform(4, AGX_SIZE_64));
+   agx_index coords_x =
+      remat_sources ? agx_mov_imm(b, 32, 3) : agx_dfdx(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index coords_y =
+      remat_sources ? agx_mov_imm(b, 32, 4) : agx_dfdx(b, agx_uniform(10, AGX_SIZE_32));
+   agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *col = agx_collect_to(b, coords, 2);
+   col->src[0] = coords_x;
+   col->src[1] = coords_y;
+   agx_index lod =
+      remat_sources ? agx_mov_imm(b, 16, 0) : agx_dfdx(b, agx_uniform(12, AGX_SIZE_16));
+
+   /* Evict tex and smp under tight spill budgets so texture_sample reloads
+    * multiple sources while its late-kill sources (13 halves) plus vec4 dest
+    * (8 halves) exceed the legacy 24 - 8 = 16 half budget. */
+   agx_index spike[6];
+   for (unsigned i = 0; i < ARRAY_SIZE(spike); ++i)
+      spike[i] = agx_dfdx(b, agx_uniform(16 + 2 * i, AGX_SIZE_32));
+   for (agx_index s : spike)
+      agx_unit_test(b, s);
+
+   agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_texture_sample_to(b, dst, coords, lod, agx_immediate(0), tex, smp,
+                         agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                         false, false, false, AGX_GATHER_NONE, false);
+   agx_instr *sp = agx_split(b, 4, dst);
+   for (unsigned c = 0; c < 4; ++c) {
+      sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_unit_test(b, sp->dest[c]);
+   }
+   return b;
+}
+
+TEST(SpillBudget, ForceSpillingFitsWideExplicitLodTextureSample)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key;
+   agx_builder *b = build_wide_explicit_lod_sample_shader(mem, &key, false);
+
+   EXPECT_EQ(agx_spill_min_registers(b->shader), 13u + 8u + 8u);
+
+   const unsigned saved_debug = agx_compiler_debug;
+   agx_compiler_debug |= AGX_DBG_SPILL;
+   agx_ra(b->shader);
+   agx_compiler_debug = saved_debug;
+
+   EXPECT_FALSE(b->shader->ra_failed);
+   ralloc_free(mem);
+}
+
+TEST(SpillBudget, InfeasibleBudgetFailsCleanlyWithoutEvictingSources)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key;
+   agx_builder *b = build_wide_explicit_lod_sample_shader(mem, &key, false);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 24, false);
+   EXPECT_TRUE(b->shader->ra_failed);
+   ralloc_free(mem);
+}
+
+TEST(SpillBudget, RematOnlyKeepsCurrentInstrRematSources)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key;
+   agx_builder *b = build_wide_explicit_lod_sample_shader(mem, &key, true);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 16, true);
+   EXPECT_FALSE(b->shader->ra_failed);
+   ralloc_free(mem);
+}

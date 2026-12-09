@@ -4972,11 +4972,21 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
  * G15S: -8.1% to -10.0% across 32/64 MiB
  * at d=1/4/8 with zero serialization; G17S: -0.87% at 32 MiB d=8 and parity
  * to -0.22% at 64 MiB d=1/4/8 at ~277.7 GB/s R+W DRAM saturation with zero
- * serialization), while G17P stays on the batched
- * compute copy path (-2.27% / -7.14% at d=4/8) and the other M5 SKUs stay
- * off until measured on hardware. */
+ * serialization; G17P on a 20-core M4 Pro: +4.9% / +6.5% / +8.0% at
+ * d=4/8/16, parity at d=1). The 5-core A18 Pro (also G17P) serializes queued
+ * PBE copies (-2.27% / -7.14% at d=4/8), so the copy also needs
+ * HK_PBE_QUEUED_COPY_MIN_CORES active GPU cores; every chip measured with at
+ * least 8 gains. */
 #define HK_G17P_FILL_PBE_MIN_SIZE (32u << 20)
 #define HK_G17P_COPY_PBE_MIN_SIZE (32u << 20)
+#define HK_PBE_QUEUED_COPY_MIN_CORES 8u
+
+static bool
+hk_pbe_queued_buffer_copy(const struct hk_device *dev)
+{
+   return agx_chip_has_cap(dev->dev.chip, AGX_CAP_PBE_QUEUED_BUFFER_COPY) &&
+          agx_get_num_cores(&dev->dev) >= HK_PBE_QUEUED_COPY_MIN_CORES;
+}
 
 /* Large buffer-to-buffer copies whose combined source+destination working set
  * exceeds SLC benefit from writing the destination through a linear
@@ -5132,7 +5142,7 @@ hk_xfer_copybuffer2_range(struct hk_cmd_buffer *cmd,
    }
 
    struct hk_native_pbe_descriptor pbe;
-   if (agx_chip_has_cap(dev->dev.chip, AGX_CAP_PBE_QUEUED_BUFFER_COPY) &&
+   if (hk_pbe_queued_buffer_copy(dev) &&
        src && (src & 15) == 0 && size <= UINT64_MAX - src &&
        hk_g17p_buffer_pbe_supported(dev, dst_buffer, dst, dst_offset,
                                     size, HK_G17P_COPY_PBE_MIN_SIZE, &pbe) &&

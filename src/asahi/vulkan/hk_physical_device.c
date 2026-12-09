@@ -789,7 +789,8 @@ hk_get_device_features(
 
       /* VK_EXT_border_color_swizzle */
       .borderColorSwizzle = true,
-      .borderColorSwizzleFromImage = false,
+      .borderColorSwizzleFromImage =
+         agx_chip_has_border_color_swizzle_from_image(dev->chip),
 
       /* VK_EXT_buffer_device_address */
       .bufferDeviceAddressCaptureReplayEXT = true,
@@ -1688,12 +1689,12 @@ hk_get_device_properties(const struct agx_device *dev,
        * a descriptor pool hands out, so every size is the binding stride of
        * that type, and set offsets keep the 64-byte inline-uniform and
        * 32-byte storage PBE record alignment pool sets have. Push descriptors
-       * keep their own command-buffer storage; the push buffer the
-       * application then binds is never read. Embedded samplers and samplers
-       * share the device sampler heap.
+       * keep their own command-buffer storage and do not require a bound push
+       * descriptor buffer. Embedded samplers and samplers share the device
+       * sampler heap.
        */
       .combinedImageSamplerDescriptorSingleArray = true,
-      .bufferlessPushDescriptors = false,
+      .bufferlessPushDescriptors = true,
       .allowSamplerImageViewPostSubmitCreation = false,
       .descriptorBufferOffsetAlignment = HK_MIN_UBO_ALIGNMENT,
       .maxDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
