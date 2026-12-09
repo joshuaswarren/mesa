@@ -11322,7 +11322,13 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(lowered_tex, nir, agx_nir_lower_texture_for_generation,
                agx_chip_descriptor_generation(dev->dev.chip));
    }
-   NIR_PASS(lowered_complex, nir, agx_nir_lower_multisampled_image_store);
+   if (agx_chip_native_agx3(dev->dev.chip)) {
+      NIR_PASS(lowered_complex, nir,
+               agx_nir_lower_multisampled_image_store_for_generation,
+               agx_chip_descriptor_generation(dev->dev.chip));
+   } else {
+      NIR_PASS(lowered_complex, nir, agx_nir_lower_multisampled_image_store);
+   }
    NIR_PASS(_, nir, hk_nir_opt_dead_tex_fences, dev);
 
    const bool desc_index_clamped = hk_desc_index_clamped(rs);

@@ -1759,8 +1759,11 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
          nir_def *width_address = storage_field_from_pbe(
             b, desc_address, descriptor_generation,
             AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET);
+         nir_def *ms_coord =
+            layered ? coord
+                    : nir_vector_insert_imm(b, coord, nir_imm_int(b, 0), 2);
          nir_def *index = libagx_emrt_ms_index_gen9(
-            b, sw_address, width_address, coord,
+            b, sw_address, width_address, ms_coord,
             nir_u2u32(b, intr->src[2].ssa), blocksize_B);
          if (return_index)
             return nir_u2u64(b, index);
@@ -2909,13 +2912,35 @@ lower_multisampled_store(nir_builder *b, nir_intrinsic_instr *intr,
       const enum agx_descriptor_generation desc_gen =
          generation == 9 ? AGX_DESCRIPTOR_GENERATION_9
                          : AGX_DESCRIPTOR_GENERATION_10;
+      const bool layered = nir_intrinsic_image_array(intr);
+      const enum pipe_format format = nir_intrinsic_format(intr);
+      const unsigned blocksize_B =
+         format != PIPE_FORMAT_NONE ? util_format_get_blocksize(format) : 1;
       nir_def *pbe = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
-      index_px = libagx_emrt_ms_index_gen9(b,
-         nir_iadd_imm(b, pbe, AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE),
-         storage_field_from_pbe(b, pbe, desc_gen,
-                                AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET),
-         intr->src[1].ssa, nir_u2u32(b, intr->src[2].ssa),
-         nir_imm_int(b, util_format_get_blocksize(nir_intrinsic_format(intr))));
+      nir_def *coord = intr->src[1].ssa;
+      nir_def *width_ptr = storage_field_from_pbe(
+         b, pbe, desc_gen, AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET);
+      nir_def *ms_coord =
+         layered && format != PIPE_FORMAT_NONE
+            ? coord
+            : nir_vector_insert_imm(b, coord, nir_imm_int(b, 0), 2);
+      index_px = libagx_emrt_ms_index_gen9(
+         b, nir_iadd_imm(b, pbe, AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE), width_ptr,
+         ms_coord, nir_u2u32(b, intr->src[2].ssa), nir_imm_int(b, blocksize_B));
+      if (layered && format == PIPE_FORMAT_NONE) {
+         nir_def *layer_stride_sa =
+            load_buffer_metadata(b, width_ptr, sizeof(uint32_t), 32);
+         index_px = nir_iadd(
+            b, index_px, nir_imul(b, nir_channel(b, coord, 2), layer_stride_sa));
+      }
+      /* lower_robustness() in this file replaces the last active coordinate
+       * component (y for non-layered 2D MS, z for layered 2D MS) with 0xFFF0
+       * when x/y/layer/sample is out of bounds. Map that sentinel to
+       * UINT32_MAX so coords_for_buffer_texture() lands outside the linear
+       * buffer PBE instead of aliasing an in-bounds texel. */
+      nir_def *oob =
+         nir_ieq_imm(b, nir_channel(b, coord, layered ? 2 : 1), 0xFFF0);
+      index_px = nir_bcsel(b, oob, nir_imm_int(b, UINT32_MAX), index_px);
    } else {
       /* Non-eMRT path: uses the AGX2 image_texel_address() encoding. */
       index_px = nir_u2u32(

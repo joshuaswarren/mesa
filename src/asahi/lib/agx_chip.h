@@ -1224,6 +1224,19 @@ agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
    return agx_chip_native_agx3(chip);
 }
 
+/* Whether Borealis exposes shaderStorageImageMultisample and multisampled
+ * storageImageSampleCounts. Multisampled storage views read via the native
+ * multisampled texture descriptor and write via a linear 2D buffer PBE paired
+ * with the Gen9 software tile-geometry sideband (atomic_sw + aligned width
+ * and sample layer stride). Qualified on native AGX3 (G15/G16/G17P); AGX2
+ * keeps its existing gate and HAL300 chips (M5, G18G) stay off until
+ * qualified on their hardware. */
+static inline bool
+agx_chip_has_storage_image_multisample(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
 /* Whether Borealis exposes Vulkan 1.0 variableMultisampleRate. Attachmentless
  * render passes bind the rasterization sample count per render control stream
  * and split the control stream in hk_flush_gfx_state() whenever a subsequent
