@@ -1407,6 +1407,11 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          bool lower_array_cube_lod_query,
                          bool gen5_shadow_gather_border);
 
+/* Whether a sparse-residency soft-fault device guards any storage-buffer
+ * store of this shader before its descriptors are lowered: a store whose
+ * binding the shader can read back (hk_nir_lower_descriptors_ex()). */
+bool hk_nir_has_sparse_guarded_ssbo_stores(nir_shader *nir);
+
 bool
 hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,
                                 nir_address_format ssbo_addr_format,

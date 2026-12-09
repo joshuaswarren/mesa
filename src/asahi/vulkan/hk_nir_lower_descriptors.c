@@ -2238,12 +2238,14 @@ binding_in(const struct util_dynarray *bindings, int64_t binding)
 /* A store dropped by an unmapped page stays visible in the cache to later
  * reads of the same address, so a store needs a residency guard when the
  * shader can read its binding back. Collect those stores before descriptor
- * lowering hides the binding. */
-static void
+ * lowering hides the binding, or with stores == NULL only report whether
+ * there is one. */
+static bool
 collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
 {
    struct util_dynarray read = UTIL_DYNARRAY_INIT;
    bool read_unknown = false;
+   bool found = false;
 
    for (unsigned pass = 0; pass < 2; ++pass) {
       nir_foreach_function_impl(impl, nir) {
@@ -2277,6 +2279,9 @@ collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
                } else if (pass == 1 && store &&
                           (read_unknown || binding < 0 ||
                            binding_in(&read, binding))) {
+                  found = true;
+                  if (!stores)
+                     goto out;
                   _mesa_set_add(stores, intr);
                }
             }
@@ -2284,7 +2289,15 @@ collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
       }
    }
 
+out:
    util_dynarray_fini(&read);
+   return found;
+}
+
+bool
+hk_nir_has_sparse_guarded_ssbo_stores(nir_shader *nir)
+{
+   return collect_sparse_guarded_stores(nir, NULL);
 }
 
 /* Rebuild the derefs from root to deref on top of lowered.
