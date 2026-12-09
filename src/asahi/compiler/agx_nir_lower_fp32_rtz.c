@@ -8,8 +8,9 @@
  * on every generation. When a shader declares RoundingModeRTZ(32), lower fp32
  * fadd/fsub/fmul/ffma and 32-bit i2f32/u2f32 in software:
  *
- * - fadd / fsub: Knuth TwoSum using fadd + fneg computes exact residual err
- *   such that x + y == s + err for finite inputs with finite sum. When
+ * - fadd / fsub: Knuth TwoSum using fadd + fneg, larger magnitude first so no
+ *   term overflows, computes exact residual err such that x + y == s + err
+ *   for finite inputs with finite sum. When
  *   max(|x|, |y|) < 2^-32, both operands are scaled by 2^64 before TwoSum so
  *   every intermediate and err stays >= 2^-108 (well above FLT_MIN = 2^-126)
  *   and never flushes under hardware FTZ32; when max(|x|, |y|) >= 2^-32,
@@ -193,8 +194,15 @@ lower_fp32_rtz_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       nir_def *scale = nir_imm_float(b, 0x1p64f);
       nir_def *xs = nir_bcsel(b, scale_up, nir_fmul(b, x, scale), x);
       nir_def *ys = nir_bcsel(b, scale_up, nir_fmul(b, y, scale), y);
+
+      /* TwoSum's v = s - x rounds y + (s - (x + y)). With |y| == FLT_MAX and
+       * s rounded half an ulp away from zero, that is a tie between FLT_MAX
+       * and 2^128, so v overflows and err is NaN. With the larger magnitude
+       * first, s - x is exact (as in Fast2Sum), so every term stays finite. */
+      nir_def *y_big = nir_flt(b, nir_fabs(b, xs), nir_fabs(b, ys));
       nir_def *s_s, *err;
-      twosum_f32(b, xs, ys, &s_s, &err);
+      twosum_f32(b, nir_bcsel(b, y_big, ys, xs), nir_bcsel(b, y_big, xs, ys),
+                 &s_s, &err);
 
       nir_def *finite_ovf =
          nir_iand(b, nir_iand(b, is_finite_f32(b, x), is_finite_f32(b, y)),
