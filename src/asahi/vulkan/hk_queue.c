@@ -8875,7 +8875,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          if (!why && bs_post && run_post >= HK_HEAP_SLOTS)
             why = "post-graphics count";
          const struct util_dynarray *scissor = NULL, *zbias = NULL;
-         if (!why &&
+         if (!why && !hk_render_pack_inline_scissor_dbias(dev->dev.chip) &&
              (!hk_render_pack_array_prefix(&run.scissor->scissor,
                                            &bs->scissor, &scissor) ||
               !hk_render_pack_array_prefix(&run.zbias->depth_bias,

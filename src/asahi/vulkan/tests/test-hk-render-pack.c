@@ -551,6 +551,9 @@ test_arrays(void)
                                    longer == &other);
    T("different entries refuse",
      !hk_render_pack_array_prefix(&one, &other, &longer));
+   T("HAL300 uses inline scissor/depth-bias pointers",
+     hk_render_pack_inline_scissor_dbias(chip) ==
+        (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_HAL300));
    util_dynarray_fini(&one);
    util_dynarray_fini(&two);
    util_dynarray_fini(&other);

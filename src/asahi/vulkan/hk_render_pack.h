@@ -343,6 +343,17 @@ void hk_render_pack_run_join(struct hk_render_pack_run_state *run,
 const char *hk_render_pack_streams_match(const struct hk_cs *a,
                                          const struct hk_cs *b);
 
+/* Whether the command-stream generation carries per-draw absolute GPU scissor
+ * and depth-bias base pointers inline in the VDM stream (HAL300) rather than
+ * 16-bit indices into the render-pass-wide isp_scissor_base / isp_dbias_base
+ * tables. When true, packed member streams do not need prefix-compatible
+ * scissor or depth-bias arrays to share one render pass. */
+static inline bool
+hk_render_pack_inline_scissor_dbias(enum agx_chip chip)
+{
+   return agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_HAL300;
+}
+
 /* Whether one of two staged arrays (scissor or depth bias) is a prefix of the
  * other, so the longer serves the draws of both. *longer gets that one. */
 bool hk_render_pack_array_prefix(const struct util_dynarray *a,
