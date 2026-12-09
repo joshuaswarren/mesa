@@ -11404,6 +11404,10 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       rs = &vk_robustness_disabled;
    }
 
+   /* This must run before hk_lower_nir_post_tex() lowers image atomics to
+    * global atomics, which nir_opt_access does not count as image writes.
+    * Otherwise AGX3's memory_can_reorder (agx_compile.c) would drop an image
+    * atomic's wait for earlier loads of the same image. */
    const nir_opt_access_options access_options = {
       .is_vulkan = true,
    };
