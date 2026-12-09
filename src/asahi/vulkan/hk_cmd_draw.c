@@ -7581,8 +7581,14 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       suspending_pass ? 0 : render->g17p_zls_elide_mask & ~render->g17p_zls_touched;
 
    if (cs) {
-      if (!suspending_pass)
+      if (!suspending_pass) {
          cs->cr.eot.main = render->cr.eot.main;
+         /* A split continuation stream's final direct-resolve EOT must still
+          * process tiles that only earlier streams drew into, so those stored
+          * MSAA samples are loaded and resolved. */
+         if (!cs->g17p_pass_begins && render->g17p_direct_color_resolve)
+            cs->cr.process_empty_tiles = true;
+      }
       cs->g17p_pass_ends = !suspending_pass;
       hk_g17p_elide_untouched_color(cmd, cs);
 
@@ -14248,6 +14254,14 @@ hk_pack_ppp_multisamplectrl(const struct vk_sample_locations_state *sl)
    return ctrl;
 }
 
+static inline uint64_t
+hk_draw_sample_locations_ctrl(const struct vk_dynamic_graphics_state *dyn)
+{
+   return dyn->ms.sample_locations_enable
+             ? hk_pack_ppp_multisamplectrl(dyn->ms.sample_locations)
+             : hk_default_sample_positions(dyn->ms.rasterization_samples);
+}
+
 /*
  * Return the standard sample positions, prepacked as above for efficiency.
  */
@@ -17195,12 +17209,7 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (IS_DIRTY(MS_SAMPLE_LOCATIONS) || IS_DIRTY(MS_SAMPLE_LOCATIONS_ENABLE) ||
        IS_DIRTY(MS_RASTERIZATION_SAMPLES)) {
 
-      uint64_t ctrl;
-      if (dyn->ms.sample_locations_enable) {
-         ctrl = hk_pack_ppp_multisamplectrl(dyn->ms.sample_locations);
-      } else {
-         ctrl = hk_default_sample_positions(dyn->ms.rasterization_samples);
-      }
+      const uint64_t ctrl = hk_draw_sample_locations_ctrl(dyn);
 
       bool dont_commit = cmd->in_meta || dyn->ms.rasterization_samples == 0;
 
@@ -18776,18 +18785,15 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       }
    }
 
-   /* A render pass instance continued in the previous instance's stream
-    * (hk_m5_pass_merge_begin()) may commit other sample locations than that
-    * stream already holds; a stream holds one set. Such a draw goes to a
-    * continuation stream, as it would have in the instance's own stream. */
-   if (unlikely(cs->m5_continued_pass) && cs->has_sample_locations &&
-       !cmd->in_meta && dyn->ms.rasterization_samples != 0) {
-      const uint64_t ctrl =
-         dyn->ms.sample_locations_enable
-            ? hk_pack_ppp_multisamplectrl(dyn->ms.sample_locations)
-            : hk_default_sample_positions(dyn->ms.rasterization_samples);
+   /* Sample locations are render-pass state (ppp_multisamplectl) on AGX but
+    * draw state under variableSampleLocations (and across continued passes).
+    * Split into a continuation control stream whenever a draw commits
+    * different sample locations than the current stream already holds. */
+   if (cs->has_sample_locations && !cmd->in_meta &&
+       dyn->ms.rasterization_samples != 0) {
+      const uint64_t ctrl = hk_draw_sample_locations_ctrl(dyn);
       if (cs->ppp_multisamplectl != ctrl) {
-         perf_debug(cmd, "Splitting continued render for sample locations");
+         perf_debug(cmd, "Splitting render for sample locations");
 
          hk_end_graphics_for_draw(cmd, batch);
          cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
@@ -24962,6 +24968,10 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
     * reuse the same tail. */
    struct hk_cs *existing = cmd->current_cs.gfx;
    if (existing) {
+      if (existing->has_sample_locations && !cmd->in_meta &&
+          dyn->ms.rasterization_samples != 0 &&
+          existing->ppp_multisamplectl != hk_draw_sample_locations_ctrl(dyn))
+         return false;
       const unsigned ppp_margin =
          2 * (AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS + 1);
       if (existing->m5_continued_pass ||

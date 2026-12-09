@@ -1065,6 +1065,92 @@ test_stencil_only_zls_precise(void)
    return 0;
 }
 
+static int
+test_split_continuation_direct_resolve_empty_tiles(void)
+{
+   const VkRenderingEndInfoKHR end = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
+   };
+
+   /* 1. AGX3B (G16G) and AGX3C (G17S/M5) continuation streams with direct
+    * color resolve must process empty tiles so tiles drawn only by earlier
+    * streams are loaded & resolved. */
+   const enum agx_chip chips[] = {AGX_CHIP_G16G, AGX_CHIP_G17S};
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.dev.chip = chips[i];
+      struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+      render->g17p_direct_color_resolve = true;
+      render->cr.eot.main.usc = 0x1111;
+      render->cr.eot.partial.usc = 0x2222;
+      f.cs.cr.eot.main = render->cr.eot.partial;
+      f.cs.cr.process_empty_tiles = false;
+      f.cs.g17p_pass_begins = false;
+      f.cs.stats.cmds = 1;
+      f.cs.uploaded_scissor = 1;
+      f.cs.uploaded_zbias = 1;
+      f.cmd.current_cs.gfx = &f.cs;
+      hk_sync_begin_rendering(&f.cmd, false);
+
+      hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(&f.cmd), &end);
+      CHECK(f.cs.cr.eot.main.usc == 0x1111);
+      CHECK(f.cs.cr.process_empty_tiles);
+      fixture_fini(&f);
+   }
+
+   /* 2. Single-stream pass (g17p_pass_begins = true) keeps process_empty_tiles
+    * false when BeginRendering left it false. */
+   {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.dev.chip = AGX_CHIP_G16G;
+      struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+      render->g17p_direct_color_resolve = true;
+      render->cr.eot.main.usc = 0x5555;
+      f.cs.cr.process_empty_tiles = false;
+      f.cs.g17p_pass_begins = true;
+      f.cs.stats.cmds = 1;
+      f.cs.uploaded_scissor = 1;
+      f.cs.uploaded_zbias = 1;
+      f.cmd.current_cs.gfx = &f.cs;
+      hk_sync_begin_rendering(&f.cmd, false);
+
+      hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(&f.cmd), &end);
+      CHECK(f.cs.cr.eot.main.usc == 0x5555);
+      CHECK(!f.cs.cr.process_empty_tiles);
+      fixture_fini(&f);
+   }
+
+   /* 3. Suspending continuation stream keeps eot.partial and does not flip
+    * process_empty_tiles. */
+   {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.dev.chip = AGX_CHIP_G16G;
+      struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+      render->flags = VK_RENDERING_SUSPENDING_BIT;
+      render->g17p_direct_color_resolve = true;
+      render->cr.eot.main.usc = 0x6666;
+      render->cr.eot.partial.usc = 0x7777;
+      f.cs.cr.eot.main = render->cr.eot.partial;
+      f.cs.cr.process_empty_tiles = false;
+      f.cs.g17p_pass_begins = false;
+      f.cs.stats.cmds = 1;
+      f.cs.uploaded_scissor = 1;
+      f.cs.uploaded_zbias = 1;
+      f.cmd.current_cs.gfx = &f.cs;
+      hk_sync_begin_rendering(&f.cmd, false);
+
+      hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(&f.cmd), &end);
+      CHECK(f.cs.cr.eot.main.usc == 0x7777);
+      CHECK(!f.cs.cr.process_empty_tiles);
+      fixture_fini(&f);
+   }
+
+   return 0;
+}
+
 int
 main(void)
 {
@@ -1074,7 +1160,8 @@ main(void)
       return 1;
 
    if (test_begin_rendering_footprints() || test_end_rendering_meta_resolve() ||
-       test_stencil_only_zls_precise())
+       test_stencil_only_zls_precise() ||
+       test_split_continuation_direct_resolve_empty_tiles())
       return 1;
 
    printf("hk_resolve_fold_resume: %u checks passed\n", checks);

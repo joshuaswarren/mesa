@@ -1857,7 +1857,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .sampleLocationCoordinateRange[0] = 0.0f,
       .sampleLocationCoordinateRange[1] = 0.9375f,
       .sampleLocationSubPixelBits = 4,
-      .variableSampleLocations = false,
+      /* Qualified on AGX3B and AGX3C (M5); AGX2 uses agx2_resolve_mask and
+       * stays off until qualified on AGX2 hardware; G18G has no
+       * EXT_sample_locations. */
+      .variableSampleLocations = agx_chip_native_or_m5(dev->chip),
 
       /* VK_EXT_shader_object */
       .shaderBinaryVersion = hk_shader_binary_version(dev->chip),
