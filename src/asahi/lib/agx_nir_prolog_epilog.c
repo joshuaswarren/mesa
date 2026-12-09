@@ -887,6 +887,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
             .blend_mode = blend.op,
             .src_premultiplied = blend.src_premultiplied,
             .dst_premultiplied = blend.dst_premultiplied,
+            .clamp_results = blend.clamp_results,
             .overlap = blend.overlap,
          };
       } else {

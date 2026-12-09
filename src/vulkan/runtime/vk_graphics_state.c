@@ -310,11 +310,16 @@ vk_get_dynamic_graphics_states(BITSET_WORD *dynamic,
       }
    }
 
-   /* Per spec, COLOR_BLEND_ADVANCED only needs to be dynamic if
-    * advancedBlendCoherentOperations is enabled. Mark it as dynamic when
-    * the feature is not enabled to simplify downstream checks.
+   /* Per spec, COLOR_BLEND_ADVANCED only needs to be dynamic to make
+    * color-blend attachment state fully dynamic when
+    * advancedBlendCoherentOperations is enabled. Only force it dynamic when
+    * COLOR_BLEND_EQUATION is already dynamic, so static-equation pipelines on
+    * devices without advancedBlendCoherentOperations still record static
+    * CB_BLEND_ADVANCED (preserving pipeline prelinking and static blend_op
+    * restoration across pipeline binds).
     */
-   if (!device->enabled_features.advancedBlendCoherentOperations)
+   if (!device->enabled_features.advancedBlendCoherentOperations &&
+       BITSET_TEST(dynamic, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS))
       BITSET_SET(dynamic, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED);
 
    /* Per spec, attachmentCount is ignored if COLOR_BLEND_ENABLE,
@@ -2415,13 +2420,19 @@ vk_dynamic_graphics_state_copy_disjoint(
          COPY_MEMBER(cb.attachments[a].blend_enable);
    }
    if (IS_SET_IN_SRC(CB_BLEND_EQUATIONS)) {
+      const bool preserve_adv_op = !IS_SET_IN_SRC(CB_BLEND_ADVANCED) &&
+                                   BITSET_TEST(dst->set,
+                                               MESA_VK_DYNAMIC_CB_BLEND_ADVANCED);
       for (uint32_t a = 0; a < src->cb.attachment_count; a++) {
          COPY_MEMBER(cb.attachments[a].src_color_blend_factor);
          COPY_MEMBER(cb.attachments[a].dst_color_blend_factor);
          COPY_MEMBER(cb.attachments[a].src_alpha_blend_factor);
          COPY_MEMBER(cb.attachments[a].dst_alpha_blend_factor);
-         COPY_MEMBER(cb.attachments[a].color_blend_op);
-         COPY_MEMBER(cb.attachments[a].alpha_blend_op);
+         if (!preserve_adv_op ||
+             dst->cb.attachments[a].color_blend_op < VK_BLEND_OP_ZERO_EXT) {
+            COPY_MEMBER(cb.attachments[a].color_blend_op);
+            COPY_MEMBER(cb.attachments[a].alpha_blend_op);
+         }
       }
    }
    if (IS_SET_IN_SRC(CB_WRITE_MASKS)) {
@@ -2436,6 +2447,7 @@ vk_dynamic_graphics_state_copy_disjoint(
          COPY_MEMBER(cb.attachments[a].dst_premultiplied);
          COPY_MEMBER(cb.attachments[a].src_premultiplied);
          COPY_MEMBER(cb.attachments[a].blend_overlap);
+         COPY_MEMBER(cb.attachments[a].clamp_results);
       }
    }
 
@@ -2676,6 +2688,9 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
          COPY_MEMBER(CB_BLEND_ENABLES, cb.attachments[a].blend_enable);
    }
    if (IS_SET_IN_SRC(CB_BLEND_EQUATIONS)) {
+      const bool preserve_adv_op = !IS_SET_IN_SRC(CB_BLEND_ADVANCED) &&
+                                   BITSET_TEST(dst->set,
+                                               MESA_VK_DYNAMIC_CB_BLEND_ADVANCED);
       for (uint32_t a = 0; a < src->cb.attachment_count; a++) {
          COPY_MEMBER(CB_BLEND_EQUATIONS,
                      cb.attachments[a].src_color_blend_factor);
@@ -2685,8 +2700,11 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
                      cb.attachments[a].src_alpha_blend_factor);
          COPY_MEMBER(CB_BLEND_EQUATIONS,
                      cb.attachments[a].dst_alpha_blend_factor);
-         COPY_MEMBER(CB_BLEND_EQUATIONS, cb.attachments[a].color_blend_op);
-         COPY_MEMBER(CB_BLEND_EQUATIONS, cb.attachments[a].alpha_blend_op);
+         if (!preserve_adv_op ||
+             dst->cb.attachments[a].color_blend_op < VK_BLEND_OP_ZERO_EXT) {
+            COPY_MEMBER(CB_BLEND_EQUATIONS, cb.attachments[a].color_blend_op);
+            COPY_MEMBER(CB_BLEND_EQUATIONS, cb.attachments[a].alpha_blend_op);
+         }
       }
    }
    if (IS_SET_IN_SRC(CB_WRITE_MASKS)) {
@@ -2704,6 +2722,8 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
                      cb.attachments[a].src_premultiplied);
          COPY_MEMBER(CB_BLEND_ADVANCED,
                      cb.attachments[a].blend_overlap);
+         COPY_MEMBER(CB_BLEND_ADVANCED,
+                     cb.attachments[a].clamp_results);
       }
    }
 

@@ -20,7 +20,9 @@ protected:
                  const std::array<float, 4> &dst_color,
                  const std::array<float, 4> &expected,
                  enum pipe_blend_overlap_mode overlap = PIPE_BLEND_OVERLAP_UNCORRELATED,
-                 bool dst_premultiplied = true, float tolerance = 0.0f)
+                 bool dst_premultiplied = true, float tolerance = 0.0f,
+                 enum pipe_advanced_blend_mode blend_mode = PIPE_ADVANCED_BLEND_HARDMIX,
+                 bool clamp_results = false)
    {
       nir_def *src = nir_f2fN(b, nir_imm_vec4(b, src_color[0], src_color[1],
                                              src_color[2], src_color[3]), bits);
@@ -36,10 +38,11 @@ protected:
       nir_lower_blend_options options = {};
       options.rt[0].format = format;
       options.rt[0].advanced_blend = true;
-      options.rt[0].blend_mode = PIPE_ADVANCED_BLEND_HARDMIX;
+      options.rt[0].blend_mode = blend_mode;
       options.rt[0].colormask = 0xf;
       options.rt[0].src_premultiplied = true;
       options.rt[0].dst_premultiplied = dst_premultiplied;
+      options.rt[0].clamp_results = clamp_results;
       options.rt[0].overlap = overlap;
       ASSERT_TRUE(nir_lower_blend(b->shader, &options));
 
@@ -168,4 +171,28 @@ TEST_F(nir_lower_blend_test, hardmix_nonpremultiplied_dst_disjoint)
    evaluate(32, PIPE_FORMAT_R8G8B8A8_UNORM, {0.1875, 0.09375, 0, 0.75},
             quantized_destination, {191.0f / 255, 56.0f / 255, 48.0f / 255, 1},
             PIPE_BLEND_OVERLAP_DISJOINT, false, 0.5f / 255);
+}
+
+TEST_F(nir_lower_blend_test, advanced_blend_clamp_results_f32_unclamped)
+{
+   evaluate(32, PIPE_FORMAT_R32G32B32A32_FLOAT, {2.0f, -0.5f, 0.5f, 1.0f},
+            {1.5f, 0.5f, 0.5f, 1.0f}, {3.0f, -0.25f, 0.25f, 1.0f},
+            PIPE_BLEND_OVERLAP_UNCORRELATED, true, 0.0f,
+            PIPE_ADVANCED_BLEND_MULTIPLY, false);
+}
+
+TEST_F(nir_lower_blend_test, advanced_blend_clamp_results_f32_clamped)
+{
+   evaluate(32, PIPE_FORMAT_R32G32B32A32_FLOAT, {2.0f, -0.5f, 0.5f, 1.0f},
+            {1.5f, 0.5f, 0.5f, 1.0f}, {1.0f, 0.0f, 0.25f, 1.0f},
+            PIPE_BLEND_OVERLAP_UNCORRELATED, true, 0.0f,
+            PIPE_ADVANCED_BLEND_MULTIPLY, true);
+}
+
+TEST_F(nir_lower_blend_test, advanced_blend_plus_clamp_results_f16_clamped)
+{
+   evaluate(16, PIPE_FORMAT_R16G16B16A16_FLOAT, {0.75f, -0.5f, 0.25f, 0.75f},
+            {0.75f, 0.25f, 0.25f, 0.5f}, {1.0f, 0.0f, 0.5f, 1.0f},
+            PIPE_BLEND_OVERLAP_UNCORRELATED, true, 1e-3f,
+            PIPE_ADVANCED_BLEND_PLUS, true);
 }

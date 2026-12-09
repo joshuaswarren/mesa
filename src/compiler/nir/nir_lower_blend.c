@@ -1125,6 +1125,8 @@ nir_lower_blend_instr(nir_builder *b, nir_intrinsic_instr *store, void *data)
       blended = nir_color_logicop(b, src, dst, options->logicop_func, format);
    } else if (options->rt[rt].advanced_blend) {
       blended = nir_blend_advanced(b, options, rt, src, dst);
+      if (options->rt[rt].clamp_results)
+         blended = nir_fsat(b, blended);
    } else if (!util_format_is_pure_integer(format) &&
               !nir_blend_replace_rt(&options->rt[rt])) {
       assert(!util_format_is_scaled(format));
