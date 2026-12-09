@@ -14612,9 +14612,19 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * gave wrong texels intermittently (vertex-stage comparisons
              * with runtime offsets, 13 of 40 runs on M5 vmfix6; 0 of 40
              * with the register treated as read late). Write-after-read
-             * then waits for the sample's slot before the redefinition. */
+             * then waits for the sample's slot before the redefinition.
+             * M5 TEX reads its register texture descriptor late as well:
+             * a ray-tracing miss shader's first imageLoad returned a wrong
+             * texel in 14 of 40 runs when the next instructions redefined
+             * half of its heap index, and in 0 of 40 with the register
+             * treated as read late. */
+            const bool m5_fetch =
+               enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+               (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                I->op == AGX_OPCODE_IMAGE_LOAD);
             if (enc == AGX_ISA_ENCODING_AGX3C &&
-                I->op == AGX_OPCODE_TEXTURE_SAMPLE && (s == 3 || s == 4) &&
+                ((I->op == AGX_OPCODE_TEXTURE_SAMPLE && (s == 3 || s == 4)) ||
+                 (m5_fetch && s == 3)) &&
                 I->src[s].type == AGX_INDEX_REGISTER) {
                for (unsigned t = first; t < ns && t < 32; ++t)
                   e->late_src_mask |= UINT32_C(1) << t;

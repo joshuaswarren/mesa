@@ -7633,6 +7633,58 @@ m5_plain_fetch(agx_builder *b, unsigned dst_reg, unsigned x_reg, unsigned y_reg,
    return I;
 }
 
+/* M5 TEX reads a register texture descriptor after issue, as SMP does. An
+ * instruction that redefines half of the heap index while the fetch is in
+ * flight waits for the fetch first; writing an unrelated register does not. */
+static unsigned
+m5_ldimm_wait(const std::vector<uint8_t> &code, unsigned dest)
+{
+   for (size_t at = 0; at < code.size();) {
+      int len = agx3c_instr_length(code.data() + at, code.size() - at, nullptr);
+      EXPECT_GT(len, 0) << "at byte " << at;
+      if (len <= 0)
+         break;
+      uint64_t f[AGX3_MAX_FIELDS] = {};
+      if (agx3_decode(&agx3c_table, code.data() + at, len, AGX3_MN_ldimm, f) >=
+             0 &&
+          f[2] == dest) {
+         unsigned wait = 0;
+         for (unsigned s = 0; s < 8; ++s)
+            wait |= (f[17 + s] != 0) << s;
+         return wait;
+      }
+      at += len;
+   }
+   ADD_FAILURE() << "no ldimm to half " << dest;
+   return ~0u;
+}
+
+TEST_F(AGX3PackBinary, M5FetchRegisterDescriptorIsReadLate)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3C;
+   for (unsigned redefined : {40u, 22u}) {
+      key.dev.chip = AGX_CHIP_G17S;
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_instr *I = m5_plain_fetch(b, 32, 8, 10, 0);
+      I->src[3] = agx_register(20, AGX_SIZE_64);
+      agx_mov_imm_to(b, agx_register(redefined, AGX_SIZE_32), 7);
+      agx_index result = agx_register(32, AGX_SIZE_32);
+      result.channels_m1 = 3;
+      agx_device_store(b, result, agx_uniform(0, AGX_SIZE_64),
+                       agx_immediate(0), AGX_FORMAT_I32, 15, 0, false);
+      agx_device_store(b, agx_register(redefined, AGX_SIZE_32),
+                       agx_uniform(0, AGX_SIZE_64), agx_immediate(16),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      /* The fetch is the only asynchronous producer, on slot 1. */
+      EXPECT_EQ(m5_ldimm_wait(code, redefined), redefined == 22 ? 1u : 0u);
+   }
+}
+
 TEST_F(AGX3PackBinary, M5MultiBankFetchCacheFourCorners)
 {
    const unsigned xs[4] = {8, 10, 10, 8};
