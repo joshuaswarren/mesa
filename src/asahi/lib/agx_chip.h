@@ -1019,11 +1019,24 @@ agx_chip_indirect_geometry_flush(enum agx_chip chip)
 }
 
 /*
- * Whether a CDM cache flush must use the wide-visibility barrier.  Apple's G15
- * encoder publishes a memory dependency between dispatches of one compute
- * stream with 0x600215fe, not the ordinary flags-5 word that suffices on
- * HAL200; the kernel's end-of-command flush does not cover dependencies
- * inside a stream.
+ * Whether a CDM cache flush must use the wide-visibility barrier (0x600215fe
+ * = 0x60000160 | flags=5 [0x1400] | AGX3_CDM_BARRIER_WIDE_VISIBILITY
+ * [0x0002009e]) instead of the ordinary flags-5 word (0x60001560) that
+ * suffices on HAL200 when no VA alias is live.
+ *
+ * Compared to the weak ordering record (0x60000160), 0x600215fe flushes the
+ * texture/PBE/USC caches (flags=5), writes VA-tagged GPU caches back to memory
+ * (bits 4:2 = 0x1c, needed for VA-aliased buffers/heaps and host visibility),
+ * and sets G15's wide-visibility bits (17, 7, 1, needed for CDM front-end
+ * indirect geometry fetch and cross-unit visibility).  Apple's G15 encoder
+ * emits 0x600215fe as its single general-purpose in-stream barrier; the
+ * kernel's end-of-command flush does not cover dependencies inside a stream.
+ *
+ * On chips with AGX_CAP_CDM_PURE_SSBO_WEAK (including G15S), same-VA pure
+ * compute-stream SSBO/atomic/UBO dependencies stay coherent through the shared
+ * VA-tagged L2 once the preceding dispatch drains at 0x60000160, while every
+ * deferred image, texel-buffer, indirect, transfer, meta, VA-alias, and
+ * stream-end flush on G15 still emits 0x600215fe via this predicate.
  * G15 only, unlike AGX_RECORD_CDM_BARRIER_WIDE_VISIBILITY, which G16G has.
  */
 static inline bool
@@ -1211,6 +1224,18 @@ agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
    return agx_chip_native_agx3(chip);
 }
 
+/* Whether Borealis exposes Vulkan 1.0 variableMultisampleRate. Attachmentless
+ * render passes bind the rasterization sample count per render control stream
+ * and split the control stream in hk_flush_gfx_state() whenever a subsequent
+ * draw switches rasterizationSamples. Exposed on native AGX3 (G15/G16/G17P);
+ * AGX2 and HAL300 chips (M5, G18G) stay gated off until hardware-verified on
+ * their boards. */
+static inline bool
+agx_chip_has_variable_multisample_rate(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
 /* Whether hardware ASTC HDR decode is qualified on this chip: AGX2, native
  * AGX3, and M5 (AGX3C/HAL300: G17G/G17S/G17C). Other HAL300 encodings such as
  * AGX3D (G18G) stay off until qualified on their hardware. */
@@ -1218,6 +1243,25 @@ static inline bool
 agx_chip_has_astc_hdr(enum agx_chip chip)
 {
    return !agx_chip_hal300_path(chip) || agx_chip_g17_m5(chip);
+}
+
+/*
+ * Whether Borealis exposes
+ * VkPhysicalDeviceVulkan12Features::vulkanMemoryModelAvailabilityVisibilityChains.
+ * SPIR-V MakeAvailable / MakeVisible semantics lower via
+ * vtn_split_barrier_semantics() to NIR_MEMORY_MAKE_AVAILABLE /
+ * NIR_MEMORY_MAKE_VISIBLE barriers, and AGX3B barrier lowering in
+ * agx_compile.c emits core-wide AGX3_BARRIER_SCOPE_DEVICE_FENCE and
+ * AGX3_BARRIER_SCOPE_TEXTURE_FENCE[_WAIT] fences (plus
+ * AGX3_BARRIER_SCOPE_THREADGROUP_FENCE for shared memory) so availability and
+ * visibility operations compose transitively across invocations and scopes.
+ * Qualified on native AGX3 (G15/G16/G17P); AGX2 and HAL300 chips (M5, G18G)
+ * stay off until qualified on their hardware.
+ */
+static inline bool
+agx_chip_has_vmm_avail_vis_chains(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
 }
 
 /* Number of helper-table slots in the USC code-container lead block.  G15

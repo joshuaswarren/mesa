@@ -23063,6 +23063,7 @@ agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_bit_size, lower_bit_size_callback, NULL);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, nir, agx_nir_lower_bf_alu);
    NIR_PASS(_, nir, agx_nir_lower_fdiv_late);
    NIR_PASS(_, nir, agx_nir_lower_denorm_preserve);
    if (agx3_native_f2bf(nir, key)) {
@@ -23692,6 +23693,7 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        * lower both before denorm-preserve so emitted multiplies and FMAs get
        * the preserve expansion -- the ordering nir_opt_algebraic had.
        */
+      NIR_PASS(_, nir, agx_nir_lower_bf_alu);
       NIR_PASS(_, nir, agx_nir_lower_ffma_weak);
       NIR_PASS(_, nir, agx_nir_lower_fdiv_late);
       NIR_PASS(_, nir, agx_nir_lower_denorm_preserve);

@@ -334,6 +334,36 @@ hk_depth_stencil_plane_format(VkFormat format, unsigned plane)
       format == VK_FORMAT_D16_UNORM_S8_UINT ? VK_FORMAT_D16_UNORM : VK_FORMAT_D32_SFLOAT;
 }
 
+static inline bool
+hk_depth_bias_is_int(VkFormat depth_format,
+                     VkDepthBiasRepresentationEXT representation)
+{
+   return representation ==
+             VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT ||
+          representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT ||
+          hk_depth_stencil_plane_format(depth_format, 0) == VK_FORMAT_D16_UNORM;
+}
+
+/*
+ * Based somewhat on the calculation in the PowerVR driver, and mostly trial &
+ * error to pass CTS. This is a mess.
+ */
+static inline float
+hk_depth_bias_factor(VkFormat format, bool exact,
+                     VkDepthBiasRepresentationEXT representation)
+{
+   if (representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) {
+      return 1.0f;
+   } else if (hk_depth_stencil_plane_format(format, 0) == VK_FORMAT_D16_UNORM) {
+      return exact ? (1 << 16) : (1 << 15);
+   } else if (representation ==
+              VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT) {
+      return exact ? (1ull << 24) : (1ull << 23);
+   } else {
+      return 1.0f;
+   }
+}
+
 static inline uint8_t
 hk_image_aspects_to_plane(const struct hk_image *image,
                           VkImageAspectFlags aspectMask)

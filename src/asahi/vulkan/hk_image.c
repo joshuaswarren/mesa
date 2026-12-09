@@ -1021,16 +1021,21 @@ hk_GetPhysicalDeviceImageFormatProperties2(
         pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   /* From the Vulkan 1.3.279 spec:
+   /* From the Vulkan 1.4 / VK_KHR_maintenance9 spec:
     *
     *    VUID-VkImageCreateInfo-flags-09403
     *
-    *    "If flags contains VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, flags
-    *    must not include VK_IMAGE_CREATE_SPARSE_ALIASED_BIT,
-    *    VK_IMAGE_CREATE_SPARSE_BINDING_BIT, or
-    *    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT"
+    *    "If the image2DViewOf3DSparse property is VK_FALSE, and flags contains
+    *    VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT or
+    *    VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT, flags must not include
+    *    VK_IMAGE_CREATE_SPARSE_ALIASED_BIT, VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
+    *    or VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT"
     */
-   if ((pImageFormatInfo->flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) &&
+   if ((!pdev->vk.properties.image2DViewOf3DSparse ||
+        pImageFormatInfo->type != VK_IMAGE_TYPE_3D) &&
+       (pImageFormatInfo->flags &
+        (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+         VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT)) &&
        (pImageFormatInfo->flags & (VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
                                    VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))

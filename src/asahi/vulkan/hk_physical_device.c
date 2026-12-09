@@ -506,7 +506,8 @@ hk_get_device_features(
        * as for 2D arrays (nonstandard, one-slice block shape). */
       .sparseResidencyImage3D =
          agx_chip_has_cap(dev->chip, AGX_CAP_SPARSE_RESIDENCY_3D),
-      .variableMultisampleRate = false,
+      .variableMultisampleRate =
+         agx_chip_has_variable_multisample_rate(dev->chip),
       .inheritedQueries = true,
 
       /* Vulkan 1.1 */
@@ -542,7 +543,7 @@ hk_get_device_features(
       .cooperativeMatrixRobustBufferAccess = false,
       .shaderBFloat16Type = supported_extensions->KHR_shader_bfloat16,
       .shaderBFloat16CooperativeMatrix = supported_extensions->KHR_shader_bfloat16,
-      .shaderBFloat16DotProduct = false,
+      .shaderBFloat16DotProduct = supported_extensions->KHR_shader_bfloat16,
 
       /* VK_EXT_shader_float8 */
       .shaderFloat8 = supported_extensions->EXT_shader_float8,
@@ -642,7 +643,8 @@ hk_get_device_features(
       .bufferDeviceAddressMultiDevice = false,
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
-      .vulkanMemoryModelAvailabilityVisibilityChains = false,
+      .vulkanMemoryModelAvailabilityVisibilityChains =
+         agx_chip_has_vmm_avail_vis_chains(dev->chip),
       .shaderOutputViewportIndex = true,
       .shaderOutputLayer = true,
       .subgroupBroadcastDynamicId = true,
@@ -819,7 +821,7 @@ hk_get_device_features(
       /* VK_EXT_depth_bias_control */
       .depthBiasControl = true,
       .leastRepresentableValueForceUnormRepresentation = true,
-      .floatRepresentation = false,
+      .floatRepresentation = true,
       .depthBiasExact = true,
 
       /* VK_EXT_depth_clamp_control */
@@ -1796,8 +1798,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxDescriptorSetUpdateAfterBindTotalBuffersDynamic =
          HK_MAX_DYNAMIC_BUFFERS,
 
-      /* VK_KHR_maintenance9 */
-      .image2DViewOf3DSparse = false,
+      /* VK_KHR_maintenance9: sparse 3D images use page-aligned 2D slices with
+       * per-layer sparse page tables (ail_make_miptree()), so 2D and 2D array
+       * views address each Z slice directly whenever 3D sparse residency is
+       * supported. */
+      .image2DViewOf3DSparse =
+         features->sparseBinding && features->sparseResidencyImage3D,
       .defaultVertexAttributeValue =
          VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ONE_KHR,
 
