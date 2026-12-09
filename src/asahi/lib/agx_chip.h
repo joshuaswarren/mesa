@@ -1287,6 +1287,21 @@ agx_chip_has_vmm_avail_vis_chains(enum agx_chip chip)
    return agx_chip_native_agx3(chip);
 }
 
+/*
+ * Whether Borealis exposes VK_EXT_shader_atomic_float2 16-bit float atomics
+ * (shaderBufferFloat16Atomics/AtomicAdd/AtomicMinMax and
+ * shaderSharedFloat16Atomics/AtomicAdd/AtomicMinMax). 16-bit atomic exchange,
+ * add, min, and max lower in agx_nir_lower_atomics() to 32-bit aligned
+ * compare-exchange loops, while 16-bit atomic load/store use native 16-bit
+ * accesses. Qualified on native AGX3 (G15/G16/G17P); AGX2 and HAL300 chips
+ * (M5, G18G) stay off until qualified on their hardware.
+ */
+static inline bool
+agx_chip_has_shader_atomic_float16(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
 /* Number of helper-table slots in the USC code-container lead block.  G15
  * and G16 parts have ten; with six their fragment programs of 256x256 and
  * larger walk past the lead into the guard page.  On G17P the state loader's

@@ -1004,14 +1004,26 @@ hk_get_device_features(
          agx_chip_native_or_m5(dev->chip),
 
       /* VK_EXT_shader_atomic_float2 */
-      .shaderBufferFloat16Atomics = false,
-      .shaderBufferFloat16AtomicAdd = false,
-      .shaderBufferFloat16AtomicMinMax = false,
+      .shaderBufferFloat16Atomics =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderBufferFloat16AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderBufferFloat16AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
       .shaderBufferFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .shaderBufferFloat64AtomicMinMax = false,
-      .shaderSharedFloat16Atomics = false,
-      .shaderSharedFloat16AtomicAdd = false,
-      .shaderSharedFloat16AtomicMinMax = false,
+      .shaderSharedFloat16Atomics =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderSharedFloat16AtomicAdd =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
+      .shaderSharedFloat16AtomicMinMax =
+         supported_extensions->EXT_shader_atomic_float2 &&
+         agx_chip_has_shader_atomic_float16(dev->chip),
       .shaderSharedFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,
       .shaderSharedFloat64AtomicMinMax = false,
       .shaderImageFloat32AtomicMinMax = supported_extensions->EXT_shader_atomic_float2,

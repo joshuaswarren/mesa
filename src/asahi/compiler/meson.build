@@ -953,6 +953,7 @@ if with_tests
          'test/test-lower-address-exact-scale.cpp',
          'test/test-lower-address-checked-offsets.cpp',
          'test/test-ftz-subgroup-minmax.cpp',
+         'test/test-lower-atomics.cpp',
          'test/test-bfdot.cpp',
          'test/test-m5-half-widen-once.cpp',
          'test/test-shrink-memory-loads.cpp',
