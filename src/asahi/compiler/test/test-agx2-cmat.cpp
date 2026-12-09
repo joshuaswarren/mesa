@@ -116,7 +116,7 @@ TEST(AGX2Cmat, LowerWidensBf16AndKeepsF16Accum)
 
    for (const auto &tc : cases) {
       nir_shader *nir = build_cmat_muladd_shader(tc.ab, tc.c, 32);
-      ASSERT_TRUE(agx_nir_lower_cmat(nir, true, true));
+      ASSERT_TRUE(agx_nir_lower_cmat(nir, true, true, false));
       nir_validate_shader(nir, "after agx_nir_lower_cmat");
 
       unsigned muladds = 0;
@@ -161,7 +161,7 @@ TEST(AGX2Cmat, CompileAllAdvertised8x8Shapes)
 
    for (const auto &shape : shapes) {
       nir_shader *nir = build_cmat_muladd_shader(shape.ab, shape.c, 32);
-      ASSERT_TRUE(agx_nir_lower_cmat(nir, true, true));
+      ASSERT_TRUE(agx_nir_lower_cmat(nir, true, true, false));
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
                nir_address_format_64bit_global);
       agx_preprocess_nir(nir);
@@ -262,7 +262,7 @@ TEST(AGX2Cmat, SoftwareFallbackPartialSubgroupPSBAndBf16)
 
    nir_shader *nir = build_cmat_muladd_shader(
       GLSL_TYPE_BFLOAT16, GLSL_TYPE_BFLOAT16, 16);
-   ASSERT_TRUE(agx_nir_lower_cmat_sw(nir));
+   ASSERT_TRUE(agx_nir_lower_cmat_sw(nir, false));
    nir_validate_shader(nir, "after agx_nir_lower_cmat_sw");
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
@@ -294,6 +294,209 @@ TEST(AGX2Cmat, SoftwareFallbackPartialSubgroupPSBAndBf16)
 
    free(disasm);
    free(part.binary);
+   ralloc_free(nir);
+   glsl_type_singleton_decref();
+}
+
+static nir_shader *
+build_cmat_ssbo_load_store_shader(unsigned rows, unsigned cols,
+                                  enum glsl_base_type base,
+                                  enum glsl_cmat_use use,
+                                  unsigned local_x)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_ssbo_robust_test");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = local_x;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.workgroup_size_variable = false;
+
+   struct glsl_cmat_description desc = {};
+   desc.rows = rows;
+   desc.cols = cols;
+   desc.element_type = base;
+   desc.scope = SCOPE_SUBGROUP;
+   desc.use = use;
+
+   nir_variable *mat =
+      nir_local_variable_create(b.impl, glsl_cmat_type(&desc), "mat");
+   nir_deref_instr *dmat = nir_build_deref_var(&b, mat);
+
+   /* 64bit_bounded_global SSBO addresses (base_lo, base_hi, size, offset). */
+   nir_def *in_addr = nir_load_preamble(&b, 4, 32, .base = 0);
+   nir_def *out_addr = nir_load_preamble(&b, 4, 32, .base = 4);
+   nir_def *stride = nir_load_preamble(&b, 1, 32, .base = 8);
+
+   /* Use a 4-byte-aligned element pointer so the non-robust 16x16 FP16 row-major
+    * A load takes the 32-bit word-packing fast path. */
+   nir_deref_instr *in_ptr = nir_build_deref_cast_with_alignment(
+      &b, in_addr, nir_var_mem_ssbo, glsl_vector_type(base, 2),
+      2 * (glsl_base_type_bit_size(base) / 8), 4, 0);
+   nir_deref_instr *out_ptr = nir_build_deref_cast_with_alignment(
+      &b, out_addr, nir_var_mem_ssbo, glsl_scalar_type(base),
+      glsl_base_type_bit_size(base) / 8, glsl_base_type_bit_size(base) / 8, 0);
+
+   nir_cmat_load(&b, &dmat->def, &in_ptr->def, stride,
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_store(&b, &out_ptr->def, &dmat->def, stride,
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   return b.shader;
+}
+
+TEST(AGX2Cmat, RobustSSBOSkipsWordPackingAndGuardsOverflow)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* Robust mode: scalar 16-bit element loads + 64-bit offset overflow guard. */
+   nir_shader *robust = build_cmat_ssbo_load_store_shader(
+      16, 16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A, 32);
+   ASSERT_TRUE(agx_nir_lower_cmat(robust, false, false, true));
+   nir_validate_shader(robust, "after agx_nir_lower_cmat robust");
+
+   unsigned deref_offsets = 0;
+   nir_foreach_function_impl(impl, robust) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_deref_buffer_offset)
+               ++deref_offsets;
+            if (intr->intrinsic == nir_intrinsic_load_deref) {
+               nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+               if (nir_deref_mode_is(d, nir_var_mem_ssbo)) {
+                  EXPECT_EQ(intr->def.num_components, 1u);
+                  EXPECT_EQ(intr->def.bit_size, 16u);
+               }
+            }
+         }
+      }
+   }
+   EXPECT_GT(deref_offsets, 0u);
+
+   NIR_PASS(_, robust, nir_lower_explicit_io, nir_var_mem_ssbo,
+            nir_address_format_64bit_bounded_global);
+   nir_validate_shader(robust, "after explicit io robust");
+
+   unsigned bounded_loads = 0;
+   nir_foreach_function_impl(impl, robust) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_bounded) {
+               ++bounded_loads;
+               EXPECT_EQ(intr->def.num_components, 1u);
+               EXPECT_EQ(intr->def.bit_size, 16u);
+            }
+         }
+      }
+   }
+   EXPECT_EQ(bounded_loads, 8u);
+   ralloc_free(robust);
+
+   /* Pipeline storage-buffer robustness active (64bit_bounded_global SSBO),
+    * but cooperativeMatrixRobustBufferAccess feature off (robust_ssbo=false):
+    * keeps the 32-bit word-packing fast path with zero deref_buffer_offset
+    * overhead and lowers cleanly through bounded explicit IO. */
+   nir_shader *fast = build_cmat_ssbo_load_store_shader(
+      16, 16, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A, 32);
+   ASSERT_TRUE(agx_nir_lower_cmat(fast, false, false, false));
+   nir_validate_shader(fast, "after agx_nir_lower_cmat fast");
+
+   unsigned fast_deref_offsets = 0;
+   unsigned packed_word_loads = 0;
+   nir_foreach_function_impl(impl, fast) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_deref_buffer_offset)
+               ++fast_deref_offsets;
+            if (intr->intrinsic == nir_intrinsic_load_deref) {
+               nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+               if (nir_deref_mode_is(d, nir_var_mem_ssbo) &&
+                   intr->def.bit_size == 32 &&
+                   intr->def.num_components == 4)
+                  ++packed_word_loads;
+            }
+         }
+      }
+   }
+   EXPECT_EQ(fast_deref_offsets, 0u);
+   EXPECT_EQ(packed_word_loads, 2u);
+
+   NIR_PASS(_, fast, nir_lower_explicit_io, nir_var_mem_ssbo,
+            nir_address_format_64bit_bounded_global);
+   nir_validate_shader(fast, "after explicit io robust-but-feature-off");
+
+   unsigned fast_bounded_u32_loads = 0;
+   nir_foreach_function_impl(impl, fast) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_bounded) {
+               EXPECT_EQ(intr->def.bit_size, 32u);
+               ++fast_bounded_u32_loads;
+            }
+         }
+      }
+   }
+   EXPECT_GT(fast_bounded_u32_loads, 0u);
+   ralloc_free(fast);
+
+   glsl_type_singleton_decref();
+}
+
+TEST(AGX2Cmat, SoftwareFallbackRobustSSBOGuardsOverflow)
+{
+   glsl_type_singleton_init_or_ref();
+
+   nir_shader *nir = build_cmat_ssbo_load_store_shader(
+      8, 8, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_ACCUMULATOR, 16);
+   ASSERT_TRUE(agx_nir_lower_cmat_sw(nir, true));
+   nir_validate_shader(nir, "after agx_nir_lower_cmat_sw robust");
+
+   unsigned deref_offsets = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_deref_buffer_offset)
+               ++deref_offsets;
+         }
+      }
+   }
+   EXPECT_GT(deref_offsets, 0u);
+
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
+            nir_address_format_64bit_bounded_global);
+   nir_validate_shader(nir, "after explicit io cmat_sw robust");
+
+   unsigned bounded_loads = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_bounded) {
+               ++bounded_loads;
+               EXPECT_EQ(intr->def.num_components, 1u);
+               EXPECT_EQ(intr->def.bit_size, 16u);
+            }
+         }
+      }
+   }
+   EXPECT_EQ(bounded_loads, 64u);
+
    ralloc_free(nir);
    glsl_type_singleton_decref();
 }

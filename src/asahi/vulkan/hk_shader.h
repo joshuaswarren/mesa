@@ -1322,6 +1322,16 @@ hk_ssbo_addr_has_map(enum agx_chip chip)
           agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
+static inline bool
+hk_cmat_robust_ssbo(bool feature_enabled,
+                    const struct vk_pipeline_robustness_state *rs)
+{
+   return feature_enabled &&
+          (rs->storage_buffers !=
+              VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+           rs->null_storage_buffer_descriptor);
+}
+
 static inline nir_address_format
 hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness,
                       bool null_descriptor, bool map_metadata)

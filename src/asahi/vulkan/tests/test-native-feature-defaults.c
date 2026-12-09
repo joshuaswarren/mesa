@@ -4,6 +4,7 @@
 #include "hk_device.h"
 #include "hk_private.h"
 #include "hk_queue.h"
+#include "hk_shader.h"
 #include "hk_nir_lower_mesh.h"
 #include "vk_graphics_state.h"
 
@@ -439,6 +440,45 @@ main(void)
    };
    for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_off); ++i)
       assert(!agx_chip_has_local_read_depth_stencil(lr_ds_off[i]));
+
+   /* cooperativeMatrixRobustBufferAccess is qualified on native AGX3
+    * (G15/G16/G17P) and stays off on AGX2 (M1/M2) and HAL300 chips (M5, G18G)
+    * until hardware-verified on their boards. */
+   for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_on); ++i)
+      assert(agx_chip_has_cooperative_matrix_robust_buffer_access(lr_ds_on[i]));
+   for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_off); ++i)
+      assert(!agx_chip_has_cooperative_matrix_robust_buffer_access(lr_ds_off[i]));
+
+   /* Robust cooperative matrix SSBO lowering must stay off when pipeline
+    * storage-buffer robustness (or nullDescriptor) is active without the
+    * cooperativeMatrixRobustBufferAccess feature enabled, so ordinary robust
+    * workloads keep packed/vectorized matrix loads. */
+   const struct vk_pipeline_robustness_state rs_disabled = {
+      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .null_storage_buffer_descriptor = false,
+   };
+   const struct vk_pipeline_robustness_state rs_rba = {
+      .storage_buffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      .null_storage_buffer_descriptor = false,
+   };
+   const struct vk_pipeline_robustness_state rs_rba2 = {
+      .storage_buffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+      .null_storage_buffer_descriptor = true,
+   };
+   const struct vk_pipeline_robustness_state rs_null_only = {
+      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+      .null_storage_buffer_descriptor = true,
+   };
+   assert(!hk_cmat_robust_ssbo(false, &rs_disabled));
+   assert(!hk_cmat_robust_ssbo(false, &rs_rba));
+   assert(!hk_cmat_robust_ssbo(false, &rs_rba2));
+   assert(!hk_cmat_robust_ssbo(false, &rs_null_only));
+   assert(!hk_cmat_robust_ssbo(true, &rs_disabled));
+   assert(hk_cmat_robust_ssbo(true, &rs_rba));
+   assert(hk_cmat_robust_ssbo(true, &rs_rba2));
+   assert(hk_cmat_robust_ssbo(true, &rs_null_only));
 
    /* VK_EXT_primitive_topology_list_restart::primitiveTopologyPatchListRestart
     * is enabled on native AGX3 (G15/G16/G17P) and stays off on AGX2 and

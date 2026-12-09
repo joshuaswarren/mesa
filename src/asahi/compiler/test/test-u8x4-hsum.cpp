@@ -531,7 +531,7 @@ TEST(U8x4Hsum, CmatInt8PackUsesPack324x8)
    nir_def *elem = nir_cmat_extract(&b, 32, &dc->def, nir_imm_int(&b, 0));
    nir_store_agx(&b, elem, out, nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
 
-   ASSERT_TRUE(agx_nir_lower_cmat(b.shader, false, false));
+   ASSERT_TRUE(agx_nir_lower_cmat(b.shader, false, false, false));
    nir_validate_shader(b.shader, "after agx_nir_lower_cmat int8");
    EXPECT_EQ(count_alu(b.shader, nir_op_pack_32_4x8), 4u);
    ralloc_free(b.shader);

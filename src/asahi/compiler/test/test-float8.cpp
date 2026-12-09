@@ -334,7 +334,7 @@ TEST(AGXFloat8, CmatLoweringValidates)
       nir_cmat_muladd(&b, &dd->def, &da->def, &db->def, &dc->def);
       nir_cmat_convert(&b, &da->def, &dd->def, .saturate = true);
 
-      ASSERT_TRUE(agx_nir_lower_cmat(b.shader, false, false));
+      ASSERT_TRUE(agx_nir_lower_cmat(b.shader, false, false, false));
       nir_validate_shader(b.shader, "after agx_nir_lower_cmat fp8");
       /* Match agx_compile_shader_nir_internal: scalarize vector ALU before
        * agx_nir_lower_float8 (leaving vecN wrappers around e4m3fn2f/e5m22f). */
