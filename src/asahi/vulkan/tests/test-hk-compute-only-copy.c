@@ -1286,6 +1286,25 @@ test_zero_init_compressed_transition(enum agx_chip chip)
                 ail_metadata_height_tl(&color->planes[0].layout, l));
       }
 
+      /* The image read as zero before the transition, so every later
+       * command waits for the initialization, as if the barrier had named
+       * ALL_COMMANDS: the CTS samples the image in a fragment shader after
+       * a barrier whose only destination stage is the compute shader
+       * (memory.zero_initialize_device_memory.image_transition.
+       * *_sampled_shader_frag_*). */
+      VkImageMemoryBarrier2 all = bar;
+      all.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      uint8_t all_src = 0, all_dst = 0;
+      brl_sync_image_barrier_kinds(&all, hk_sync_image_class(cmd), &all_src,
+                                   &all_dst);
+      bar.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      assert(brl_discard_init_prepare(cmd, &dep, 0, &dst_kinds));
+      assert(dst_kinds == all_dst);
+      assert(dst_kinds & (HK_SYNC_GFX | HK_SYNC_GFX_FRAG));
+      assert(dst_kinds & HK_SYNC_XFER);
+      brl_discard_init_record(cmd, &dep, dst_kinds);
+      bar.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+
       /* Transitions covering only uncompressed tail mips skip init. */
       bar.subresourceRange.baseMipLevel = 5;
       bar.subresourceRange.levelCount = 4;

@@ -1898,7 +1898,17 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
       else if (!brl_barrier_needs_metadata_init(cmd, bar, &acquire))
          continue;
 
-      brl_sync_transition_kinds(info, bar, hk_sync_image_class(cmd), acquire,
+      /* An image in ZERO_INITIALIZED_EXT already reads as zero, so the
+       * application does not know this transition writes it, and the
+       * barrier's second scope may leave out later reads (the CTS samples
+       * it in a fragment shader after a barrier whose only destination
+       * stage is the compute shader). Order every later command after the
+       * solid-zero metadata, as if the barrier named ALL_COMMANDS. */
+      VkImageMemoryBarrier2 b = *bar;
+      if (b.oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT)
+         b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+      brl_sync_transition_kinds(info, &b, hk_sync_image_class(cmd), acquire,
                                 cmd->vk.runtime_rp_barrier, &src_kinds,
                                 dst_kinds);
       any = true;
