@@ -8810,8 +8810,14 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       if (first)
          hk_render_pack_run_start(&state, cmds[i], first);
       unsigned stamps = first ? hk_render_pack_stamp_slots(first) : 0;
+      /* An overflow stamp rides on queue->ts_carrier_bo, a compute command
+       * that holds only a barrier (AGX_RECORD_CDM_BARRIER_ONLY_COMMAND).
+       * Elsewhere the run stops at a member whose stamp has no slot. */
       const bool overflow_stamps_ok =
-         agx_chip_native_or_m5(dev->dev.chip) && !dev->dev.is_virtio &&
+         agx_chip_native_or_m5(dev->dev.chip) &&
+         agx_chip_has_record(dev->dev.chip,
+                             AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
+         !dev->dev.is_virtio &&
          (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS);
       if (unlikely(dev->frame_anatomy))
          cmds[i]->render_pack.next_why = NULL;
@@ -9317,6 +9323,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          run_count = 0;
          break;
       }
+      /* The carriers are exactly the overflow stamps the run was planned
+       * with, which only overflow_stamps_ok admits. */
+      assert(n_stamps == run->overflow_stamps);
       if (run->ends_pass)
          p->cs.g17p_pass_ends = true;
       p->cs.uploaded_scissor = run->scissor->uploaded_scissor;
