@@ -11698,11 +11698,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                                                       promote_fast);
             return mono_linked;
          }
-         if (layout) {
-            free(layout->b.binary);
-            agx_bo_unreference(&dev->dev, layout->bo);
-            free(layout);
-         }
+         hk_g17p_layout_shader_destroy(dev, layout);
       }
    }
 
@@ -11744,11 +11740,8 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
          ralloc_free(mono);
          if (mono_linked)
             mono_linked->g17p_layout = layout;
-         else if (layout) {
-            free(layout->b.binary);
-            agx_bo_unreference(&dev->dev, layout->bo);
-            free(layout);
-         }
+         else
+            hk_g17p_layout_shader_destroy(dev, layout);
          if (mono_linked) {
             mono_linked->g17p_blend_constant_base =
                key->epilog.blend_constant_base;

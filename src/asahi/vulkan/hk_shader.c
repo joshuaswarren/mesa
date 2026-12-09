@@ -11933,6 +11933,38 @@ hk_vertex_scratch_needs_compute(const struct agx_device *dev,
           hk_queue_lacks_vertex_scratch(dev);
 }
 
+/* Free the duplicate CPU malloc() copy of shader code once the exact same
+ * bytes live in a persistently CPU-mapped GPU code BO. */
+static void
+hk_shader_alias_bo_code(struct hk_shader *s)
+{
+   if (!s->code_ptr || !s->code_size || s->code_is_bo_mapped)
+      return;
+
+   const void *bo_code = NULL;
+   if (s->bo && s->b.info.binary_size == s->code_size) {
+      void *map = agx_bo_map(s->bo);
+      if (map)
+         bo_code = (const uint8_t *)map + s->bo_offset;
+   } else if (s->only_linked && s->only_linked->b.bo && !s->linked.ht &&
+              !s->info.uvs.relocatable &&
+              s->info.stage != MESA_SHADER_FRAGMENT &&
+              !s->b.info.agx3_uvs_reloc_count && s->b.info.main_offset == 0 &&
+              s->b.info.main_size == s->code_size) {
+      void *map = agx_bo_map(s->only_linked->b.bo);
+      if (map)
+         bo_code = (const uint8_t *)map + s->only_linked->b.entry_offset;
+   }
+
+   if (!bo_code)
+      return;
+
+   free((void *)s->code_ptr);
+   s->code_ptr = bo_code;
+   s->b.binary = (void *)bo_code;
+   s->code_is_bo_mapped = true;
+}
+
 /* Report a failed executable-preamble upload, so the caller's error path
  * destroys the half-built shader instead of keeping one with preamble_addr
  * 0. */
@@ -11989,6 +12021,8 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
          shader->b.info.sampler_state_count, false);
       cfg.texture_state_register_count = shader->b.info.texture_state_count;
    }
+
+   hk_shader_alias_bo_code(shader);
 
    return VK_SUCCESS;
 }
@@ -14959,6 +14993,7 @@ hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
    part->binary = NULL;
    s->code_ptr = s->b.binary;
    s->code_size = s->b.info.binary_size;
+   s->code_is_bo_mapped = false;
    s->bo = NULL;
    s->bo_offset = 0;
    s->preamble_addr = 0;
@@ -14987,6 +15022,7 @@ hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
       memcpy((uint8_t *)agx_bo_map(s->bo) + s->bo_offset, s->b.binary, size);
       agx_bo_assert_range(s->bo, s->bo_offset, size);
       s->preamble_addr = hk_shader_code_va(s) + s->b.info.preamble_offset;
+      hk_shader_alias_bo_code(s);
    }
    return s;
 }
@@ -15032,20 +15068,29 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    return s;
 }
 
+void
+hk_g17p_layout_shader_destroy(struct hk_device *dev, struct hk_shader *layout)
+{
+   if (!layout)
+      return;
+
+   if (!layout->code_is_bo_mapped)
+      free(layout->b.binary);
+   agx_bo_unreference(&dev->dev, layout->bo);
+   free(layout);
+}
+
 static void
 hk_destroy_linked_shader(struct hk_device *dev, struct hk_linked_shader *linked)
 {
    hk_g17p_linked_compute_cache_finish(linked);
    hk_g17p_linked_graphics_cache_finish(dev, linked);
    agx_bo_unreference(&dev->dev, linked->b.bo);
-   if (linked->g17p_layout) {
-      free(linked->g17p_layout->b.binary);
-      agx_bo_unreference(&dev->dev, linked->g17p_layout->bo);
-      free(linked->g17p_layout);
-   }
+   hk_g17p_layout_shader_destroy(dev, linked->g17p_layout);
    if (linked->variant_source) {
+      if (!linked->variant_source->code_is_bo_mapped)
+         free(linked->variant_source->b.binary);
       agx_bo_unreference(&dev->dev, linked->variant_source->bo);
-      free(linked->variant_source->b.binary);
    }
    ralloc_free(linked);
 }
@@ -15055,7 +15100,8 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
                   bool owns_payload)
 {
    if (owns_payload) {
-      free((void *)s->code_ptr);
+      if (!s->code_is_bo_mapped)
+         free((void *)s->code_ptr);
       free((void *)s->data_ptr);
       agx_bo_unreference(&dev->dev, s->bo);
    }
@@ -22990,19 +23036,18 @@ hk_fast_link_fragment_variant(struct hk_device *dev,
     * new constant pool and input layout belong to part->info below. */
    variant->info = source->info;
    variant->b = *part;
-   variant->b.binary = malloc(part->info.binary_size);
-   if (!variant->b.binary)
-      goto fail;
-   memcpy(variant->b.binary, part->binary, part->info.binary_size);
-   variant->code_ptr = variant->b.binary;
+   variant->b.binary = NULL;
    variant->code_size = part->info.binary_size;
    variant->compiled = true;
    variant->bo = hk_code_alloc(dev, variant->code_size, &variant->bo_offset);
    if (!variant->bo)
       goto fail;
-   memcpy((uint8_t *)agx_bo_map(variant->bo) + variant->bo_offset,
-          variant->code_ptr, variant->code_size);
+   uint8_t *bo_code = (uint8_t *)agx_bo_map(variant->bo) + variant->bo_offset;
+   memcpy(bo_code, part->binary, variant->code_size);
    agx_bo_assert_range(variant->bo, variant->bo_offset, variant->code_size);
+   variant->code_ptr = bo_code;
+   variant->b.binary = bo_code;
+   variant->code_is_bo_mapped = true;
    variant->preamble_addr = hk_shader_code_va(variant) + part->info.preamble_offset;
    struct hk_linked_shader *linked = hk_fast_link(dev, true, variant, NULL, NULL, 0);
    if (!linked)
@@ -23020,7 +23065,6 @@ hk_fast_link_fragment_variant(struct hk_device *dev,
 fail:
    if (variant->bo)
       agx_bo_unreference(&dev->dev, variant->bo);
-   free(variant->b.binary);
    ralloc_free(variant);
    return NULL;
 }
