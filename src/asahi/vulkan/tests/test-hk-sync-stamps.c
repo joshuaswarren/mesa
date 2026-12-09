@@ -602,6 +602,61 @@ new_host_published_cmd(enum agx_chip chip, bool exact)
    return cmd;
 }
 
+/* A timestamp-only carrier is the barrier-only compute command only on a chip
+ * with AGX_RECORD_CDM_BARRIER_ONLY_COMMAND (G17P). Every other native AGX3
+ * chip keeps the carrier's launch: G15S never completes the barrier-only
+ * command (mesa#2233). The recording is the out-of-render-pass case of the
+ * pipeline timestamp tests: a render, then a top-of-pipe and a later stamp
+ * where the kernel publishes stamps on the host. The top-of-pipe stamp ends
+ * the render, so the later one gets a carrier of its own. */
+static void
+test_native_carriers_keep_launch_unless_barrier_only(void)
+{
+   static const enum agx_chip native[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(native); ++c) {
+      const enum agx_chip chip = native[c];
+      const bool barrier_only =
+         agx_chip_has_record(chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND);
+      T("only G17P takes the barrier-only command",
+        barrier_only == (chip == AGX_CHIP_G17P));
+
+      /* The strong barrier a barrier-only carrier holds. */
+      const struct agx3_cdm_barrier_info info = {.chip = chip, .flags = 0x5};
+      uint8_t barrier[AGX3_CDM_BARRIER_SIZE];
+      T("strong barrier packs", agx3_cdm_barrier_pack(&info, barrier));
+
+      for (unsigned exact = 0; exact < 2; ++exact) {
+         struct hk_cmd_buffer *cmd = new_host_published_cmd(chip, exact);
+         struct hk_cs *r = render(cmd);
+         stamp(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0);
+         stamp(cmd, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, 1);
+         struct hk_cs *k = last_cs(cmd);
+         T("native: the top-of-pipe stamp ends the render", is_end(r, 0));
+         T("native: the later stamp has a carrier after the render",
+           k != r && k->type == HK_CS_CDM && is_end(k, 1) &&
+           (k->sync.kind & HK_SYNC_STREAM_KINDS) == HK_SYNC_STAMP &&
+           k->sync.dep[HK_SYNC_VDM].cut == r && no_query_access(k));
+
+         const size_t bytes = (size_t)(k->current - k->start);
+         const bool starts_with_barrier =
+            bytes >= sizeof(barrier) &&
+            !memcmp(k->start, barrier, sizeof(barrier));
+         if (barrier_only) {
+            T("G17P: the carrier is the barrier alone",
+              !k->stats.cmds && bytes == sizeof(barrier) &&
+              starts_with_barrier);
+         } else {
+            T("G15/G16G: the carrier keeps its launch",
+              k->stats.cmds == 1 && !starts_with_barrier);
+         }
+         T("native: recording resolves", submit(new_queue(exact), &cmd, 1));
+      }
+   }
+}
+
 /* Where the kernel publishes stamps on the host, a later stamp is not a copy
  * of the one before: each gets a timestamp-only carrier, and no copy launch
  * reads a stamp still waiting for its writer to retire. Each carrier waits
@@ -2376,6 +2431,7 @@ main(void)
    test_query_commands_follow_carriers();
    test_consecutive_stamps_coalesce();
    test_host_published_stamps_get_carriers();
+   test_native_carriers_keep_launch_unless_barrier_only();
    test_host_published_stamps_keep_pass_merge();
    test_host_published_copies_get_carriers();
    test_host_published_zone_placement();
