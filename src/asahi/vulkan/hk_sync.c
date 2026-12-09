@@ -2678,6 +2678,11 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
       into->sync.brl_transition = true;
    }
    into->sync.kind |= from->sync.kind;
+   /* A pure ring-heap-slot reset that takes in other work, such as the query
+    * availability written after its render or a query copy, is no longer
+    * pure: submission must not defer it behind later CDM work, which may
+    * wait for what the other work writes (a WAIT copy polls availability). */
+   into->sync.heap_reset_only &= from->sync.heap_reset_only;
    into->sync.depth_only_pre_gfx &= from->sync.depth_only_pre_gfx;
    if (from->sync.heap_slot) {
       assert(!into->sync.heap_slot ||
