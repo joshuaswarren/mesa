@@ -15,9 +15,11 @@ on:
 permissions:
   contents: write
 
+# A newer push to a pull request cancels its running check. Heal pushes on
+# the policy branches and the sweep are never cancelled.
 concurrency:
   group: aurora-agent-policy-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || 'sweep' }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -25,7 +27,14 @@ env:
 
 jobs:
   policy:
-    if: github.event_name != 'push' || !github.event.deleted
+    # Push mode only commits to the policy branches; on any other branch it
+    # just reports, and the pull_request run already checks that branch.
+    # So pushes elsewhere skip the job (no runner) instead of running a
+    # second copy of the pull request check.
+    if: >-
+      github.event_name != 'push' ||
+      (!github.event.deleted &&
+       (github.ref_name == github.event.repository.default_branch || github.ref_name == 'aurora-wip'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
