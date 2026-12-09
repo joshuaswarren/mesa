@@ -1465,6 +1465,7 @@ void agx_hoist_loads(agx_context *ctx);
 bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
                                  int64_t *end_out, unsigned *total_shift_out);
 bool agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B);
+bool agx3_order_fragment_device_loads(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
 int agx_ilp_m5_device_load_cap(int program_peak);
 unsigned agx3_register_budget(agx_context *ctx);
@@ -1798,6 +1799,9 @@ void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
 bool agx_nir_opt_preamble(nir_shader *s, unsigned *sizes, bool g17p,
                           bool agx3c,
                           const nir_opt_peephole_select_options *flatten);
+bool agx_nir_opt_preamble_ex(nir_shader *s, unsigned *sizes, bool g17p,
+                             bool agx3c, bool agx3d,
+                             const nir_opt_peephole_select_options *flatten);
 bool agx_nir_export_select_flags_as_halves(nir_shader *s, bool branches);
 bool agx_nir_cancel_preamble_fneg(nir_shader *s, unsigned reserved);
 bool agx_nir_remove_unused_preamble_exports(nir_shader *s, unsigned reserved);
@@ -1816,7 +1820,8 @@ bool agx_nir_place_preamble_handles_low(nir_shader *s, unsigned reserved,
                                          unsigned exports_end,
                                          unsigned *allocated,
                                          bool load_bases, bool store_bases,
-                                         bool branch_flags, bool select_flags);
+                                         bool branch_flags, bool select_flags,
+                                         bool reg_cmp_flags);
 bool agx_nir_place_preamble_bases_low(nir_shader *nir, unsigned reserved,
                                       unsigned exports_end,
                                       unsigned *allocated_inout);

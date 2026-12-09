@@ -4598,6 +4598,7 @@ agx3_device_load_strictly_below(const agx_instr *A, const agx_instr *B)
    if ((A->src[1].type == AGX_INDEX_NORMAL ||
         A->src[1].type == AGX_INDEX_REGISTER) &&
        (A->src[1].value != B->src[1].value ||
+        A->src[1].size != B->src[1].size ||
         A->src[1].abs != B->src[1].abs ||
         A->src[1].neg != B->src[1].neg ||
         a_shift != b_shift))

@@ -14675,8 +14675,8 @@ pre_preamble:
       if (sizes[2] == 0)
          sizes[2]++;
 
-      NIR_PASS(pre_fuse_dirty, nir, agx_nir_opt_preamble, sizes,
-               byte_indices || m5, m5, &peephole_select_options);
+      NIR_PASS(pre_fuse_dirty, nir, agx_nir_opt_preamble_ex, sizes,
+               byte_indices || m5, m5, g18_scans, &peephole_select_options);
 
       *preamble_size = sizes[0];
 
@@ -15454,7 +15454,7 @@ agx3c_order_device_loads(agx_context *ctx)
    return progress;
 }
 
-static bool
+bool
 agx3_order_fragment_device_loads(agx_context *ctx)
 {
    if (!agx_isa_is_agx3(ctx->key->dev.encoding))
@@ -15939,7 +15939,10 @@ agx3_order_fragment_device_loads_after_ra(agx_context *ctx)
    if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return;
    const bool agx3c_gen = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                          !ctx->key->dev.emit_agx3d && !ctx->is_preamble;
+                          !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+                          (ctx->stage == MESA_SHADER_VERTEX ||
+                           ctx->stage == MESA_SHADER_FRAGMENT ||
+                           ctx->stage == MESA_SHADER_COMPUTE);
    if (!agx3c_gen && ctx->stage != MESA_SHADER_FRAGMENT &&
        !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
          (ctx->stage == MESA_SHADER_VERTEX ||
@@ -23678,13 +23681,14 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
        * AGX3B. */
       const bool place_branch_flags_low =
          is_agx3b ||
-         (key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d);
+         (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          (!key->dev.emit_agx3d || nir->info.stage == MESA_SHADER_COMPUTE));
       NIR_PASS(post_opt_progress, nir, agx_nir_place_preamble_handles_low,
                key->reserved_preamble,
                info->agx3_uniform_dma_count ? info->agx3_uniform_dma[0].dest
                                             : push_count,
                &push_count, false, place_store_bases_low,
-               place_branch_flags_low, is_agx3b);
+               place_branch_flags_low, is_agx3b, place_store_bases_low);
       info->push_count = push_count;
       if ((is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           !key->dev.emit_agx3d) {

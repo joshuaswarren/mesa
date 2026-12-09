@@ -9834,7 +9834,74 @@ TEST(NativeForms, AGX3CDeviceLoadByteRangeAndOrdering)
       ralloc_free(mem);
    }
 
-   /* 2. End-to-end AGX3C compute compile with descending register-indexed
+   /* 2. Direct AGX IR pass check: `hi` and `lo` stay unconsumed across an
+    * intervening coherent store, so `agx3_order_fragment_device_loads` itself
+    * must hoist `lo` ahead of `hi` while clearing its live table at the store
+    * so `after` does not cross it. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index idx = agx_preload(b, agx_register(2, AGX_SIZE_32));
+
+      agx_index hi_val = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *hi = agx_device_load_to(b, hi_val, base, idx, AGX_FORMAT_I32,
+                                         0x3, 2, false);
+      hi->memory_byte_offset = 192;
+
+      agx_index alu_val = agx_iadd(b, idx, agx_immediate(17), 0);
+
+      agx_index lo_val = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *lo = agx_device_load_to(b, lo_val, base, idx, AGX_FORMAT_I32,
+                                         0xf, 2, false);
+      lo->memory_byte_offset = 128;
+
+      agx_instr *store = agx_device_store(b, alu_val, base, idx,
+                                          AGX_FORMAT_I32, 0x1, 2, true);
+
+      agx_index after_val = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *after = agx_device_load_to(b, after_val, base, idx,
+                                            AGX_FORMAT_I32, 0xf, 2, false);
+      after->memory_byte_offset = 0;
+
+      agx_unit_test(b, hi_val);
+      agx_unit_test(b, lo_val);
+      agx_unit_test(b, after_val);
+      agx_stop(b);
+
+      ASSERT_TRUE(agx3_order_fragment_device_loads(b->shader));
+
+      int pos = 0, lo_pos = -1, hi_pos = -1, store_pos = -1, after_pos = -1;
+      agx_foreach_block(b->shader, block) {
+         agx_foreach_instr_in_block(block, I) {
+            if (I == lo)
+               lo_pos = pos;
+            else if (I == hi)
+               hi_pos = pos;
+            else if (I == store)
+               store_pos = pos;
+            else if (I == after)
+               after_pos = pos;
+            ++pos;
+         }
+      }
+      ASSERT_GE(lo_pos, 0);
+      ASSERT_GE(hi_pos, 0);
+      ASSERT_GE(store_pos, 0);
+      ASSERT_GE(after_pos, 0);
+      EXPECT_LT(lo_pos, hi_pos);
+      EXPECT_LT(hi_pos, store_pos);
+      EXPECT_LT(store_pos, after_pos);
+      ralloc_free(mem);
+   }
+
+   /* 3. End-to-end AGX3C compute compile with descending register-indexed
     * loads separated by ALU and by a coherent store boundary. */
    {
       nir_builder b = nir_builder_init_simple_shader(
@@ -9849,28 +9916,33 @@ TEST(NativeForms, AGX3CDeviceLoadByteRangeAndOrdering)
       nir_def *hi = _nir_build_load_agx(
          &b, 2, 32, base, nir_iadd_imm(&b, idx, 12),
          {.access = ACCESS_CAN_REORDER, .base = 2,
-          .format = PIPE_FORMAT_R32G32_UINT});
+          .format = PIPE_FORMAT_R32_UINT});
       nir_def *alu = nir_imul_imm(&b, idx, 3);
       alu = nir_iadd_imm(&b, alu, 17);
       alu = nir_ixor(&b, alu, nir_ushr_imm(&b, alu, 5));
       nir_def *lo = _nir_build_load_agx(
          &b, 4, 32, base, nir_iadd_imm(&b, idx, 8),
          {.access = ACCESS_CAN_REORDER, .base = 2,
-          .format = PIPE_FORMAT_R32G32B32A32_UINT});
+          .format = PIPE_FORMAT_R32_UINT});
 
+      nir_def *lo_sum = nir_iadd(
+         &b, nir_iadd(&b, nir_channel(&b, lo, 0), nir_channel(&b, lo, 1)),
+         nir_iadd(&b, nir_channel(&b, lo, 2), nir_channel(&b, lo, 3)));
+      nir_def *pre_store = nir_iadd(
+         &b, alu, nir_iadd(&b, nir_channel(&b, hi, 0), lo_sum));
       _nir_build_store_agx(
-         &b, alu, base, idx,
+         &b, pre_store, base, idx,
          {.access = ACCESS_COHERENT, .base = 2,
           .format = PIPE_FORMAT_R32_UINT});
 
       nir_def *after = _nir_build_load_agx(
          &b, 4, 32, base, idx,
-         {.access = ACCESS_CAN_REORDER, .base = 2,
-          .format = PIPE_FORMAT_R32G32B32A32_UINT});
+         {.access = (gl_access_qualifier)0, .base = 2,
+          .format = PIPE_FORMAT_R32_UINT});
 
       nir_def *sum = nir_iadd(
-         &b, nir_iadd(&b, nir_channel(&b, hi, 0), nir_channel(&b, hi, 1)),
-         nir_iadd(&b, nir_channel(&b, lo, 0), nir_channel(&b, after, 0)));
+         &b, nir_channel(&b, hi, 1),
+         nir_iadd(&b, nir_channel(&b, after, 0), nir_channel(&b, after, 3)));
       _nir_build_store_agx(
          &b, sum, base, nir_iadd_imm(&b, idx, 1),
          {.access = ACCESS_COHERENT, .base = 2,
@@ -9886,6 +9958,45 @@ TEST(NativeForms, AGX3CDeviceLoadByteRangeAndOrdering)
       ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
       ASSERT_NE(part.binary, nullptr);
       EXPECT_GE(part.info.device_loads, 3u);
+
+      /* Decode the compiled AGX3C main program and verify that `lo`
+       * (offset 128, mask 0xf) was hoisted ahead of `hi` (offset 192,
+       * mask 0x3) before the coherent store, while `after` (offset 0) stayed
+       * after the coherent store. */
+      const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+      unsigned off = 0;
+      int first_store_pos = -1;
+      int instr_pos = 0;
+      struct decoded_load {
+         int pos;
+         uint64_t byte_off;
+         uint64_t mask;
+      };
+      std::vector<decoded_load> loads;
+      while (off < part.info.main_size) {
+         const int len =
+            agx3c_instr_length(code + off, part.info.main_size - off, NULL);
+         ASSERT_GT(len, 0) << "failed to step AGX3C instruction at " << off;
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(&agx3c_table, code + off, (unsigned)len,
+                         AGX3_MN_lddev, f) >= 0) {
+            loads.push_back({instr_pos, f[76], f[73]});
+         } else if (first_store_pos < 0 &&
+                    agx3_decode(&agx3c_table, code + off, (unsigned)len,
+                                AGX3_MN_stdev, f) >= 0) {
+            first_store_pos = instr_pos;
+         }
+         off += (unsigned)len;
+         ++instr_pos;
+      }
+      ASSERT_EQ(loads.size(), 3u);
+      ASSERT_GE(first_store_pos, 0);
+      EXPECT_LT(loads[0].pos, first_store_pos);
+      EXPECT_LT(loads[1].pos, first_store_pos);
+      EXPECT_GT(loads[2].pos, first_store_pos);
+      EXPECT_EQ(loads[0].byte_off, 128u);
+      EXPECT_EQ(loads[1].byte_off, 192u);
+      EXPECT_EQ(loads[2].byte_off, 0u);
 
       free(part.binary);
       ralloc_free(b.shader);

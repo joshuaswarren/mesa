@@ -541,6 +541,15 @@ rewrite_cost_g17p(nir_def *def, const void *data)
    return rewrite_cost_impl(def, true, false) * weight;
 }
 
+/* G18G (AGX3D) keeps the unweighted AGX3C rewrite cost until qualified. */
+static float
+rewrite_cost_agx3d(nir_def *def, const void *data)
+{
+   if (def->bit_size < 32 && def->num_components > 1)
+      return 1e30f;
+   return rewrite_cost_impl(def, true, false);
+}
+
 /* AGX3C publishes constant-program results with 32-bit uniform copies only
  * (agx3_pack_binary), so a narrow vector has no export form there: keep it
  * out of the preamble and let its scalar or 32-bit uses be hoisted instead. */
@@ -1398,9 +1407,9 @@ widen_agx3c_branch_flag_exports(nir_shader *nir)
 }
 
 bool
-agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
-                     bool agx3c,
-                     const nir_opt_peephole_select_options *flatten)
+agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
+                        bool agx3c, bool agx3d,
+                        const nir_opt_peephole_select_options *flatten)
 {
    bool progress = false;
    nir_opt_preamble_options options = preamble_options;
@@ -1408,12 +1417,16 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
     * for uniform coordinates. Keep their dependent expressions there too;
     * invariant ALU and buffer loads remain eligible for the CProg. */
    options.no_textures = agx3c;
+   const bool agx3c_non_g18g = agx3c && !agx3d;
    if (g17p) {
       options.def_size = def_size_agx3;
       /* The G17P uniform fabs cost is not an M5 witness; keep the
        * generic instruction cost there. */
       options.instr_cost_cb = agx3c ? instr_cost_agx3c : instr_cost_g17p;
-      options.rewrite_cost_cb = agx3c ? rewrite_cost_agx3c : rewrite_cost_g17p;
+      options.rewrite_cost_cb = agx3c_non_g18g
+                                   ? rewrite_cost_agx3c
+                                   : (agx3c ? rewrite_cost_agx3d
+                                            : rewrite_cost_g17p);
    }
    /* The AGX3B encoding: the uniform file the preamble fills is the
     * encoding's. */
@@ -1427,8 +1440,10 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
    } else if (agx3c) {
       nir_divergence_analysis(nir);
       options.avoid_instr_cb = agx3c_avoid_zero_hi_pack;
-      branches = surviving_branches(nir, &options, sizes, flatten);
-      options.cb_data = branches;
+      if (agx3c_non_g18g) {
+         branches = surviving_branches(nir, &options, sizes, flatten);
+         options.cb_data = branches;
+      }
    }
    bool speculative = false;
    struct set *promoted_speculative = NULL;
@@ -1465,7 +1480,7 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
 
    if (progress && g17p)
       NIR_PASS(_, nir, agx_nir_export_select_flags_as_halves, false);
-   if (progress && agx3c)
+   if (progress && agx3c_non_g18g)
       NIR_PASS(_, nir, widen_agx3c_branch_flag_exports);
    if (progress && g17p && !agx3c)
       NIR_PASS(_, nir, widen_half_exports);
@@ -1484,6 +1499,14 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
 
    _mesa_set_destroy(branches, NULL);
    return progress;
+}
+
+bool
+agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
+                     bool agx3c,
+                     const nir_opt_peephole_select_options *flatten)
+{
+   return agx_nir_opt_preamble_ex(nir, sizes, g17p, agx3c, false, flatten);
 }
 
 /* General preamble exports are read through load_preamble, or implicitly as
@@ -1959,7 +1982,7 @@ sample_handle_depth(const nir_def *def, bool load_bases, bool store_bases)
  */
 static unsigned
 flag_use_weight(const nir_def *def, bool branches, bool selects,
-                bool through_compare)
+                bool reg_cmp_flags, bool through_compare)
 {
    unsigned weight = 0;
    nir_foreach_use_including_if(use, def) {
@@ -1976,9 +1999,10 @@ flag_use_weight(const nir_def *def, bool branches, bool selects,
       if (parent->type != nir_instr_type_alu)
          continue;
       nir_alu_instr *alu = nir_instr_as_alu(parent);
-      if (alu->op == nir_op_mov && through_compare &&
+      if (reg_cmp_flags && alu->op == nir_op_mov && through_compare &&
           alu->def.num_components == 1 && alu->def.bit_size <= 32) {
-         weight += flag_use_weight(&alu->def, branches, selects, true);
+         weight +=
+            flag_use_weight(&alu->def, branches, selects, reg_cmp_flags, true);
          continue;
       }
       if (alu->op == nir_op_bcsel) {
@@ -1992,14 +2016,15 @@ flag_use_weight(const nir_def *def, bool branches, bool selects,
 
       const unsigned other = use == &alu->src[0].src ? 1 : 0;
       if (!nir_src_is_const(alu->src[other].src)) {
-         /* AGX3 native reg/uniform CF compare (`if_icmp r32, u32`) reads
+         /* AGX3C native reg/uniform CF compare (`if_icmp r32, u32`) reads
           * aligned 32-bit low uniforms without a copy. */
-         if (branches && def->bit_size == 32 &&
+         if (reg_cmp_flags && branches && def->bit_size == 32 &&
              alu->src[other].src.ssa->bit_size == 32 &&
              (alu->op == nir_op_ieq || alu->op == nir_op_ine ||
               alu->op == nir_op_ilt || alu->op == nir_op_ige ||
               alu->op == nir_op_ult || alu->op == nir_op_uge))
-            weight += flag_use_weight(&alu->def, branches, false, false);
+            weight += flag_use_weight(&alu->def, branches, false,
+                                      reg_cmp_flags, false);
          continue;
       }
       const nir_alu_type type = nir_alu_type_get_base_type(
@@ -2011,7 +2036,8 @@ flag_use_weight(const nir_def *def, bool branches, bool selects,
                                 : (type == nir_type_int ||
                                    type == nir_type_uint) && bits <= 255;
       if (small)
-         weight += flag_use_weight(&alu->def, branches, selects, false);
+         weight +=
+            flag_use_weight(&alu->def, branches, selects, reg_cmp_flags, false);
    }
    return weight;
 }
@@ -2054,7 +2080,7 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
                                    unsigned exports_end,
                                    unsigned *allocated_inout, bool load_bases,
                                    bool store_bases, bool branch_flags,
-                                   bool select_flags)
+                                   bool select_flags, bool reg_cmp_flags)
 {
    const unsigned allocated = *allocated_inout;
    if (!nir_shader_get_entrypoint(nir)->preamble || allocated > 512 ||
@@ -2117,10 +2143,11 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
                base = nir_intrinsic_base(intr);
                size = MAX2(intr->def.bit_size, 16) * intr->def.num_components / 16;
                depth = sample_handle_depth(&intr->def, load_bases, store_bases);
-               if (intr->def.bit_size <= 32 &&
+               if ((reg_cmp_flags || intr->def.num_components == 1) &&
+                   intr->def.bit_size <= 32 &&
                    (branch_flags || select_flags))
                   flag = flag_use_weight(&intr->def, branch_flags,
-                                         select_flags, true);
+                                         select_flags, reg_cmp_flags, true);
             } else if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
                        intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
                base = nir_intrinsic_desc_set(intr);
