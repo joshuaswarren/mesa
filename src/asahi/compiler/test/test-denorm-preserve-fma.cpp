@@ -1,4 +1,5 @@
 /* Copyright 2026 Aurora Silicon; SPDX-License-Identifier: MIT */
+#include <cfenv>
 #include <cmath>
 #include <cstring>
 #include <gtest/gtest.h>
@@ -141,6 +142,142 @@ TEST(DenormPreserveFMA, ExactPathStaysFused)
                                                  as_float(c[2]))));
       check(c[0], c[1], c[2]);
    }
+}
+
+/* Lower one constant fp32 fadd, fmul or ffma for DenormPreserve(32) and
+ * RoundingModeRTZ(32) and fold it. The native operation folds to the host's
+ * result rounded toward zero, as agx_nir_lower_fp32_rtz() makes it later, so
+ * the exact path is what is checked wherever an operand, the product or the
+ * result is tiny. */
+static uint32_t
+fold_rtz(nir_op op, uint32_t x, uint32_t y, uint32_t z)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "denorm preserve rtz");
+   b.shader->info.float_controls_execution_mode =
+      FLOAT_CONTROLS_DENORM_PRESERVE_FP32 |
+      FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32;
+   nir_def *r = op == nir_op_ffma
+                   ? nir_ffma(&b, nir_imm_int(&b, x), nir_imm_int(&b, y),
+                              nir_imm_int(&b, z))
+                   : nir_build_alu2(&b, op, nir_imm_int(&b, x),
+                                    nir_imm_int(&b, y));
+   nir_intrinsic_instr *store = agx_test_store_output(
+      &b, r, nir_imm_int(&b, 0), nir_type_float32, FRAG_RESULT_DATA0);
+   EXPECT_TRUE(agx_nir_lower_denorm_preserve(b.shader));
+
+   bool progress;
+   do {
+      progress = nir_opt_constant_folding(b.shader);
+      progress |= nir_opt_copy_prop(b.shader);
+      progress |= nir_opt_dead_cf(b.shader);
+      progress |= nir_opt_dce(b.shader);
+      progress |= nir_opt_remove_phis(b.shader);
+   } while (progress);
+   nir_validate_shader(b.shader, "denorm preserve rtz");
+
+   uint32_t result = 0;
+   EXPECT_TRUE(nir_src_is_const(store->src[0]));
+   if (nir_src_is_const(store->src[0]))
+      result = nir_src_as_uint(store->src[0]);
+   ralloc_free(b.shader);
+   return result;
+}
+
+static uint32_t
+host_rtz(nir_op op, uint32_t x, uint32_t y, uint32_t z)
+{
+   const int saved = std::fegetround();
+   std::fesetround(FE_TOWARDZERO);
+   asm volatile("" ::: "memory");
+   volatile float a = as_float(x), c = as_float(y), d = as_float(z);
+   volatile float r = op == nir_op_ffma   ? std::fma(a, c, d)
+                      : op == nir_op_fmul ? a * c
+                                          : a + c;
+   const uint32_t out = as_bits(r);
+   asm volatile("" ::: "memory");
+   std::fesetround(saved);
+   return out;
+}
+
+static bool
+is_denorm_bits(uint32_t x)
+{
+   return (x & 0x7f800000u) == 0 && (x & 0x007fffffu) != 0;
+}
+
+static void
+check_rtz(nir_op op, uint32_t x, uint32_t y, uint32_t z)
+{
+   const uint32_t expected = host_rtz(op, x, y, z);
+   const uint32_t got = fold_rtz(op, x, y, z);
+   if (std::isnan(as_float(expected)))
+      EXPECT_TRUE(std::isnan(as_float(got)))
+         << nir_op_infos[op].name << std::hex << " " << x << " " << y << " "
+         << z << " -> " << got;
+   else
+      EXPECT_EQ(got, expected)
+         << nir_op_infos[op].name << std::hex << " " << x << " " << y << " "
+         << z;
+}
+
+/* dEQP-VK.spirv_assembly.instruction.compute.opfma.fp32.*.rtz.denorm_preserve
+ * failed fma(FLT_MAX, FLT_MAX, denormal) with infinity: the exact path rounded
+ * to nearest even, and agx_nir_lower_fp32_rtz() only lowers the native path. */
+TEST(DenormPreserveFMA, RoundTowardZero)
+{
+   static const uint32_t values[] = {
+      0x00000000, /* 0 */
+      0x00000001, /* smallest denormal */
+      0x000ffe00, /* denormal */
+      0x007fffff, /* largest denormal */
+      0x00800000, /* smallest normal */
+      0x00800001, /* smallest normal + 1 ulp */
+      0x0c000000, /* 2^-103: products below 2^-126 */
+      0x34000000, /* 2^-23 */
+      0x3f7fffff, /* 1 - 1 ulp */
+      0x3f800000, /* 1 */
+      0x3f800001, /* 1 + 1 ulp */
+      0x3f800002, /* 1 + 2 ulp */
+      0x3fa00000, /* 1.25 */
+      0x5f800000, /* 2^64 */
+      0x7f7fffff, /* largest normal */
+      0x7f800000, /* infinity */
+   };
+   for (uint32_t x : values) {
+      for (uint32_t y : values) {
+         for (uint32_t signs = 0; signs < 4; signs++) {
+            const uint32_t sx = x ^ (signs & 1 ? 0x80000000u : 0);
+            const uint32_t sy = y ^ (signs & 2 ? 0x80000000u : 0);
+            check_rtz(nir_op_fmul, sx, sy, 0);
+            /* The native fadd folds through double precision, which is not
+             * exact far apart, so only check the inputs that take the exact
+             * path: a denormal operand or a tiny result. */
+            const uint32_t rte = as_bits(as_float(sx) + as_float(sy));
+            if (is_denorm_bits(sx) || is_denorm_bits(sy) ||
+                ((rte & 0x7f800000u) == 0 && ((sx | sy) & 0x7fffffffu)))
+               check_rtz(nir_op_fadd, sx, sy, 0);
+         }
+         for (uint32_t z : values) {
+            /* A zero product plus a zero keeps the native ffma, whose
+             * folding (_mesa_float_fma_rtz()) returns z for a zero product,
+             * -0 for +0 plus -0. */
+            if ((x == 0 || y == 0) && z == 0)
+               continue;
+            /* The sign of y only reaches the product through x's. */
+            for (uint32_t signs = 0; signs < 4; signs++) {
+               check_rtz(nir_op_ffma, x ^ (signs & 1 ? 0x80000000u : 0), y,
+                         z ^ (signs & 2 ? 0x80000000u : 0));
+            }
+         }
+      }
+   }
+
+   /* The failing CTS inputs, and a far-apart opposite-sign sum. */
+   check_rtz(nir_op_ffma, 0x7f7fffff, 0x7f7fffff, 0x007ffffe);
+   check_rtz(nir_op_ffma, 0x7f7fffff, 0x7f7fffff, 0x807ffffe);
+   check_rtz(nir_op_fadd, 0x3f800000, 0x80000001, 0);
+   check_rtz(nir_op_fadd, 0xbf800000, 0x00000001, 0);
 }
 
 static uint32_t

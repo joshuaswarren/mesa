@@ -855,14 +855,17 @@ cts_fma_rtz_verdict(uint32_t a, uint32_t b, uint32_t c, uint32_t got,
    return CTS_FAIL;
 }
 
-/* dEQP-VK.spirv_assembly.instruction.compute.opfma.fp32.*.rtz.*: every
- * RoundingModeRTZ(32) denorm variant against the hardware it runs on. The
- * fp32 ALU flushes denormal operands and results unless the shader declares
- * DenormPreserve(32), which agx_nir_lower_denorm_preserve() then computes
- * exactly; that includes shaders that declare no fp32 denorm mode. There, an
- * ffma of FLT_MAX, a denormal and -3.0 returned -3.0 stepped toward zero:
- * the native ffma had flushed the denormal factor, but the lowering's
- * tiny-product sign test still read it as nonzero. */
+/* dEQP-VK.spirv_assembly.instruction.compute.opfma.fp32.*.rtz.*: each
+ * RoundingModeRTZ(32) denorm variant against the native operations this pass
+ * builds on. The fp32 ALU flushes denormal operands and results with or
+ * without DenormFlushToZero(32). Without any fp32 denorm mode, an ffma of
+ * FLT_MAX, a denormal and -3.0 returned -3.0 stepped toward zero: the native
+ * ffma had flushed the denormal factor, but the tiny-product sign test still
+ * read it as nonzero. Under DenormPreserve(32), the native operations reach
+ * this pass with normal or zero operands only, as
+ * agx_nir_lower_denorm_preserve() has already taken the rest down its exact
+ * path (DenormPreserveFMA.RoundTowardZero checks that composition); this
+ * variant checks the pass alone with exact native operations. */
 TEST(Fp32Rtz, CtsDirectedFmaAcrossDenormModes)
 {
    ASSERT_EQ(std::fegetround(), FE_TONEAREST);
