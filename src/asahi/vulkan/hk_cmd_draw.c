@@ -12581,9 +12581,6 @@ hk_m5_emit_restart_index(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return out;
 }
 
-static float hk_depth_bias_factor(VkFormat format, bool exact,
-                                  bool force_unorm);
-
 /* Every refusal below is a real capability gap that silently drops the draw.
  * Report the exact check that refused, once per site, so a failing
  * application names a specific unimplemented G17P bind-tail field
@@ -13069,13 +13066,11 @@ hk_g17p_draw_state_viewports(struct hk_cmd_buffer *cmd,
    state->depth_bias_enable = dyn->rs.depth_bias.enable &&
                               gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE;
    if (state->depth_bias_enable) {
-      const bool force_unorm =
-         dyn->rs.depth_bias.representation ==
-         VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
       state->depth_bias_raw =
          fui(dyn->rs.depth_bias.constant_factor /
              hk_depth_bias_factor(render->depth_att.vk_format,
-                                  dyn->rs.depth_bias.exact, force_unorm));
+                                  dyn->rs.depth_bias.exact,
+                                  dyn->rs.depth_bias.representation));
       state->slope_scale_raw = fui(dyn->rs.depth_bias.slope_factor);
       state->depth_bias_clamp_raw = fui(dyn->rs.depth_bias.clamp);
    }
@@ -15287,22 +15282,6 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       mesa_loge("no grounded legacy PPP payload/finalizer for %s",
                 agx_chip_name(dev->dev.chip));
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-   }
-}
-
-/*
- * Based somewhat on the calculation in the PowerVR driver, and mostly trial &
- * error to pass CTS. This is a mess.
- */
-static float
-hk_depth_bias_factor(VkFormat format, bool exact, bool force_unorm)
-{
-   if (hk_depth_stencil_plane_format(format, 0) == VK_FORMAT_D16_UNORM) {
-      return exact ? (1 << 16) : (1 << 15);
-   } else if (force_unorm) {
-      return exact ? (1ull << 24) : (1ull << 23);
-   } else {
-      return 1.0;
    }
 }
 
@@ -17548,16 +17527,13 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    if (!g17p_native_ppp_handled && IS_DIRTY(RS_DEPTH_BIAS_FACTORS)) {
-      bool exact = dyn->rs.depth_bias.exact;
-      bool force_unorm =
-         dyn->rs.depth_bias.representation ==
-         VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
-
       const float slope_scale = dyn->rs.depth_bias.slope_factor;
       const float clamp = dyn->rs.depth_bias.clamp;
       const float depth_bias =
          dyn->rs.depth_bias.constant_factor /
-         hk_depth_bias_factor(render->depth_att.vk_format, exact, force_unorm);
+         hk_depth_bias_factor(render->depth_att.vk_format,
+                              dyn->rs.depth_bias.exact,
+                              dyn->rs.depth_bias.representation);
       uint8_t record[AGX_DEPTH_BIAS_LENGTH];
 
       static_assert(AGX_DEPTH_BIAS_LENGTH ==
@@ -18763,14 +18739,15 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (!cs)
       return NULL;
 
-   /* Annoyingly,
-    * VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT is
-    * render pass state on Imaginapple but draw state in Vulkan. In practice,
-    * Proton never changes it within a render pass, but we technically need to
-    * handle the switch regardless. Do so early since `cs` will be invalidated
-    * if we need to split the render pass to switch representation mid-frame.
+   /* Annoyingly, D16_UNORM (all representations) as well as
+    * VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT
+    * and VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT map to render-pass direct-add
+    * depth bias state (DBIAS_IS_INT) on AGX, whereas representation is draw
+    * state in Vulkan. Handle mid-pass switches early since `cs` will be
+    * invalidated if we need to split the render pass to switch representation
+    * mid-frame.
     *
-    * Note we only do this dance with depth bias is actually enabled to avoid
+    * Note we only do this dance when depth bias is actually enabled to avoid
     * senseless control stream splits with DXVK.
     */
    /* A split later in this function may need to reapply unchanged API state
@@ -18778,10 +18755,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    const bool dbias_selected = dyn->rs.depth_bias.enable;
    const bool dbias_is_int =
       dbias_selected &&
-      ((dyn->rs.depth_bias.representation ==
-        VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT) ||
-       (hk_depth_stencil_plane_format(gfx->render.depth_att.vk_format, 0) ==
-        VK_FORMAT_D16_UNORM));
+      hk_depth_bias_is_int(gfx->render.depth_att.vk_format,
+                           dyn->rs.depth_bias.representation);
 
    if (dbias_selected) {
       /* Attempt to set dbias_is_int per the draw requirement. If this fails,
