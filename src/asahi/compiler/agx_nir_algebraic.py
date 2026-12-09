@@ -173,6 +173,16 @@ lower_bf2f = [
     (('bf2f', 'a@16'), ('pack_32_2x16_split', 0, a)),
 ]
 
+# Lower scalarized bfloat16 dot-product multiply/FMA ops (emitted from
+# nir_op_bfdot* by nir_lower_alu_to_scalar) to exact FP32 arithmetic wrapped in
+# bf2f/f2bf, which then follows the target encoding's bf2f/f2bf lowering.
+lower_bf_alu = [
+    (('bfmul', 'a@16', 'b@16'),
+     ('f2bf', ('fmul', ('bf2f', a), ('bf2f', b)))),
+    (('bffma', 'a@16', 'b@16', 'c@16'),
+     ('f2bf', ('ffma', ('bf2f', a), ('bf2f', b), ('bf2f', c)))),
+]
+
 lower_selects = []
 for T, sizes, one in [('f', [16, 32], 1.0),
                       ('i', [8, 16, 32], 1),
@@ -968,6 +978,8 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
                                       lower_f2bf_rtne).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_lower_bf2f",
                                       lower_bf2f).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_lower_bf_alu",
+                                      lower_bf_alu).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_avoid_square_overflow",
                                       avoid_square_overflow).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_selects",
