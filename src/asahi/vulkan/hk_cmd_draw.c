@@ -9689,19 +9689,43 @@ static bool
 hk_fs_reads_zs_attachment(const struct hk_cmd_buffer *cmd,
                           struct hk_api_shader *fs)
 {
+   /* Only chips that expose depth/stencil local read compile the twin source
+    * for it (hk_compile_shader_impl()); elsewhere a dynamic feedback-loop
+    * twin keeps its own selection rule. */
+   if (!agx_chip_has_local_read_depth_stencil(
+          hk_cmd_buffer_device(cmd)->dev.chip))
+      return false;
+
    const struct hk_shader *main = hk_fs_variant(fs, 0);
    if (!main->info.fs.has_input_attachments)
       return false;
 
+   /* The loop needs a draw that can write the aspect it reads: a read-only
+    * depth or stencil layout keeps early tests, as the read already returns
+    * the pre-pass contents there. Only the layout decides this; a clear at
+    * the start of the pass lands before any draw reads. */
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const bool depth_written =
+      hk_render_has_active_depth(render) &&
+      hk_barrier_attachment_may_write(render->depth_att.layout,
+                                      VK_IMAGE_ASPECT_DEPTH_BIT,
+                                      VK_ATTACHMENT_LOAD_OP_LOAD,
+                                      VK_RESOLVE_MODE_NONE);
+   const bool stencil_written =
+      hk_render_has_active_stencil(render) &&
+      hk_barrier_attachment_may_write(render->stencil_att.layout,
+                                      VK_IMAGE_ASPECT_STENCIL_BIT,
+                                      VK_ATTACHMENT_LOAD_OP_LOAD,
+                                      VK_RESOLVE_MODE_NONE);
+
    const struct vk_input_attachment_location_state *ial =
       &cmd->vk.dynamic_graphics_state.ial;
    return hk_local_read_zs_aspect_read(
-             hk_render_has_active_depth(render),
+             depth_written,
              ial->depth_att != MESA_VK_ATTACHMENT_UNUSED, ial->depth_att,
              main->local_read.ia_mask) ||
           hk_local_read_zs_aspect_read(
-             hk_render_has_active_stencil(render),
+             stencil_written,
              ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED, ial->stencil_att,
              main->local_read.ia_mask);
 }

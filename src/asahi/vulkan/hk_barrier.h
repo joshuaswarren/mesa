@@ -77,7 +77,8 @@ hk_barrier_local_read_draw_needs_split(bool kept_local_read_barrier,
  * or a subpass that also reads its depth/stencil attachment as an input)
  * rather than VK_EXT_attachment_feedback_loop_layout.
  *
- * active: the pass has this aspect. mapped: the input-attachment map routes it
+ * active: the pass has this aspect and its layout lets draws write it (a
+ * read-only aspect cannot be in the loop). mapped: the input-attachment map routes it
  * to an input attachment at all; index: the input attachment index it routes
  * it to. read_mask: the input attachment indices the shader reads, when its
  * tile-memory local read was prepared (hk_nir_scan_input_attachments() admits
