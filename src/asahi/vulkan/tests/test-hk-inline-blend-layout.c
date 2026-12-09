@@ -163,6 +163,54 @@ test_extent(void)
    CHECK(!hk_g17p_inline_blend_own_layout(&none.b, &mono.b));
 }
 
+/* An inline-blend program on the API shader's layout may load a push
+ * constant through the root descriptor where the API main had it by
+ * uniform DMA: the API shader's recorded reads then do not cover it. */
+static void
+test_reads_recorded(void)
+{
+   struct agx_shader_info api, part;
+   memset(&api, 0, sizeof(api));
+   api.agx3_root_uniform_usage_valid = true;
+   api.agx3_uniform_halfs_valid = true;
+   api.agx3_uniform_halfs[0] = 0xf0; /* push constant by uniform DMA */
+   part = api;
+
+   CHECK(hk_g17p_inline_blend_reads_recorded(&api, &part));
+
+   /* A prefix of the API shader's reads. */
+   part.agx3_uniform_halfs[0] = 0x30;
+   CHECK(hk_g17p_inline_blend_reads_recorded(&api, &part));
+
+   /* Loads through the root descriptor the API main does not read. */
+   part = api;
+   part.agx3_main_uses_root_uniform = true;
+   CHECK(!hk_g17p_inline_blend_reads_recorded(&api, &part));
+   api.agx3_main_uses_root_uniform = true;
+   CHECK(hk_g17p_inline_blend_reads_recorded(&api, &part));
+   api.agx3_main_uses_root_uniform = false;
+
+   part = api;
+   part.agx3_preamble_uses_root_uniform = true;
+   CHECK(!hk_g17p_inline_blend_reads_recorded(&api, &part));
+
+   /* A uniform half outside the API shader's reads. */
+   part = api;
+   part.agx3_uniform_halfs[AGX3_CPROG_INPUT_WORDS - 1] = 1;
+   CHECK(!hk_g17p_inline_blend_reads_recorded(&api, &part));
+
+   /* Without a valid record on either side nothing can be left out. */
+   part = api;
+   part.agx3_uniform_halfs_valid = false;
+   CHECK(!hk_g17p_inline_blend_reads_recorded(&api, &part));
+   part = api;
+   part.agx3_root_uniform_usage_valid = false;
+   CHECK(!hk_g17p_inline_blend_reads_recorded(&api, &part));
+   part = api;
+   api.agx3_root_uniform_usage_valid = false;
+   CHECK(!hk_g17p_inline_blend_reads_recorded(&api, &part));
+}
+
 static void
 test_raster_samples(void)
 {
@@ -184,6 +232,7 @@ main(void)
    test_api_without_cprog();
    test_api_with_cprog();
    test_extent();
+   test_reads_recorded();
 
    if (failures) {
       fprintf(stderr, "hk_inline_blend_layout: %u of %u checks failed\n",

@@ -4298,7 +4298,8 @@ hk_g17p_graphics_uniform_ranges(
    uint8_t live_set_count = s->info.set_count;
    if ((s->info.stage == MESA_SHADER_VERTEX ||
         (s->info.stage == MESA_SHADER_FRAGMENT &&
-         !s->info.agx3_gen1_fragment_rq)) &&
+         !s->info.agx3_gen1_fragment_rq &&
+         !linked->g17p_unrecorded_reads)) &&
        s->b.info.agx3_root_uniform_usage_valid) {
       const bool hoisted = s->info.stage == MESA_SHADER_VERTEX &&
                            cmd->state.gfx.g17p_hoisted_preamble_va != 0;
@@ -4900,7 +4901,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
          if (offset < blend_hi && end > blend_lo)
             has_root_blend_overlap = true;
          const bool uses_root_ptr =
-            linked->g17p_prolog_uses_root ||
+            linked->g17p_prolog_uses_root || linked->g17p_unrecorded_reads ||
             (s->b.info.agx3_root_uniform_usage_valid
                 ? (s->b.info.agx3_main_uses_root_uniform ||
                    (s->b.info.has_preamble &&
@@ -4949,6 +4950,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
                 (s->b.info.has_preamble &&
                  s->b.info.agx3_preamble_uses_root_uniform) ||
                 linked->g17p_prolog_uses_root ||
+                linked->g17p_unrecorded_reads ||
                 hk_root_span_overlaps_bypassable(offset, end))
                has_general_root = true;
          } else if (hk_root_span_overlaps_bypassable(offset, end)) {
