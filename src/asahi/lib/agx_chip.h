@@ -1224,6 +1224,18 @@ agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
    return agx_chip_native_agx3(chip);
 }
 
+/* Whether Borealis exposes Vulkan 1.0 variableMultisampleRate. Attachmentless
+ * render passes bind the rasterization sample count per render control stream
+ * and split the control stream in hk_flush_gfx_state() whenever a subsequent
+ * draw switches rasterizationSamples. Exposed on native AGX3 (G15/G16/G17P);
+ * AGX2 and HAL300 chips (M5, G18G) stay gated off until hardware-verified on
+ * their boards. */
+static inline bool
+agx_chip_has_variable_multisample_rate(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
 /* Whether hardware ASTC HDR decode is qualified on this chip: AGX2, native
  * AGX3, and M5 (AGX3C/HAL300: G17G/G17S/G17C). Other HAL300 encodings such as
  * AGX3D (G18G) stay off until qualified on their hardware. */

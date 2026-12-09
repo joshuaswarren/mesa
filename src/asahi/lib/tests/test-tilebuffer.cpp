@@ -685,6 +685,34 @@ TEST(Tilebuffer, IndependentNativeStorageAndSampleLimits)
    EXPECT_EQ(deferred.sample_size_B, native.sample_size_B);
    EXPECT_FALSE(agx_tilebuffer_spills(&deferred));
 
+   /* Attachmentless variableMultisampleRate resets sample count mid-pass while
+    * preserving tilebuffer limits and native-imageblock mode. */
+   enum pipe_format empty[AGX_MAX_RENDER_TARGETS] = {PIPE_FORMAT_NONE};
+   auto attless = agx_build_tilebuffer_layout_with_limits(
+      empty, 0, 0, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   agx_tilebuffer_set_samples(&attless, 1);
+   EXPECT_EQ(attless.nr_samples, 1u);
+   EXPECT_EQ(attless.sample_size_B, 0u);
+   EXPECT_EQ(attless.tile_size, 32u * 32u);
+   for (unsigned next_samples : {4u, 2u, 1u, 4u}) {
+      agx_tilebuffer_reset_samples(&attless, next_samples);
+      EXPECT_EQ(attless.nr_samples, next_samples);
+      EXPECT_EQ(attless.sample_size_B, next_samples > 1 ? 8u : 0u);
+      EXPECT_EQ(attless.max_bytes_per_tile, 32768u);
+      EXPECT_EQ(attless.max_samples_per_tile, 2048u);
+      EXPECT_LE(attless.nr_samples * attless.tile_size, 2048u);
+   }
+   auto native_attless = agx_build_tilebuffer_layout_for_imageblock(
+      empty, 0, 0, false, AGX_G17P_MAX_BYTES_PER_SAMPLE, 32768, 2048);
+   agx_tilebuffer_set_samples(&native_attless, 1);
+   for (unsigned next_samples : {4u, 2u, 1u}) {
+      agx_tilebuffer_reset_samples(&native_attless, next_samples);
+      EXPECT_TRUE(native_attless.native_imageblock);
+      EXPECT_EQ(native_attless.nr_samples, next_samples);
+      EXPECT_EQ(native_attless.sample_size_B, next_samples > 1 ? 8u : 0u);
+      EXPECT_LE(native_attless.nr_samples * native_attless.tile_size, 2048u);
+   }
+
    /* True over-capacity layouts still spill. */
    enum pipe_format wide[AGX_MAX_RENDER_TARGETS] = {
       PIPE_FORMAT_R32G32B32A32_UINT,

@@ -16855,6 +16855,23 @@ hk_agx2_publish_vertex_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
+static inline bool
+hk_render_has_attachments(const struct hk_rendering_state *render)
+{
+   return render->active_color_mask != 0 || render->active_depth ||
+          render->active_stencil;
+}
+
+static inline bool
+hk_render_needs_attachmentless_samples_update(
+   const struct hk_graphics_state *gfx,
+   const struct vk_dynamic_graphics_state *dyn)
+{
+   return !hk_render_has_attachments(&gfx->render) &&
+          dyn->ms.rasterization_samples != 0 &&
+          gfx->render.tilebuffer.nr_samples != dyn->ms.rasterization_samples;
+}
+
 static bool
 hk_g17p_fill_mesh_state(const struct hk_shader *hw_vs, uint64_t object_program,
                         uint64_t mesh_program,
@@ -17189,32 +17206,12 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
 
-   /* With attachmentless rendering, we don't know the sample count until draw
-    * time, so we do a late tilebuffer fix up. But with rasterizer discard,
-    * rasterization_samples might be 0.
-    *
-    * Note that we ignore dyn->ms.rasterization_samples when we do have a sample
-    * count from an attachment. In Vulkan, these have to match anyway, but DX12
-    * drivers are robust against this scenarios and vkd3d-proton will go out of
-    * spec here. No reason we can't be robust here too.
+   /* Attachmentless sample count initialization and variableMultisampleRate
+    * mid-pass transitions are handled early in hk_flush_gfx_state(), before
+    * shaders are flushed or dynamic state is emitted.
     */
-   if (dyn->ms.rasterization_samples && !gfx->render.tilebuffer.nr_samples) {
-      agx_tilebuffer_set_samples(&gfx->render.tilebuffer,
-                                 dyn->ms.rasterization_samples);
-
-      /* The provisional attachmentless layout was admitted at begin time;
-       * enforce the hardware contract again once the sample count is known.
-       */
-      if (agx_chip_native_agx3(dev->dev.chip) &&
-          !(gfx->render.g17p_rt0_layout_supported =
-               hk_agx3_g17p_rt0_tile_layout_supported(
-                  &gfx->render.tilebuffer))) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return;
-      }
-
-      cs->tib = gfx->render.tilebuffer;
-   }
+   assert(cmd->in_meta ||
+          !hk_render_needs_attachmentless_samples_update(gfx, dyn));
 
    if (IS_DIRTY(MS_SAMPLE_LOCATIONS) || IS_DIRTY(MS_SAMPLE_LOCATIONS_ENABLE) ||
        IS_DIRTY(MS_RASTERIZATION_SAMPLES)) {
@@ -18051,7 +18048,7 @@ hk_agx2_flush_root(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           AGX_CS_GENERATION_AGX2 ||
        gfx->dirty || gfx->shaders_dirty || gfx->linked_dirty ||
        vk_dynamic_graphics_state_any_dirty(dyn) || dev->frame_anatomy ||
-       (dyn->ms.rasterization_samples && !gfx->render.tilebuffer.nr_samples))
+       hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
 
    if (!gfx->shaders[MESA_SHADER_VERTEX] || gfx->shaders[MESA_SHADER_MESH] ||
@@ -18135,8 +18132,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
               gfx->fast_link_vs.valid && gfx->fast_link_fs.valid &&
               gfx->fast_link_vs.key.prolog.hw &&
               !gfx->fast_link_vs.key.prolog.adjacency &&
-              !(dyn->ms.rasterization_samples &&
-                !gfx->render.tilebuffer.nr_samples) &&
+              !hk_render_needs_attachmentless_samples_update(gfx, dyn) &&
               gfx->linked[MESA_SHADER_VERTEX] &&
               !gfx->linked[MESA_SHADER_VERTEX]->sw_indexing &&
               gfx->linked[MESA_SHADER_FRAGMENT])) {
@@ -18713,9 +18709,39 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       }
    }
 
-   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
+
+   /* Attachmentless rendering defers its sample count until draw time, and
+    * with variableMultisampleRate draws in the same attachmentless pass may
+    * switch rasterizationSamples. Hardware binds the sample count per render
+    * control stream, so end the current stream before updating the tilebuffer
+    * layout whenever the sample count changes mid-pass. */
+   if (!cmd->in_meta &&
+       hk_render_needs_attachmentless_samples_update(gfx, dyn)) {
+      if (gfx->render.tilebuffer.nr_samples != 0) {
+         perf_debug(cmd, "Splitting control stream for variable multisample rate");
+         hk_end_graphics_for_draw(cmd, batch);
+         agx_tilebuffer_reset_samples(&gfx->render.tilebuffer,
+                                      dyn->ms.rasterization_samples);
+      } else {
+         agx_tilebuffer_set_samples(&gfx->render.tilebuffer,
+                                    dyn->ms.rasterization_samples);
+      }
+
+      if (agx_chip_native_agx3(dev->dev.chip) &&
+          !(gfx->render.g17p_rt0_layout_supported =
+               hk_agx3_g17p_rt0_tile_layout_supported(
+                  &gfx->render.tilebuffer))) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return NULL;
+      }
+
+      if (cmd->current_cs.gfx)
+         cmd->current_cs.gfx->tib = gfx->render.tilebuffer;
+   }
+
+   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
 
    if (cs)
       cs->m5_shader_writes_memory |=
@@ -22889,7 +22915,7 @@ hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
        hk_prims_generated_active(cmd) || dyn->rs.depth_bias.enable ||
-       (dyn->ms.rasterization_samples && !gfx->render.tilebuffer.nr_samples))
+       hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
 
    /* hk_draw_impl()'s index validation, and the general path's refusals. */
@@ -23760,7 +23786,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
        hk_prims_generated_active(cmd) ||
-       (dyn->ms.rasterization_samples && !gfx->render.tilebuffer.nr_samples))
+       hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
 
    bool can_compact_empty = false;
@@ -24925,7 +24951,7 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
        hk_prims_generated_active(cmd) || gfx->xfb_enabled ||
        gfx->render.view_mask ||
-       (dyn->ms.rasterization_samples && !gfx->render.tilebuffer.nr_samples))
+       hk_render_needs_attachmentless_samples_update(gfx, dyn))
       return false;
 
    /* Draws with depthBiasEnable can split the graphics control stream on a
