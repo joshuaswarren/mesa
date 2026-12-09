@@ -551,9 +551,14 @@ test_arrays(void)
                                    longer == &other);
    T("different entries refuse",
      !hk_render_pack_array_prefix(&one, &other, &longer));
-   T("HAL300 uses inline scissor/depth-bias pointers",
-     hk_render_pack_inline_scissor_dbias(chip) ==
-        (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_HAL300));
+   T("G17S packs differing scissor/depth-bias arrays",
+     hk_render_pack_inline_scissor_dbias(AGX_CHIP_G17S));
+   T("G15S keeps the scissor/depth-bias prefix check",
+     !hk_render_pack_inline_scissor_dbias(AGX_CHIP_G15S));
+   T("G16G keeps the scissor/depth-bias prefix check",
+     !hk_render_pack_inline_scissor_dbias(AGX_CHIP_G16G));
+   T("G17P keeps the scissor/depth-bias prefix check",
+     !hk_render_pack_inline_scissor_dbias(AGX_CHIP_G17P));
    util_dynarray_fini(&one);
    util_dynarray_fini(&two);
    util_dynarray_fini(&other);
