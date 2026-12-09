@@ -915,6 +915,12 @@ struct hk_linked_shader {
     * the descriptor root even when the application fragment shader does not. */
    bool g17p_prolog_uses_root;
 
+   /* The fragment program is an inline-blend program on the API shader's
+    * layout that reads uniforms the API shader's compile does not record as
+    * read (hk_g17p_inline_blend_reads_recorded()), so the API shader's
+    * root-uniform usage does not describe it. */
+   bool g17p_unrecorded_reads;
+
    /* Linked fragment executable reads color input attachments directly from
     * on-chip tile memory instead of texture descriptors. */
    bool uses_local_read_tile;
