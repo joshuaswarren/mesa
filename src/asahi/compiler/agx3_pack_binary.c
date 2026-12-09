@@ -14409,6 +14409,15 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          if (enc == AGX_ISA_ENCODING_AGX3C && I->scs_rt_completion)
             e->preferred_slot = 8;
          e->latches_srcs = agx_is_texture_publication(I);
+         /* An image write must not overtake a texture-unit read issued
+          * before it. A multisampled imageLoad of sample 2 followed at once
+          * by an imageStore to sample 2 (the store's data being an earlier
+          * load) intermittently returned the stored value on G15S. */
+         e->texture_read = e->is_async &&
+                           (I->op == AGX_OPCODE_IMAGE_LOAD ||
+                            I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                            I->op == AGX_OPCODE_TEXTURE_SAMPLE);
+         e->after_texture_reads = I->op == AGX_OPCODE_IMAGE_WRITE;
          /* Release ordering includes reads whose results are used after the
           * fence. Register dependencies alone do not order those reads.
           * On M5, loads still in flight when an invocation stops at a

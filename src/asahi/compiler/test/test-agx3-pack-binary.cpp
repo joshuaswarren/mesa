@@ -7890,8 +7890,13 @@ TEST_F(AGX3PackBinary, M5GradSampleReusesXYAndGradWithBankLifetime)
          /* Image write at bank 0 must retire both grad0 and grad1 slots. */
          const uint16_t grad_slots =
             (1u << (samples[0].slot - 1)) | (1u << (samples[2].slot - 1));
+         /* The intervening sample's result is never consumed, but it is a
+          * texture read still in flight, so the image write retires its slot
+          * too (#2222). */
+         const uint16_t write_slots =
+            grad_slots | (1u << (samples[1].slot - 1));
          uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
-         ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, grad_slots, wait, &len));
+         ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 0, write_slots, wait, &len));
          ASSERT_LE(samples[2].end + len, code.size());
          EXPECT_EQ(memcmp(code.data() + samples[2].end, wait, len), 0);
       } else if (mode == 1 || mode == 2) {
