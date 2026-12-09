@@ -676,6 +676,36 @@ test_local_read(void)
          0);
 }
 
+/* Which draws read their own depth/stencil attachment through the
+ * input-attachment map (hk_select_fbl_fs() then draws the zs_self_dep twin). */
+static void
+test_local_read_zs_loop(void)
+{
+   /* The emulate_msrtss read pass: colours 0..2 and depth/stencil at index 3,
+    * read by a shader whose local read was prepared for indices 0..3. */
+   check("zs loop: mapped depth index the shader reads",
+         hk_local_read_zs_aspect_read(true, true, 3, 0xf), 1);
+   /* Its _no_ds_read variant maps depth to 3 but reads only colours. */
+   check("zs loop: mapped depth index the shader does not read",
+         hk_local_read_zs_aspect_read(true, true, 3, 0x7), 0);
+   check("zs loop: highest index of the mask",
+         hk_local_read_zs_aspect_read(true, true, 7, 0x80), 1);
+   /* A prepared shader reads no input attachment without an index, so the
+    * default depth/stencil mapping (an index beyond the mask) is not read. */
+   check("zs loop: unindexed mapping, prepared shader",
+         hk_local_read_zs_aspect_read(true, true, 0xfe, 0xff), 0);
+   /* Without a prepared mask the shader may read any input attachment. */
+   check("zs loop: unindexed mapping, unknown reads",
+         hk_local_read_zs_aspect_read(true, true, 0xfe, 0), 1);
+   check("zs loop: indexed mapping, unknown reads",
+         hk_local_read_zs_aspect_read(true, true, 3, 0), 1);
+   /* A render pass maps depth/stencil only when the subpass also reads it. */
+   check("zs loop: aspect not mapped",
+         hk_local_read_zs_aspect_read(true, false, 3, 0), 0);
+   check("zs loop: aspect not in the pass",
+         hk_local_read_zs_aspect_read(false, true, 3, 0xf), 0);
+}
+
 
 static void
 test_pure_compute_ssbo(void)
@@ -1183,6 +1213,7 @@ main(int argc, char **argv)
    test_read_only_attachments();
    test_resources_and_fallbacks();
    test_local_read();
+   test_local_read_zs_loop();
    test_pure_compute_ssbo();
    test_compute_stream_ssbo();
    check_reason_name_oob();

@@ -17430,11 +17430,16 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    }
 
    /* A fragment shader whose depth/stencil feedback loop is only known at
-    * draw time keeps this NIR to compile its zs_self_dep twin from. */
+    * draw time keeps this NIR to compile its zs_self_dep twin from. Where the
+    * input-attachment map can reach the depth/stencil attachments, so is every
+    * shader that reads input attachments (hk_select_fbl_fs()). */
    void *fbl_nir = NULL;
    size_t fbl_nir_size = 0;
-   if (info->stage == MESA_SHADER_FRAGMENT && !mesh_fs &&
-       key_tmp.fs.dynamic_zs_self_dep && !key_tmp.fs.zs_self_dep) {
+   const bool zs_loop_at_draw =
+      key_tmp.fs.dynamic_zs_self_dep ||
+      (has_ia && agx_chip_has_local_read_depth_stencil(dev->dev.chip));
+   if (info->stage == MESA_SHADER_FRAGMENT && !mesh_fs && zs_loop_at_draw &&
+       !key_tmp.fs.zs_self_dep) {
       if (!hk_serialize_nested_nir(nir, &fbl_nir, &fbl_nir_size)) {
          free(border_nir);
          free(sparse_bda_nir);
