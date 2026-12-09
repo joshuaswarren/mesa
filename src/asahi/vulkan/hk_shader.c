@@ -14393,6 +14393,11 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * every driver-synthesized root load while trimming unused push-constant,
     * dynamic-buffer and trailing tail bytes. Round up for native
     * uniform/global load granularity. Every other stage keeps the whole table. */
+   /* Lower 64-bit shared atomics before root_descriptor_size is measured so
+    * shaders on the 32 KiB overflow path record their root table read. */
+   NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+            hk_root_descriptor_offset(shared_atomic64_locks));
+
    const bool gfx_trimmed_root =
       agx_chip_native_or_m5(dev->dev.chip) ||
       agx_chip_command_stream_generation(dev->dev.chip) ==
@@ -17866,6 +17871,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       /* Per-primitive outputs can raise the exported vertex count. */
       shader->info.mesh.max_vertices = nir->info.mesh.max_vertices_out;
       shader->info.mesh.spill_B = varyings.spill_B;
+      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+               hk_root_descriptor_offset(shared_atomic64_locks));
       if (agx_chip_g17_m5(dev->dev.chip))
          agx_preprocess_nir_m5_chip(nir, dev->dev.chip);
       else
@@ -17944,6 +17951,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       const unsigned stride_B = LIBAGX_TASK_ENTRY_PAYLOAD_B +
                                 ALIGN_POT(nir->info.task_payload_size, 16);
       hk_g17p_lower_task_kernel(nir);
+      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+               hk_root_descriptor_offset(shared_atomic64_locks));
       agx_preprocess_nir_native(nir, dev->dev.chip);
       result = hk_compile_nir(dev, pAllocator, nir, info->flags,
                              info->robustness, NULL, features, &obj->variants[0],
@@ -17977,6 +17986,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       const uint32_t payload_size_B =
          (grid_record ? AGX_M5_TASK_RECORD_PAYLOAD_BYTES : 0u) +
          nir->info.task_payload_size;
+      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+               hk_root_descriptor_offset(shared_atomic64_locks));
       if (agx_chip_g17_m5(dev->dev.chip))
          agx_preprocess_nir_m5_chip(nir, dev->dev.chip);
       else

@@ -20572,6 +20572,8 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
     */
    const bool defer_compute_shared = nir->info.stage == MESA_SHADER_COMPUTE;
    if (!defer_compute_shared) {
+      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64);
+
       if (g17p || native_fragment_depth) {
          nir_lower_mem_access_bit_sizes_options shared_split = {
             .modes = nir_var_mem_shared,
@@ -23583,6 +23585,11 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
    bool uses_scs;
    if (!agx_validate_scs_nir(nir, key, &uses_scs))
       return false;
+
+   /* Lower 64-bit shared atomics before scanning source 64-bit arithmetic and
+    * before nir_lower_mem_access_bit_sizes() splits 64-bit shared accesses. */
+   if (!pre_preamble_optimized)
+      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64);
 
    /* Record API/source arithmetic before backend lowering introduces its own
     * 64-bit address and invocation-ID calculations. */

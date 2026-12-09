@@ -161,6 +161,9 @@ bool agx_nir_drop_operand_flushes(struct nir_shader *s);
 bool agx_nir_lower_word_bounds(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
 bool agx_nir_lower_atomics(struct nir_shader *s, bool native_fadd);
+bool agx_nir_lower_shared_atomic64(struct nir_shader *s);
+bool agx_nir_lower_shared_atomic64_ex(struct nir_shader *s,
+                                      uint32_t overflow_root_offset);
 bool agx_nir_opt_canonical_minmax(struct nir_shader *s);
 bool agx_nir_opt_fminmax_neg(struct nir_shader *s);
 bool agx_nir_opt_fmulz_abs_min(struct nir_shader *s);

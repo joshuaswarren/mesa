@@ -94,6 +94,8 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
       ? dev->physical_sparse_map->va->addr : 0;
    root->physical_sparse_base = dev->dev.main_heap_base;
    root->physical_sparse_size = dev->dev.main_heap_size;
+   root->shared_atomic64_locks =
+      dev->shared_atomic64_locks ? dev->shared_atomic64_locks->va->addr : 0;
 
    /* Dynamic buffers past the highest one ever bound are read by no bound
     * layout. Never read the uninitialized hole in an earlier upload. */

@@ -374,6 +374,10 @@ struct hk_root_descriptor_table {
    /* G17P and M5 mesh draws whose shader spills its outputs
     * (hk_mesh_info::spill_B): the command buffer's slot pool. */
    struct agx_mesh_spill_root mesh_spill;
+
+   /* Device-private overflow spinlock table for 64-bit shared atomics when
+    * user shared memory leaves < 4 B below the 32 KiB threadgroup limit. */
+   uint64_t shared_atomic64_locks;
 };
 
 /* The graphics arm is the larger of the two, so everything after the union --
