@@ -186,6 +186,25 @@ main(void)
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17D));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G18G));
 
+   /* Vulkan 1.0 variableMultisampleRate splits attachmentless render control
+    * streams when rasterizationSamples changes mid-pass. Exposed on native
+    * AGX3 (G15/G16/G17P); AGX2 and HAL300 chips (M5, G18G) stay off until
+    * hardware-verified on their boards. */
+   static const enum agx_chip native_vmr_chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+      AGX_CHIP_G16G, AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(native_vmr_chips); ++i)
+      assert(agx_chip_has_variable_multisample_rate(native_vmr_chips[i]));
+   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G13G));
+   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G14X));
+   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G15P));
+   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17G));
+   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17S));
+   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17C));
+   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17D));
+   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G18G));
+
    /* Hardware ASTC HDR decode stays on across AGX2, native AGX3, and
     * AGX3C/HAL300 (M5), and fails closed on AGX3D (G18G). */
    assert(agx_chip_has_astc_hdr(AGX_CHIP_G13G));
@@ -283,6 +302,23 @@ main(void)
       hkdev.may_alias_memory = true;
       assert(hk_cdm_alias_scope(&hkdev));
    }
+
+   /* dynamicRenderingLocalReadDepthStencilAttachments is qualified on native
+    * AGX3 (G15/G16/G17P) and stays off on AGX2 and HAL300 chips until
+    * qualified on their hardware. */
+   static const enum agx_chip lr_ds_on[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_on); ++i)
+      assert(agx_chip_has_local_read_depth_stencil(lr_ds_on[i]));
+
+   static const enum agx_chip lr_ds_off[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P, AGX_CHIP_G17G,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_off); ++i)
+      assert(!agx_chip_has_local_read_depth_stencil(lr_ds_off[i]));
 
    puts("native feature defaults: ok");
    return 0;
