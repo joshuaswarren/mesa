@@ -195,7 +195,7 @@ if with_tests and not with_platform_windows
       include_directories : [
         inc_src, inc_include, inc_gallium, inc_gallium_aux,
       ],
-      link_with : [libnouveau, libnouveauwinsys],
+      link_with : [libnouveau, libnouveau_codegen, libnouveauwinsys, libgallium, libgalliumvl],
       dependencies : [
         dep_libdrm,
         idep_libnouveauwinsys,

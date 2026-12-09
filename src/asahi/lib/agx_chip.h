@@ -1197,6 +1197,20 @@ agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
    return agx_chip_native_or_m5(chip);
 }
 
+/* Whether Borealis exposes VK_EXT_border_color_swizzle's
+ * borderColorSwizzleFromImage. Descriptor generation 9 (native AGX3:
+ * G15/G16/G17P) ignores VkSamplerBorderColorComponentMappingCreateInfoEXT and
+ * derives border-color swizzling directly from the VkImageView (hardware
+ * texture descriptor swizzle for built-in borders, hk_border_swizzle_word()
+ * at descriptor-write time for combined image samplers and in NIR for
+ * separate sampled images). AGX2 and HAL300 chips (M5, G18G) still swizzle
+ * custom borders at sampler creation and keep this false. */
+static inline bool
+agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
 /* Whether hardware ASTC HDR decode is qualified on this chip: AGX2, native
  * AGX3, and M5 (AGX3C/HAL300: G17G/G17S/G17C). Other HAL300 encodings such as
  * AGX3D (G18G) stay off until qualified on their hardware. */
@@ -1592,6 +1606,22 @@ static inline bool
 agx_chip_local_read_tilebuffer(enum agx_chip chip)
 {
    return agx_isa_is_agx3(agx_chip_isa_encoding(chip));
+}
+
+/*
+ * Whether Borealis exposes dynamicRenderingLocalReadDepthStencilAttachments.
+ * Depth/stencil input-attachment reads always fall back to the DRAM texture
+ * path (hk_fill_fast_link_key_fs() rejects depth/stencil indices and
+ * hk_local_read_descriptors_match() requires a color attachment view), and
+ * hk_barrier_classify_ex() splits the pass on any depth/stencil BY_REGION
+ * barrier so DRAM holds the rendered values before the consumer draw.
+ * Qualified on native AGX3 (G15/G16/G17P); AGX2 and HAL300 chips (M5, G18G)
+ * stay off until qualified on their hardware.
+ */
+static inline bool
+agx_chip_has_local_read_depth_stencil(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
 }
 
 /*

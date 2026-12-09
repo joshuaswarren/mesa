@@ -150,6 +150,25 @@ main(void)
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G15P));
    assert(!agx_chip_has_separate_ds_attachment_access(AGX_CHIP_G18G));
 
+   /* Descriptor generation 9 (native AGX3: G15/G16/G17P) derives border color
+    * swizzling from the VkImageView without requiring a sampler component
+    * mapping; AGX2 and HAL300 chips (M5, G18G) stay false. */
+   static const enum agx_chip native_border_swizzle_chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+      AGX_CHIP_G16G, AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(native_border_swizzle_chips); ++i)
+      assert(agx_chip_has_border_color_swizzle_from_image(
+         native_border_swizzle_chips[i]));
+   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G13G));
+   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G14X));
+   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G15P));
+   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17G));
+   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17S));
+   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17C));
+   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17D));
+   assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G18G));
+
    /* Hardware ASTC HDR decode stays on across AGX2, native AGX3, and
     * AGX3C/HAL300 (M5), and fails closed on AGX3D (G18G). */
    assert(agx_chip_has_astc_hdr(AGX_CHIP_G13G));
@@ -332,6 +351,23 @@ main(void)
       assert(cmd_dyn.cb.attachments[0].color_blend_op == VK_BLEND_OP_ADD);
       assert(cmd_dyn.cb.attachments[0].alpha_blend_op == VK_BLEND_OP_ADD);
    }
+
+   /* dynamicRenderingLocalReadDepthStencilAttachments is qualified on native
+    * AGX3 (G15/G16/G17P) and stays off on AGX2 and HAL300 chips until
+    * qualified on their hardware. */
+   static const enum agx_chip lr_ds_on[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_on); ++i)
+      assert(agx_chip_has_local_read_depth_stencil(lr_ds_on[i]));
+
+   static const enum agx_chip lr_ds_off[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P, AGX_CHIP_G17G,
+      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(lr_ds_off); ++i)
+      assert(!agx_chip_has_local_read_depth_stencil(lr_ds_off[i]));
 
    puts("native feature defaults: ok");
    return 0;

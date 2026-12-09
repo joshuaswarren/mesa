@@ -94,7 +94,8 @@ nvc0_decoder_ppp(struct nouveau_vp3_decoder *dec, union pipe_desc desc, struct n
    struct nouveau_pushbuf *push = dec->pushbuf[2];
    unsigned ppp_caps = 0x10;
 
-   PUSH_SPACE_EX(push, 32, 4, 0);
+   if (!PUSH_SPACE_EX(push, 32, 4, 0))
+      return;
 
    switch (codec) {
    case PIPE_VIDEO_FORMAT_MPEG12: {

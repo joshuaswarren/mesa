@@ -3839,10 +3839,12 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  * (g17_uapi.rs partial_depth_flags), which would otherwise store tile depth
  * that was never loaded. Not eligible: CLEAR load ops (the clear itself
  * changes the attachment), resolves, suspended/resumed passes and passes
- * recorded in secondaries. Depth/stencil input-attachment reads inside the
- * pass cannot see the dropped tile contents, but G17P does not expose
- * dynamicRenderingLocalReadDepthStencilAttachments, and a separate subpass
- * reads the (unchanged) image from memory. */
+ * recorded in secondaries. Depth/stencil input-attachment reads always read
+ * from memory rather than on-chip tile storage (hk_barrier_classify_ex()
+ * splits on depth/stencil barriers and hk_local_read_descriptors_match()
+ * admits only color views), so an untouched elidable attachment leaves memory
+ * unchanged for both dynamicRenderingLocalReadDepthStencilAttachments and
+ * separate subpasses. */
 
 static bool
 hk_g17p_zls_attachment_elidable(const VkRenderingAttachmentInfo *att)
