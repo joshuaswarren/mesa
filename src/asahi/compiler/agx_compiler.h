@@ -1553,6 +1553,7 @@ bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
 bool agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
 
+unsigned agx_spill_min_registers(const agx_context *ctx);
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);
 void agx_repair_ssa(agx_context *ctx);

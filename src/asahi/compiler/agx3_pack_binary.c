@@ -6217,13 +6217,14 @@ agx3_translate_scs(enum agx_isa_encoding enc, const agx_instr *I, bool is_store,
  * indexed form, the low half of a plain 32-bit register as its 16-bit index.
  * Post-RA cache hints are not operands of the form. */
 static bool
-agx3_translate_scs_touch(enum agx_isa_encoding enc, const agx_instr *I,
-                         struct agx3_scs_touch_desc *d)
+agx3_pack_scs_touch(enum agx_isa_encoding enc, const agx_instr *I,
+                    uint8_t bytes[AGX3_SCS_MAX_LENGTH], uint8_t *length)
 {
    const bool indexed = I->op == AGX_OPCODE_SCS_TOUCH_REGISTER_INDEXED_AGX3;
    const int64_t byte_offset = (int64_t)I->imm;
-   memset(d, 0, sizeof(*d));
-   if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_dests != 0 ||
+   if ((enc != AGX_ISA_ENCODING_AGX3B &&
+        !(enc == AGX_ISA_ENCODING_AGX3C && indexed)) ||
+       I->nr_dests != 0 ||
        I->nr_srcs != (indexed ? 2u : 1u) || byte_offset < INT16_MIN ||
        byte_offset > INT16_MAX || I->mask > 15 ||
        (!indexed && I->scs_address_selector))
@@ -6232,10 +6233,10 @@ agx3_translate_scs_touch(enum agx_isa_encoding enc, const agx_instr *I,
    agx_index base = I->src[0];
    base.kill = base.cache = base.discard = false;
    if (!agx3_src_is_register(base) || base.size != AGX_SIZE_32 ||
-       !agx3_scs_plain_index(base))
+       !agx3_scs_plain_index(base) || (base.value & 1))
       return false;
 
-   *d = (struct agx3_scs_touch_desc){
+   struct agx3_scs_touch_desc d = {
       .base_register = base.value,
       .has_index = indexed,
       .byte_offset = (int16_t)byte_offset,
@@ -6248,12 +6249,22 @@ agx3_translate_scs_touch(enum agx_isa_encoding enc, const agx_instr *I,
       if (!agx3_src_is_register(index) || index.size != AGX_SIZE_32 ||
           !agx3_scs_plain_index(index) || (index.value & 1))
          return false;
-      d->index = index.value;
-      d->address_selector = I->scs_address_selector;
+      if (enc == AGX_ISA_ENCODING_AGX3C) {
+         const struct agx3_scs_epilogue_desc epilogue = {
+            .base_register = base.value,
+            .index = index.value,
+            .byte_offset = (int16_t)byte_offset,
+            .component_mask = I->mask,
+            .address_selector = I->scs_address_selector,
+         };
+         return agx3_scs_encode_epilogue(enc, &epilogue, bytes, length);
+      }
+      d.index = index.value;
+      d.address_selector = I->scs_address_selector;
    }
 
    /* agx3_scs_encode_touch bounds the registers, mask and selector. */
-   return true;
+   return agx3_scs_encode_touch(enc, &d, bytes, length);
 }
 
 /* Translate a device_load/device_store into the normalized memory descriptor.
@@ -18419,7 +18430,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * no scoreboard slot and nothing can wait on it afterwards. */
             const uint16_t retire = wait | outstanding_here;
             uint8_t fence[AGX3_RT_CORE_MAX_LENGTH], fence_len;
-            if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_dests || I->nr_srcs ||
+            if ((enc != AGX_ISA_ENCODING_AGX3B &&
+                 enc != AGX_ISA_ENCODING_AGX3C) ||
+                I->nr_dests || I->nr_srcs ||
                 slot ||
                 (retire && !agx3_retire_slots_noop(emission, enc, retire)) ||
                 !agx3_rt_traversal_barrier(
@@ -18440,10 +18453,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              I->op == AGX_OPCODE_SCS_TOUCH_REGISTER_BASE_AGX3) {
             /* No destination and no slot. The form's wait fields are not
              * established, so its address registers are completed first. */
-            struct agx3_scs_touch_desc d;
             uint8_t bytes[AGX3_SCS_MAX_LENGTH], len = 0;
-            if (slot || !agx3_translate_scs_touch(enc, I, &d) ||
-                !agx3_scs_encode_touch(enc, &d, bytes, &len) ||
+            if (slot || !agx3_pack_scs_touch(enc, I, bytes, &len) ||
                 (wait && !agx3_retire_slots_noop(emission, enc, wait)) ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);

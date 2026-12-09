@@ -1574,8 +1574,9 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
 
       if ((new_weight + comps) <= m) {
          new_weight += comps;
-      } else if (keep_in_registers(ctx, v) &&
-                 candidates[i].dist < DIST_INFINITY) {
+      } else if (candidates[i].dist == 0 ||
+                 (keep_in_registers(ctx, v) &&
+                  candidates[i].dist < DIST_INFINITY)) {
          new_weight += comps;
       } else {
          /* Insert a spill if we haven't spilled before and there is
@@ -2350,7 +2351,7 @@ min_algorithm(struct spill_ctx *ctx)
          dest_size -= MIN2(dest_size, node_size(ctx, I->src[0].value));
 
       /* Limit W to make space for the destinations. */
-      limit(ctx, I, ctx->k - dest_size);
+      limit(ctx, I, ctx->k > dest_size ? ctx->k - dest_size : 0);
 
       /* W now holds what is in registers at I. Repeated reloads that read
        * another repeated reload of I are emitted in topological order so each
@@ -4079,18 +4080,90 @@ hoist_anticipated_spills(agx_context *ctx, void *memctx,
    ralloc_free(tmpctx);
 }
 
+static unsigned
+instr_min_spill_k(const agx_context *ctx, const agx_instr *I,
+                  const uint8_t *widths)
+{
+   if (I->op == AGX_OPCODE_PHI)
+      return 0;
+
+   unsigned src_size = 0;
+   agx_foreach_ssa_src(I, s) {
+      if (I->src[s].memory)
+         continue;
+      unsigned v = I->src[s].value;
+      bool dup = false;
+      for (unsigned prev = 0; prev < s; ++prev) {
+         if (I->src[prev].type == AGX_INDEX_NORMAL && !I->src[prev].memory &&
+             I->src[prev].value == v) {
+            dup = true;
+            break;
+         }
+      }
+      if (!dup)
+         src_size += widths[v];
+   }
+
+   unsigned dest_size = 0;
+   agx_foreach_ssa_dest(I, d) {
+      if (!I->dest[d].memory)
+         dest_size += widths[I->dest[d].value];
+   }
+   if (ctx->key && agx_trial_coalesces_split(ctx, I) &&
+       I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory)
+      dest_size -= MIN2(dest_size, widths[I->src[0].value]);
+
+   return src_size + dest_size;
+}
+
+unsigned
+agx_spill_min_registers(const agx_context *ctx)
+{
+   uint8_t stack_widths[1024];
+   uint8_t *widths =
+      ctx->alloc <= 1024 ? stack_widths : calloc(ctx->alloc, sizeof(uint8_t));
+   if (ctx->alloc <= 1024)
+      memset(widths, 0, ctx->alloc * sizeof(uint8_t));
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d) {
+         unsigned v = I->dest[d].value;
+         assert(v < ctx->alloc);
+         widths[v] = util_next_power_of_two(agx_index_size_16(I->dest[d]));
+      }
+   }
+
+   unsigned max_k = 0;
+   agx_foreach_instr_global(ctx, I) {
+      max_k = MAX2(max_k, instr_min_spill_k(ctx, I, widths));
+   }
+
+   if (widths != stack_widths)
+      free(widths);
+
+   return max_k + MAX2(agx_reserved_registers(ctx), 8);
+}
+
 void
 agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 {
+   /* Spilling needs extra registers for memory-memory swaps, plus enough
+    * register budget to hold every instruction's simultaneous late-kill
+    * sources and destinations without evicting an operand of the current
+    * instruction. Rematerializing inserts no swaps, but must still leave room
+    * for the registers RA reserves at the bottom of the file, which is four
+    * for an AGX3 divergent shuffle.
+    */
+   const unsigned reserved = remat_only ? MAX2(agx_reserved_registers(ctx), 2)
+                                        : MAX2(agx_reserved_registers(ctx), 8);
+   if (!remat_only && k < agx_spill_min_registers(ctx)) {
+      ctx->ra_failed = true;
+      return;
+   }
+   k = k > reserved ? k - reserved : 0;
+
    ctx->uniforms_written = agx_has_uniform_store(ctx);
    void *memctx = ralloc_context(NULL);
-
-   /* Spilling needs extra registers for memory-memory swaps. Rematerializing
-    * inserts none, but must still leave room for the registers RA reserves at
-    * the bottom of the file, which is four for an AGX3 divergent shuffle.
-    */
-   k -= remat_only ? MAX2(agx_reserved_registers(ctx), 2)
-                   : MAX2(agx_reserved_registers(ctx), 8);
 
    uint8_t *channels = rzalloc_array(memctx, uint8_t, ctx->alloc);
    dist_t *next_uses = rzalloc_array(memctx, dist_t, ctx->alloc);
