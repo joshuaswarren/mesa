@@ -15197,6 +15197,14 @@ pre_preamble:
    if (g18_ftz)
       NIR_PASS(_, nir, agx_nir_lower_g18_ftz);
 
+   /* AGX fp16 arithmetic rounds to nearest even on every generation, so shaders
+    * declaring RoundingModeRTZ(16) lower fp16 arithmetic and conversions in
+    * software after the last float-changing optimization. */
+   if (nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 16))
+      NIR_PASS(_, nir, agx_nir_lower_fp16_rtz);
+   /* Passes below must not introduce new 16-bit float arithmetic or
+    * conversions that rely on RoundingModeRTZ(16). */
+
    /* The AGX3 byte-address backend cannot encode 64-bit shifted adds.
     * Lower remaining 64x64 multiplies before fusion turns x * 3 into one; the
     * normal late multiply pass cannot recognize fused backend opcodes. Keep

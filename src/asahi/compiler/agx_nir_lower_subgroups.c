@@ -29,6 +29,9 @@ struct agx_subgroup_lower_options {
    /* Quad ops stay native, so a lane-function shuffle may become one
     * (lower_lane_function_shuffle). G18G lowers them before this pass. */
    bool native_quad;
+   /* Under RoundingModeRTZ(16), lower 16-bit fadd/fmul reductions and scans
+    * through shuffle + ALU so software FP16 RTZ rounds every step. */
+   bool rtz16;
 };
 
 static nir_intrinsic_instr *
@@ -653,6 +656,12 @@ lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
          return false;
       return true;
 
+   case nir_op_fadd:
+   case nir_op_fmul:
+      if (agx_options->rtz16 && intr->def.bit_size == 16)
+         return true;
+      return intr->def.bit_size == 64;
+
    case nir_op_iadd:
    case nir_op_iand:
    case nir_op_ixor:
@@ -733,6 +742,8 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
     * identically across compute and graphics stages on AGX3B and AGX3C. */
    const bool preserve32 =
       nir_is_denorm_preserve(s->info.float_controls_execution_mode, 32);
+   const bool rtz16 =
+      nir_is_rounding_mode_rtz(s->info.float_controls_execution_mode, 16);
 
    if (g17p) {
       return (struct agx_subgroup_lower_options){
@@ -742,6 +753,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .native_shuffle_xor = true,
          .m5_float_minmax = !preserve32,
          .native_quad = true,
+         .rtz16 = rtz16,
       };
    } else if (m5) {
       return (struct agx_subgroup_lower_options){
@@ -750,6 +762,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .native_shuffle_xor = !g18g,
          .m5_float_minmax = !g18g && !preserve32,
          .native_quad = !g18g,
+         .rtz16 = rtz16,
       };
    } else {
       return (struct agx_subgroup_lower_options){
@@ -758,6 +771,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
          .native_shuffle_xor = false,
          .m5_float_minmax = false,
          .native_quad = !g18g,
+         .rtz16 = rtz16,
       };
    }
 }
