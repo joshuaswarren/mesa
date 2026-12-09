@@ -5689,6 +5689,59 @@ main(void)
          hr_bad.timestamp.vtx_end.handle = 1;
          T("vtx_end timestamp blocks heap-reset deferral",
            !hk_sync_cs_is_deferrable_heap_reset(hq2, &hr_bad));
+
+         /* A query ended after its render pass (a secondary command buffer
+          * inheriting the query) writes availability in a new post-graphics
+          * stream, which hk_cmd_buffer_merge_control_streams() folds into
+          * the pass's pure heap reset. A later WAIT copy polls that
+          * availability on the same subqueue, so the merged stream must not
+          * be deferred behind it. */
+         struct hk_queue *hq3 = new_queue(true);
+         struct hk_cmd_buffer *hc5 = new_cmd();
+         hk_sync_begin_rendering(hc5, false);
+         struct hk_cs *r_q = test_alloc(sizeof(*r_q));
+         r_q->type = HK_CS_VDM;
+         list_addtail(&r_q->node, &hc5->control_streams);
+         hk_sync_stream_created(hc5, r_q, &hc5->current_cs.gfx, false);
+         hc5->current_cs.gfx = r_q;
+         hk_sync_heap_slot_used(hc5, 3);
+         hc5->sync.heap_reset_recording = true;
+         struct hk_cs *hr_q = test_alloc(sizeof(*hr_q));
+         hr_q->type = HK_CS_CDM;
+         list_addtail(&hr_q->node, &hc5->control_streams);
+         hk_sync_stream_created(hc5, hr_q, &hc5->current_cs.post_gfx, true);
+         hc5->sync.heap_reset_recording = false;
+         hr_q->stats.cmds = 1;
+         hk_sync_end_rendering(hc5, false);
+         hc5->current_cs.gfx = NULL;
+         hc5->current_cs.post_gfx = NULL;
+
+         hc5->sync.kind_override = HK_SYNC_STAMP;
+         struct hk_cs *avail = test_alloc(sizeof(*avail));
+         avail->type = HK_CS_CDM;
+         list_addtail(&avail->node, &hc5->control_streams);
+         hk_sync_stream_created(hc5, avail, &hc5->current_cs.post_gfx, true);
+         hc5->sync.kind_override = HK_SYNC_ALL;
+         avail->stats.cmds = 1;
+         hc5->current_cs.post_gfx = NULL;
+
+         struct hk_cs *copy = add(hc5, true);
+         hc5->sync.kind_override = 0;
+         copy->stats.calls = 1;
+         copy->stats.cmds = 1;
+
+         T("pure heap reset before the availability merge is deferrable",
+           hr_q->sync.heap_reset_only &&
+           hk_sync_cs_is_deferrable_heap_reset(hq3, hr_q));
+         hk_sync_merge(hc5, hr_q, avail);
+         list_del(&avail->node);
+         T("heap reset that takes in availability is no longer deferrable",
+           !hr_q->sync.heap_reset_only &&
+           (hr_q->sync.kind & HK_SYNC_STAMP) && hr_q->sync.heap_slot == 4 &&
+           !hk_sync_cs_is_deferrable_heap_reset(hq3, hr_q));
+         T("merged availability submit resolves", submit(hq3, hc5));
+         T("merged availability runs before the copy that polls it",
+           hr_q->sync.resolved.index == 1 && copy->sync.resolved.index == 2);
       }
    }
    printf("RESULT checks=%u failures=%u\n", tests, failures);
