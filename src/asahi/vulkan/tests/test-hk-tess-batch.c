@@ -527,6 +527,7 @@ main(void)
 
    /* Which draws may join a batch. */
    struct agx_draw direct = {.b = agx_3d(3, 1, 1)};
+   struct agx_draw direct_restart = {.b = agx_3d(3, 1, 1), .restart = true};
    struct agx_draw indirect = {.b = agx_grid_indirect(0x10000)};
    T("batchable: direct (HAL200)",
      hk_tess_batchable(AGX_CHIP_G17P, direct, false, false));
@@ -540,6 +541,10 @@ main(void)
    T("batchable: not indirect",
      !hk_tess_batchable(AGX_CHIP_G17P, indirect, false, false) &&
      !hk_tess_batchable(AGX_CHIP_G17S, indirect, false, false));
+   T("batchable: not with primitive restart",
+     !hk_tess_batchable(AGX_CHIP_G17P, direct_restart, false, false) &&
+     !hk_tess_batchable(AGX_CHIP_G15S, direct_restart, false, false) &&
+     !hk_tess_batchable(AGX_CHIP_G17S, direct_restart, false, false));
    T("batchable: not with a geometry shader",
      !hk_tess_batchable(AGX_CHIP_G17P, direct, true, false) &&
      !hk_tess_batchable(AGX_CHIP_G17S, direct, true, false));

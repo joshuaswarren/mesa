@@ -8981,7 +8981,7 @@ hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
    uint32_t draw_stride_el = 5;
    size_t draw_stride_B = draw_stride_el * sizeof(uint32_t);
 
-   if (!agx_is_indirect(draw.b)) {
+   if (!agx_is_indirect(draw.b) && !draw.restart) {
       unsigned in_patches = draw.b.count[0] / out->input_patch_size;
       unsigned unrolled_patches = in_patches * draw.b.count[1];
 
@@ -9114,7 +9114,7 @@ hk_draw_without_restart(struct hk_cmd_buffer *cmd, struct agx_draw draw,
 {
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
-   perf_debug(cmd, "Unrolling primitive restart due to GS/XFB");
+   perf_debug(cmd, "Unrolling primitive restart due to GS/XFB/tess");
 
    /* The unroll kernel assumes an indirect draw. Synthesize one if needed */
    draw = hk_draw_as_indexed_indirect(cmd, draw);
@@ -9124,24 +9124,44 @@ hk_draw_without_restart(struct hk_cmd_buffer *cmd, struct agx_draw draw,
 
    assert(draw_count == 1 && "TODO: multidraw");
 
-   struct libagx_unroll_restart_args ia = {
-      .heap = hk_heap(cmd),
-      .index_buffer = draw.index_buffer,
-      .in_draw = draw.b.ptr,
-      .out_draw = hk_pool_alloc(cmd, 5 * sizeof(uint32_t) * draw_count, 4).gpu,
-      .max_draws = 1 /* TODO: MDI */,
-      .restart_index = dyn->ia.primitive_restart_index,
-      .index_buffer_size_el = agx_draw_index_range_el(draw),
-      .index_size_log2 = draw.index_size,
-      .flatshade_first =
-         dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
-   };
+   uint64_t out_draw =
+      hk_pool_alloc(cmd, 5 * sizeof(uint32_t) * draw_count, 4).gpu;
 
-   libagx_unroll_restart_struct(cmd, agx_1d(1024 * draw_count),
-                                AGX_BARRIER_ALL | AGX_PREGFX, ia,
-                                poly_compact_prim(prim));
+   if (prim == MESA_PRIM_PATCHES) {
+      struct libagx_unroll_restart_patches_args ia = {
+         .heap = hk_heap(cmd),
+         .index_buffer = draw.index_buffer,
+         .in_draw = draw.b.ptr,
+         .out_draw = out_draw,
+         .restart_index = dyn->ia.primitive_restart_index,
+         .index_buffer_size_el = agx_draw_index_range_el(draw),
+         .index_size_log2 = draw.index_size,
+         .verts_per_patch = dyn->ts.patch_control_points,
+      };
 
-   return agx_draw_indexed_indirect(ia.out_draw, hk_heap_base(cmd),
+      libagx_unroll_restart_patches_struct(cmd, agx_1d(1024 * draw_count),
+                                           AGX_BARRIER_ALL | AGX_PREGFX, ia);
+   } else {
+      struct libagx_unroll_restart_args ia = {
+         .heap = hk_heap(cmd),
+         .index_buffer = draw.index_buffer,
+         .in_draw = draw.b.ptr,
+         .out_draw = out_draw,
+         .max_draws = 1 /* TODO: MDI */,
+         .restart_index = dyn->ia.primitive_restart_index,
+         .index_buffer_size_el = agx_draw_index_range_el(draw),
+         .index_size_log2 = draw.index_size,
+         .flatshade_first =
+            dyn->rs.provoking_vertex ==
+            VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
+      };
+
+      libagx_unroll_restart_struct(cmd, agx_1d(1024 * draw_count),
+                                   AGX_BARRIER_ALL | AGX_PREGFX, ia,
+                                   poly_compact_prim(prim));
+   }
+
+   return agx_draw_indexed_indirect(out_draw, hk_heap_base(cmd),
                                     hk_heap_size(cmd), draw.index_size,
                                     false /* restart */);
 }
@@ -9356,7 +9376,7 @@ hk_tes_direct_query_threads(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 
    if (!tes || !tes->compiled || !tes->info.agx3_gen1_fragment_rq ||
        !hk_tes_ray_queries_in_compute(hk_cmd_buffer_device(cmd)) ||
-       agx_is_indirect(draw.b) || !patch_size)
+       agx_is_indirect(draw.b) || draw.restart || !patch_size)
       return 0;
 
    const uint64_t threads = (uint64_t)(draw.b.count[0] / patch_size) *
@@ -9385,6 +9405,9 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    uint64_t tcs_stat = hk_pipeline_stat_addr(
       cmd, VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT);
+
+   if (draw.restart)
+      draw = hk_draw_without_restart(cmd, draw, 1);
 
    /* Setup grids */
    if (agx_is_indirect(draw.b)) {
