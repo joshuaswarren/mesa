@@ -7706,6 +7706,111 @@ TEST_F(AGX3PackBinary, M5MultiBankFetchInvalidatesOnCoordOverwrite)
    EXPECT_EQ(agx3_native_stats.staging_copies, 6u);
 }
 
+/* A fetches at r4/r5 into r16..r19 and stages in bank 0. B fetches at A's
+ * result and, in two of the cases, a loaded y: its wait then covers A's slot
+ * and the load's, which frees bank 0 for it, and a COPY carries one wait bit.
+ * A still reads its staged coordinates until its slot retires. When the load
+ * takes the lower slot, B's first x COPY would wait for the load alone and
+ * overwrite A's coordinates, so B retires its whole wait on a carrier first
+ * and stages each coordinate once. When A takes the lower slot, the first x
+ * COPY waits for A and the x COPY repeats once per slot, as without a held
+ * bank. With A's slot as B's only wait, the first COPY carries it. */
+TEST_F(AGX3PackBinary, M5FetchRetiresTheBankReadItTakesBeforeStaging)
+{
+   enum { NO_LOAD, LOAD_FIRST, LOAD_AFTER_A };
+   for (unsigned order : {NO_LOAD, LOAD_FIRST, LOAD_AFTER_A}) {
+      SCOPED_TRACE(order);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      key.dev.chip = AGX_CHIP_G17S;
+      key.dev.emit_agx3d = false;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->max_reg = 127;
+      if (order == LOAD_FIRST)
+         agx_device_load_to(b, agx_register(12, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+      m5_plain_fetch(b, 32, 8, 10, 16);
+      if (order == LOAD_AFTER_A)
+         agx_device_load_to(b, agx_register(12, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+      m5_plain_fetch(b, 40, 32, order == NO_LOAD ? 10 : 12, 20);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const auto ops = decode_m5_tex_ops(code.data(), code.size());
+      ASSERT_EQ(ops.size(), 2u);
+      EXPECT_EQ(ops[1].coord, ops[0].coord);
+
+      const unsigned a_bit = 1u << (ops[0].slot - 1);
+      unsigned carriers = 0;
+      for (unsigned mask = 1; mask < 256; ++mask) {
+         if (!(mask & a_bit) || util_bitcount(mask) != 2)
+            continue;
+         uint8_t retire[AGX3_ALU_MAX_LENGTH], len = 0;
+         ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3C, 32,
+                                                 mask, retire, &len));
+         carriers += std::search(code.begin(), code.end(), retire,
+                                 retire + len) != code.end();
+      }
+      if (order == LOAD_AFTER_A)
+         EXPECT_LT(a_bit, 1u << (ops[1].slot - 1));
+      EXPECT_EQ(carriers, order == LOAD_FIRST ? 1u : 0u);
+      EXPECT_EQ(agx3_native_stats.wait_carriers,
+                order == LOAD_FIRST ? 1u : 0u);
+      EXPECT_EQ(agx3_native_stats.staging_copies,
+                order == LOAD_AFTER_A ? 5u : 4u);
+   }
+}
+
+/* The same shape on AGX3B (G15S, G16G, G17P), which shares the bank
+ * allocator and the repeated x COPY: A fetches one channel into r40 at
+ * r8/r9, B fetches at A's result and a y loaded into r42 by an earlier load,
+ * in A's bank. B retires its whole wait on a carrier before staging. */
+TEST_F(AGX3PackBinary, AGX3BFetchRetiresTheBankReadItTakesBeforeStaging)
+{
+   for (unsigned loaded_first = 0; loaded_first < 2; ++loaded_first) {
+      SCOPED_TRACE(loaded_first);
+      const auto enc = AGX_ISA_ENCODING_AGX3B;
+      agx_builder *b = builder(enc);
+      key.dev.chip = AGX_CHIP_G16G;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      const auto load_y = [&] {
+         agx_device_load_to(b, agx_register(42, AGX_SIZE_32),
+                            agx_uniform(16, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+      };
+      const auto fetch = [&](unsigned dst, unsigned coord_reg) {
+         agx_index dest = agx_register(dst, AGX_SIZE_32);
+         agx_index coord = agx_register(coord_reg, AGX_SIZE_32);
+         coord.channels_m1 = 1;
+         agx_instr *I = agx_texture_sample_to(
+            b, dest, coord, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_LOD_MIN, 0, false, false, false, AGX_GATHER_NONE,
+            false);
+         I->op = AGX_OPCODE_TEXTURE_LOAD;
+         I->mask = 1;
+      };
+      if (loaded_first)
+         load_y();
+      fetch(40, 8);
+      if (!loaded_first)
+         load_y();
+      fetch(48, 40);
+      agx_stop(b);
+
+      const auto code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      /* Loaded first, the load takes slot 1 and A slot 2: B's first x COPY
+       * would wait for the load alone. Loaded after A, it waits for A. */
+      EXPECT_EQ(agx3_native_stats.wait_carriers, loaded_first ? 1u : 0u);
+      EXPECT_EQ(agx3_native_stats.staging_copies, loaded_first ? 4u : 5u);
+   }
+}
+
 TEST_F(AGX3PackBinary, M5MultiBankSampleCacheInterleavedPairs)
 {
    key.dev.chip = AGX_CHIP_G17S;
