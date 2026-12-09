@@ -365,6 +365,103 @@ check_load_ordering(void)
    }
 }
 
+/* A texture-unit read (image load, texel fetch, sample). */
+static struct agx3_slot_instr
+tex(uint16_t d, uint8_t preferred_slot)
+{
+   struct agx3_slot_instr I = ld(d);
+   I.texture_read = true;
+   I.preferred_slot = preferred_slot;
+   return I;
+}
+
+/* An image write of the payload in register a. */
+static struct agx3_slot_instr
+imgw(uint16_t a)
+{
+   struct agx3_slot_instr I = st(a);
+   I.after_texture_reads = true;
+   return I;
+}
+
+static void
+check_texture_read_ordering(void)
+{
+   struct agx3_slot_result r[16];
+
+   /* The multisampled sample rotation of issue #2222: load s0 and s1, store
+    * s1 <- s0, load s2, store s2 <- s1, load s3, store s3 <- s2, store
+    * s0 <- s3. The store to s2 only consumes s1, but the load of s2 is still
+    * in flight and must retire first, or it can return the stored value. */
+   for (unsigned preferred = 0; preferred <= 1; ++preferred) {
+      struct agx3_slot_instr p[] = {
+         tex(10, preferred), tex(12, preferred), imgw(10),
+         tex(14, preferred), imgw(12),
+         tex(16, preferred), imgw(14),
+         imgw(16),
+      };
+      CHECK(agx3_slot_assign(p, 8, 6, r));
+      CHECK(r[2].wait_mask & (1u << (r[0].slot - 1)));
+      CHECK(r[4].wait_mask & (1u << (r[3].slot - 1)));
+      CHECK(r[6].wait_mask & (1u << (r[5].slot - 1)));
+      CHECK(r[7].wait_mask == 0);
+   }
+
+   /* Without the ordering the same store does not wait for the later load:
+    * the register dependency alone is satisfied. */
+   {
+      struct agx3_slot_instr p[] = {
+         tex(10, 1), tex(12, 1), st(10), tex(14, 1), st(12),
+      };
+      CHECK(agx3_slot_assign(p, 5, 6, r));
+      CHECK(r[4].wait_mask == 0);
+   }
+
+   /* Other asynchronous results do not hold an image write back. */
+   {
+      struct agx3_slot_instr p[] = { ld(10), ld(12), imgw(20), alu(14, 10, 12) };
+      CHECK(agx3_slot_assign(p, 4, 6, r));
+      CHECK(r[2].wait_mask == 0);
+      CHECK(r[3].wait_mask != 0);
+   }
+
+   /* A texture read already retired by a consumer needs no second wait, and
+    * a new non-texture generation on its slot does not inherit it. */
+   {
+      struct agx3_slot_instr dl = ld(20);
+      dl.preferred_slot = 1;
+      struct agx3_slot_instr p[] = {
+         tex(10, 1), alu(12, 10, 10), dl, imgw(12),
+      };
+      CHECK(agx3_slot_assign(p, 4, 6, r));
+      CHECK(r[1].wait_mask == 1u);
+      CHECK(r[2].wait_mask == 0);
+      CHECK(r[3].wait_mask == 0);
+   }
+
+   /* A texture read in one arm of an if is waited by an image write after
+    * the join. */
+   {
+      struct agx3_slot_instr open = st(0), other = st(0), close = st(0);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      other.cf_else = true;
+      close.cf_pop = 1;
+      struct agx3_slot_instr p[] = {
+         open, tex(10, 0), other, mov(20), close, imgw(20),
+      };
+      CHECK(agx3_slot_assign(p, 6, 8, r));
+      CHECK(r[5].wait_mask == (1u << (r[1].slot - 1)));
+   }
+
+   /* texture_read names an asynchronous result. */
+   {
+      struct agx3_slot_instr bad = alu(10, 0, 0);
+      bad.texture_read = true;
+      CHECK(!agx3_slot_assign(&bad, 1, 6, r));
+   }
+}
+
 static void
 check_sample_runs(void)
 {
@@ -1759,6 +1856,7 @@ int main(void)
    }
 
    check_load_ordering();
+   check_texture_read_ordering();
 
    if (failures){ fprintf(stderr,"agx3_slot_core: %u/%u failed\n",failures,checks); return 1; }
    printf("agx3_slot_core: all %u checks passed\n", checks);
