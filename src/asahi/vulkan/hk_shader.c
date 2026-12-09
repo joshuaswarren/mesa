@@ -10721,12 +10721,13 @@ hk_sparse_bda_guarded(struct hk_device *dev)
 }
 
 static bool
-hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, const nir_shader *nir)
+hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, nir_shader *nir)
 {
    /* Physical BDA sparse load lowering reads dev->physical_sparse_map, which
     * only M5 allocates and lowers (hk_lower_nir_ex()). */
    const bool check_phys = agx_chip_g17_m5(dev->dev.chip);
    const bool check_ssbo = hk_sparse_buffer_unmapped(&dev->dev);
+   bool ssbo_store = false;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -10765,6 +10766,11 @@ hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, const nir_shader *nir)
             }
             case nir_intrinsic_store_deref:
             case nir_intrinsic_store_deref_block_intel:
+               if (check_ssbo && !ssbo_store) {
+                  const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+                  ssbo_store = d && (d->modes & nir_var_mem_ssbo);
+               }
+               break;
             case nir_intrinsic_deref_atomic:
             case nir_intrinsic_deref_atomic_swap:
                if (check_ssbo) {
@@ -10779,7 +10785,13 @@ hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, const nir_shader *nir)
          }
       }
    }
-   return false;
+
+   /* A store takes a residency guard only when the shader can read its
+    * binding back (hk_nir_lower_descriptors_ex()), also in a compile after the
+    * first sparse buffer. A shader without such a store or another sparse
+    * access has nothing to defer and keeps no twin source, so its binary does
+    * not depend on whether sparseResidencyBuffer is enabled. */
+   return ssbo_store && hk_nir_has_sparse_guarded_ssbo_stores(nir);
 }
 
 static bool
