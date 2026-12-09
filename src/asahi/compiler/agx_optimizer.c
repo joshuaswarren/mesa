@@ -862,6 +862,16 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
           I->op == AGX_OPCODE_ASR && s == 0)
          continue;
 
+      /* AGX3B/AGX3C funnel extract (agx3_alu_extract_imm32) requires both
+       * value operands (lo = src[0], hi = src[1]) in 32-bit registers; only
+       * the shift count (src[2]) may be immediate. Inlining a constant into
+       * lo or hi causes agx3_pack_program() to refuse the shader. */
+      if (ctx->key &&
+          (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+          I->op == AGX_OPCODE_EXTR && s < 2)
+         continue;
+
       /* G18G's half-precision compare-select is grounded only with every
        * source in a half register (agx3_alu_fcmp_select_half_gpu1). An
        * inlined immediate leaves a form the packer cannot encode, so keep

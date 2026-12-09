@@ -262,6 +262,30 @@ TEST_F(Optimizer, G17PPreservesZeroExtensionsBeforeExtract)
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
 
+TEST_F(Optimizer, AGX3PreservesImmediateValueOperandsBeforeExtract)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
+      for (agx_builder *b : {actual, expected}) {
+         b->shader->key = &key;
+         agx_index imm_lo = agx_mov_imm(b, 32, 0);
+         agx_index imm_hi = agx_mov_imm(b, 32, 7);
+         agx_index out_hi = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index out_lo = agx_temp(b->shader, AGX_SIZE_32);
+         agx_extr_to(b, out_hi, wx, imm_hi, agx_immediate(24), 0);
+         agx_extr_to(b, out_lo, imm_lo, wy, agx_immediate(8), 0);
+         agx_unit_test(b, out_hi);
+         agx_unit_test(b, out_lo);
+      }
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
+}
+
 TEST_F(Optimizer, G17PPreservesHalfWidenBeforeFltnorm)
 {
    agx_builder *actual = agx_test_builder(mem_ctx);
