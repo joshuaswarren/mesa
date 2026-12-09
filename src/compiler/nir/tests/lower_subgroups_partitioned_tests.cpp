@@ -14,6 +14,28 @@
 
 namespace {
 
+/* C++ rejects mixing positional and designated initializers, which the
+ * builder macros produce when given index arguments; set indices directly.
+ */
+static nir_def *
+load_preamble_at(nir_builder *b, unsigned num_components, unsigned bit_size,
+                 unsigned base)
+{
+   nir_def *def = nir_load_preamble(b, num_components, bit_size);
+   nir_intrinsic_set_base(nir_instr_as_intrinsic(nir_def_instr(def)), base);
+   return def;
+}
+
+static nir_def *
+reduce_clustered(nir_builder *b, nir_def *src, nir_op op, unsigned cluster_size)
+{
+   nir_def *def = nir_reduce(b, src);
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(nir_def_instr(def));
+   nir_intrinsic_set_reduction_op(intr, op);
+   nir_intrinsic_set_cluster_size(intr, cluster_size);
+   return def;
+}
+
 class nir_lower_subgroups_partitioned_test : public nir_test {
 protected:
    nir_lower_subgroups_partitioned_test()
@@ -412,8 +434,8 @@ TEST_F(nir_lower_subgroups_partitioned_test, pointer_jumping_math_all_cases)
          nir_function_impl *impl = nir_function_impl_create(fn);
          nir_builder nb = nir_builder_at(nir_before_impl(impl));
 
-         nir_def *val = nir_load_preamble(&nb, 1, 32, .base = 0);
-         nir_def *ballot = nir_load_preamble(&nb, 4, 32, .base = 4);
+         nir_def *val = load_preamble_at(&nb, 1, 32, 0);
+         nir_def *ballot = load_preamble_at(&nb, 4, 32, 4);
          nir_intrinsic_instr *intr = nir_intrinsic_instr_create(s, iop);
          nir_def_init(&intr->instr, &intr->def, 1, 32);
          intr->num_components = 1;
@@ -488,7 +510,7 @@ TEST_F(nir_lower_subgroups_partitioned_test, subgroup_partition_waterfall_int_an
       nir_function_impl *impl = nir_function_impl_create(fn);
       nir_builder nb = nir_builder_at(nir_before_impl(impl));
 
-      nir_def *val = nir_load_preamble(&nb, 1, 32, .base = 0);
+      nir_def *val = load_preamble_at(&nb, 1, 32, 0);
       nir_intrinsic_instr *part =
          nir_intrinsic_instr_create(s, nir_intrinsic_subgroup_partition_nv);
       nir_def_init(&part->instr, &part->def, 4, 32);
@@ -562,9 +584,9 @@ TEST_F(nir_lower_subgroups_partitioned_test, subgroup_partition_waterfall_int_an
 
 TEST_F(nir_lower_subgroups_partitioned_test, divergence_analysis)
 {
-   nir_def *uni_val = nir_load_preamble(b, 1, 32, .base = 0);
+   nir_def *uni_val = load_preamble_at(b, 1, 32, 0);
    nir_def *div_val = nir_load_subgroup_invocation(b);
-   nir_def *uni_ballot = nir_load_preamble(b, 4, 32, .base = 4);
+   nir_def *uni_ballot = load_preamble_at(b, 4, 32, 4);
 
    nir_intrinsic_instr *p_uni =
       nir_intrinsic_instr_create(b->shader, nir_intrinsic_subgroup_partition_nv);
@@ -601,15 +623,9 @@ TEST_F(nir_lower_subgroups_partitioned_test, divergence_analysis)
    /* Regression check: clustered integer sum of a uniform value must remain
     * divergent (different clusters can have different active lane counts),
     * while clustered idempotent umin and full-subgroup reduce remain uniform. */
-   nir_def *clustered_sum_uni = nir_reduce(b, uni_val,
-                                           .reduction_op = nir_op_iadd,
-                                           .cluster_size = 8);
-   nir_def *clustered_umin_uni = nir_reduce(b, uni_val,
-                                            .reduction_op = nir_op_umin,
-                                            .cluster_size = 8);
-   nir_def *full_sum_div = nir_reduce(b, div_val,
-                                      .reduction_op = nir_op_iadd,
-                                      .cluster_size = 0);
+   nir_def *clustered_sum_uni = reduce_clustered(b, uni_val, nir_op_iadd, 8);
+   nir_def *clustered_umin_uni = reduce_clustered(b, uni_val, nir_op_umin, 8);
+   nir_def *full_sum_div = reduce_clustered(b, div_val, nir_op_iadd, 0);
 
    auto emit_part_op = [&](nir_intrinsic_op op, nir_def *v, nir_def *bal, nir_op rop) {
       nir_intrinsic_instr *i = nir_intrinsic_instr_create(b->shader, op);

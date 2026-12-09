@@ -1619,6 +1619,22 @@ agx_chip_local_read_tilebuffer(enum agx_chip chip)
 }
 
 /*
+ * Whether Borealis exposes dynamicRenderingLocalReadDepthStencilAttachments.
+ * Depth/stencil input-attachment reads always fall back to the DRAM texture
+ * path (hk_fill_fast_link_key_fs() rejects depth/stencil indices and
+ * hk_local_read_descriptors_match() requires a color attachment view), and
+ * hk_barrier_classify_ex() splits the pass on any depth/stencil BY_REGION
+ * barrier so DRAM holds the rendered values before the consumer draw.
+ * Qualified on native AGX3 (G15/G16/G17P); AGX2 and HAL300 chips (M5, G18G)
+ * stay off until qualified on their hardware.
+ */
+static inline bool
+agx_chip_has_local_read_depth_stencil(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip);
+}
+
+/*
  * Whether the varying coefficient table selects perspective-correct
  * interpolation with shade model 5 instead of AGX2's 7.
  *
