@@ -71,6 +71,29 @@ hk_barrier_local_read_draw_needs_split(bool kept_local_read_barrier,
           !uses_local_read_tile;
 }
 
+/* Whether a draw's fragment shader may read the pass's depth or stencil
+ * attachment (one aspect) as an input attachment: a depth/stencil feedback
+ * loop that the input-attachment map declares (dynamic rendering local read,
+ * or a subpass that also reads its depth/stencil attachment as an input)
+ * rather than VK_EXT_attachment_feedback_loop_layout.
+ *
+ * active: the pass has this aspect. mapped: the input-attachment map routes it
+ * to an input attachment at all; index: the input attachment index it routes
+ * it to. read_mask: the input attachment indices the shader reads, when its
+ * tile-memory local read was prepared (hk_nir_scan_input_attachments() admits
+ * only indexed reads below the mask's width); 0 when not known, in which case
+ * the shader may read any input attachment. */
+static inline bool
+hk_local_read_zs_aspect_read(bool active, bool mapped, unsigned index,
+                             uint8_t read_mask)
+{
+   if (!active || !mapped)
+      return false;
+   if (!read_mask)
+      return true;
+   return index < 8 * sizeof(read_mask) && (read_mask & (1u << index));
+}
+
 
 /* Whether a sync2 dependency declares only local compute-to-compute storage
  * buffer ordering (no image barriers, no queue-family ownership transfer, no

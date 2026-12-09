@@ -241,6 +241,10 @@ hk_cmd_buffer_dirty_render_pass(struct hk_cmd_buffer *cmd)
 
    /* This may depend on render targets */
    BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP);
+
+   /* The input-attachment map reaches this pass's depth/stencil attachments
+    * (hk_select_fbl_fs()) */
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP);
 }
 
 void
@@ -9675,6 +9679,33 @@ hk_select_mesh_fs(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* Whether the input-attachment map lets fs read the pass's depth or stencil
+ * attachment. Those reads always go to memory (hk_fs_link_key_build() never
+ * maps depth or stencil to tile memory), so the draw is in the same
+ * depth/stencil feedback loop as one under VK_EXT_attachment_feedback_loop_layout:
+ * measured on G16G, without late depth/stencil the read returns what this draw's
+ * own depth/stencil test wrote (see hk_fs_force_shader_depth_write()). */
+static bool
+hk_fs_reads_zs_attachment(const struct hk_cmd_buffer *cmd,
+                          struct hk_api_shader *fs)
+{
+   const struct hk_shader *main = hk_fs_variant(fs, 0);
+   if (!main->info.fs.has_input_attachments)
+      return false;
+
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const struct vk_input_attachment_location_state *ial =
+      &cmd->vk.dynamic_graphics_state.ial;
+   return hk_local_read_zs_aspect_read(
+             hk_render_has_active_depth(render),
+             ial->depth_att != MESA_VK_ATTACHMENT_UNUSED, ial->depth_att,
+             main->local_read.ia_mask) ||
+          hk_local_read_zs_aspect_read(
+             hk_render_has_active_stencil(render),
+             ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED, ial->stencil_att,
+             main->local_read.ia_mask);
+}
+
 /* A fragment shader whose depth/stencil feedback loop is dynamic draws with
  * its zs_self_dep twin while the loop includes depth or stencil, as a
  * pipeline created with the depth/stencil feedback-loop flag would. */
@@ -9686,8 +9717,9 @@ hk_select_fbl_fs(struct hk_cmd_buffer *cmd)
    struct hk_api_shader *twin = NULL;
 
    if (fs->fbl_source &&
-       (cmd->vk.dynamic_graphics_state.feedback_loops &
-        (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) {
+       ((cmd->vk.dynamic_graphics_state.feedback_loops &
+         (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ||
+        hk_fs_reads_zs_attachment(cmd, fs))) {
       twin = hk_fbl_twin(hk_cmd_buffer_device(cmd), fs);
       if (!twin)
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -9705,7 +9737,9 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    if ((gfx->shaders_dirty & BITFIELD_BIT(MESA_SHADER_FRAGMENT)) ||
        BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
-                   MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE))
+                   MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE) ||
+       BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
+                   MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP))
       hk_select_fbl_fs(cmd);
 
    if (gfx->shaders_dirty & (BITFIELD_BIT(MESA_SHADER_FRAGMENT) |
@@ -18860,6 +18894,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (unlikely(gfx->shaders_dirty ||
                 BITSET_TEST(dyn->dirty,
                             MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE) ||
+                BITSET_TEST(dyn->dirty,
+                            MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP) ||
                 BITSET_TEST(dyn->dirty,
                             MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)))
       hk_flush_shaders(cmd);
