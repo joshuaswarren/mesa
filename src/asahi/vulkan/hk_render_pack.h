@@ -343,6 +343,17 @@ void hk_render_pack_run_join(struct hk_render_pack_run_state *run,
 const char *hk_render_pack_streams_match(const struct hk_cs *a,
                                          const struct hk_cs *b);
 
+/* Whether packed member streams may carry scissor or depth-bias arrays that
+ * are not prefixes of each other. They may when every draw points at its own
+ * records (agx_chip_inline_vp_state_pointers(), the same test that makes
+ * hk_flush_vp_state() take the HAL300 emitter), so nothing reads the render
+ * pass's isp_scissor_base / isp_dbias_base tables. */
+static inline bool
+hk_render_pack_inline_scissor_dbias(enum agx_chip chip)
+{
+   return agx_chip_inline_vp_state_pointers(chip);
+}
+
 /* Whether one of two staged arrays (scissor or depth bias) is a prefix of the
  * other, so the longer serves the draws of both. *longer gets that one. */
 bool hk_render_pack_array_prefix(const struct util_dynarray *a,

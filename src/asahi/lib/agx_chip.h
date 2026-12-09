@@ -788,6 +788,16 @@ agx_chip_command_stream_generation(enum agx_chip chip)
    return agx_chip_info(chip)->cs_generation;
 }
 
+/* Whether draws reference their scissor and depth-bias records through
+ * absolute GPU pointers in the VDM stream (the HAL300 control stream), rather
+ * than through 16-bit indices into the render pass's isp_scissor_base and
+ * isp_dbias_base tables. */
+static inline bool
+agx_chip_inline_vp_state_pointers(enum agx_chip chip)
+{
+   return agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_HAL300;
+}
+
 /* Admitted AGX2 chips (G13/G14: M1/M2). */
 static inline bool
 agx_chip_is_agx2(enum agx_chip chip)

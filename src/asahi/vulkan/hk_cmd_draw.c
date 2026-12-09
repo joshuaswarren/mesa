@@ -12324,9 +12324,9 @@ static void
 hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const bool hal300 =
-      agx_chip_command_stream_generation(dev->dev.chip) ==
-      AGX_CS_GENERATION_HAL300;
+   /* Render packing (hk_render_pack_inline_scissor_dbias()) relies on this
+    * path emitting absolute record pointers per draw, so both use one test. */
+   const bool hal300 = agx_chip_inline_vp_state_pointers(dev->dev.chip);
    /* The viewport records are PPP state too: re-emit the graphics core after
     * them rather than rely on what the stream latched before. */
    cs->m5_ppp_emitted_valid = false;
