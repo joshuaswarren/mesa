@@ -1897,16 +1897,24 @@ static void hk_descriptor_pool_free(struct hk_descriptor_pool *pool,
 static void
 hk_descriptor_set_destroy(struct hk_device *dev,
                           struct hk_descriptor_pool *pool,
-                          struct hk_descriptor_set *set)
+                          struct hk_descriptor_set *set, bool recycle)
 {
    list_del(&set->link);
-   if (set->size > 0)
+   if (set->size > 0 && !pool->linear)
       hk_descriptor_pool_free(pool, set->addr, set->size);
+   const bool can_recycle =
+      recycle && pool->recycle_sets && set->layout &&
+      set->layout->vk.dynamic_descriptor_count == 0;
    if (set->layout)
       vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
    free(set->storage_backings);
 
-   vk_object_free(&dev->vk, NULL, set);
+   if (can_recycle) {
+      vk_object_base_finish(&set->base);
+      list_add(&set->link, &pool->free_sets);
+   } else {
+      vk_object_free(&dev->vk, NULL, set);
+   }
 }
 
 static void
@@ -1915,7 +1923,15 @@ hk_destroy_descriptor_pool(struct hk_device *dev,
                            struct hk_descriptor_pool *pool)
 {
    list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
-      hk_descriptor_set_destroy(dev, pool, set);
+      hk_descriptor_set_destroy(dev, pool, set, false);
+
+   if (pool->recycle_sets) {
+      list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->free_sets,
+                               link) {
+         list_del(&set->link);
+         vk_free(&dev->vk.alloc, set);
+      }
+   }
 
    util_vma_heap_finish(&pool->heap);
    agx_bo_unreference(&dev->dev, pool->bo);
@@ -1945,6 +1961,10 @@ hk_CreateDescriptorPool(VkDevice _device,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    list_inithead(&pool->sets);
+   list_inithead(&pool->free_sets);
+   pool->recycle_sets = true;
+   pool->linear =
+      !(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
 
    /* The heap must be a valid empty heap before anything can fail: the error
     * paths below run hk_destroy_descriptor_pool(), which calls
@@ -2065,9 +2085,11 @@ hk_CreateDescriptorPool(VkDevice _device,
       /* The BO may be larger thanks to GPU page alignment.  We may as well
        * make that extra space available to the client.
        */
-      /* Re-initialising is safe: the heap above was created empty, so there
-       * are no holes to leak here. */
-      util_vma_heap_init(&pool->heap, pool->bo->va->addr, pool->bo->size);
+      if (!pool->linear) {
+         /* Re-initialising is safe: the heap above was created empty, so there
+          * are no holes to leak here. */
+         util_vma_heap_init(&pool->heap, pool->bo->va->addr, pool->bo->size);
+      }
    }
 
    *pDescriptorPool = hk_descriptor_pool_to_handle(pool);
@@ -2080,6 +2102,17 @@ hk_descriptor_pool_alloc(struct hk_descriptor_pool *pool, uint64_t size,
 {
    if (!pool || !pool->bo || !pool->bo->va || !pool->mapped_ptr || size == 0)
       return VK_ERROR_OUT_OF_POOL_MEMORY;
+
+   if (pool->linear) {
+      const uint64_t offset = align64(pool->linear_offset, alignment);
+      if (offset < pool->linear_offset || offset > pool->bo->size ||
+          size > pool->bo->size - offset)
+         return VK_ERROR_OUT_OF_POOL_MEMORY;
+      pool->linear_offset = offset + size;
+      *addr_out = pool->bo->va->addr + offset;
+      *map_out = pool->mapped_ptr + offset;
+      return VK_SUCCESS;
+   }
 
    uint64_t addr = util_vma_heap_alloc(&pool->heap, size, alignment);
    if (addr == 0)
@@ -2118,18 +2151,27 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
    if (!dev || !pool || !layout || !out_set || !cleaned_out)
       return VK_ERROR_INITIALIZATION_FAILED;
 
-   size_t dyn_bytes = 0;
-   size_t mem_size = 0;
-   if (__builtin_mul_overflow((size_t)layout->vk.dynamic_descriptor_count,
-                              sizeof(struct hk_buffer_address), &dyn_bytes) ||
-       __builtin_add_overflow(sizeof(struct hk_descriptor_set), dyn_bytes,
-                              &mem_size))
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (layout->vk.dynamic_descriptor_count == 0 && pool->recycle_sets &&
+       !list_is_empty(&pool->free_sets)) {
+      set = list_first_entry(&pool->free_sets, struct hk_descriptor_set, link);
+      list_del(&set->link);
+      memset(set, 0, sizeof(*set));
+      vk_object_base_init(&dev->vk, &set->base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   } else {
+      size_t dyn_bytes = 0;
+      size_t mem_size = 0;
+      if (__builtin_mul_overflow((size_t)layout->vk.dynamic_descriptor_count,
+                                 sizeof(struct hk_buffer_address),
+                                 &dyn_bytes) ||
+          __builtin_add_overflow(sizeof(struct hk_descriptor_set), dyn_bytes,
+                                 &mem_size))
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   set =
-      vk_object_zalloc(&dev->vk, NULL, mem_size, VK_OBJECT_TYPE_DESCRIPTOR_SET);
-   if (!set)
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      set = vk_object_zalloc(&dev->vk, NULL, mem_size,
+                             VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      if (!set)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    uint64_t set_size = layout->non_variable_descriptor_buffer_size;
 
@@ -2177,18 +2219,13 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
    vk_descriptor_set_layout_ref(&layout->vk);
    set->layout = layout;
 
-   /* Record what backs each ordinary storage buffer binding on every chip:
-    * the compute alternates and pair fusion check it before they take a
-    * dispatch (hk_check_storage_backing()), and gate themselves per chip. */
-   if (layout->binding_count && !layout->vk.flags) {
-      for (uint32_t b = 0; b < layout->binding_count; ++b) {
-         const struct hk_descriptor_set_binding_layout *binding = &layout->binding[b];
-         if (binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !binding->flags &&
-             binding->array_size == 1) {
-            set->storage_backings = calloc(layout->binding_count, sizeof(*set->storage_backings));
-            break;
-         }
-      }
+   /* Record what backs each ordinary compute-visible storage buffer binding on
+    * every chip: the compute alternates and pair fusion check it before they
+    * take a dispatch (hk_check_storage_backing()), and gate themselves per
+    * chip. */
+   if (layout->has_compute_storage_backing) {
+      set->storage_backings =
+         calloc(layout->binding_count, sizeof(*set->storage_backings));
    }
 
    const bool zero_whole_set =
@@ -2198,23 +2235,26 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
 
    struct hk_desc_publish_batch batch = {0};
 
-   for (uint32_t b = 0; b < layout->binding_count; b++) {
-      const struct hk_descriptor_set_binding_layout *binding =
-         &layout->binding[b];
-      if (binding->type != VK_DESCRIPTOR_TYPE_SAMPLER &&
-          binding->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-         continue;
+   if (layout->has_immutable_samplers) {
+      for (uint32_t b = 0; b < layout->binding_count; b++) {
+         const struct hk_descriptor_set_binding_layout *binding =
+            &layout->binding[b];
+         if (binding->type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+             binding->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+            continue;
 
-      if (binding->immutable_samplers == NULL)
-         continue;
+         if (binding->immutable_samplers == NULL)
+            continue;
 
-      uint32_t array_size = binding->array_size;
-      if (binding->flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
-         array_size = MIN2(variable_count, binding->array_size);
+         uint32_t array_size = binding->array_size;
+         if (binding->flags &
+             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
+            array_size = MIN2(variable_count, binding->array_size);
 
-      write_sampled_image_view_desc_array(
-         set, NULL, 0, b, 0, array_size, binding->type,
-         zero_whole_set ? NULL : &batch);
+         write_sampled_image_view_desc_array(
+            set, NULL, 0, b, 0, array_size, binding->type,
+            zero_whole_set ? NULL : &batch);
+      }
    }
 
    if (zero_whole_set) {
@@ -2253,6 +2293,7 @@ hk_AllocateDescriptorSets(VkDevice device,
    VkResult result = VK_SUCCESS;
    bool cleaned = false;
    uint32_t i;
+   const uint64_t saved_linear_offset = pool->linear_offset;
 
    struct hk_descriptor_set *set = NULL;
 
@@ -2287,8 +2328,13 @@ hk_AllocateDescriptorSets(VkDevice device,
    }
 
    if (result != VK_SUCCESS) {
-      hk_FreeDescriptorSets(device, pAllocateInfo->descriptorPool, i,
-                            pDescriptorSets);
+      for (uint32_t j = 0; j < i; j++) {
+         VK_FROM_HANDLE(hk_descriptor_set, rolled, pDescriptorSets[j]);
+         if (rolled)
+            hk_descriptor_set_destroy(dev, pool, rolled, false);
+      }
+      if (pool->linear)
+         pool->linear_offset = saved_linear_offset;
       for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
          pDescriptorSets[i] = VK_NULL_HANDLE;
       }
@@ -2312,7 +2358,7 @@ hk_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool,
       VK_FROM_HANDLE(hk_descriptor_set, set, pDescriptorSets[i]);
 
       if (set)
-         hk_descriptor_set_destroy(dev, pool, set);
+         hk_descriptor_set_destroy(dev, pool, set, true);
    }
    return VK_SUCCESS;
 }
@@ -2340,7 +2386,8 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
       return VK_SUCCESS;
 
    list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
-      hk_descriptor_set_destroy(dev, pool, set);
+      hk_descriptor_set_destroy(dev, pool, set, true);
+   pool->linear_offset = 0;
 
    return VK_SUCCESS;
 }
