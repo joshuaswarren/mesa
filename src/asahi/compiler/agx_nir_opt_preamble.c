@@ -475,13 +475,24 @@ g17p_uniform_uvs_index(const nir_src *use)
 }
 
 static float
-rewrite_cost_impl(nir_def *def, bool g17p)
+rewrite_cost_impl(nir_def *def, bool g17p, bool free_load_base)
 {
    bool mov_needed = false, vectorizable = true;
    nir_foreach_use(use, def) {
       nir_instr *parent_instr = nir_src_use_instr(use);
       if (g17p && g17p_uniform_uvs_index(use)) {
          continue;
+      } else if (free_load_base &&
+                 parent_instr->type == nir_instr_type_intrinsic &&
+                 def->bit_size == 64 && def->num_components == 1) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(parent_instr);
+         if (use == &intr->src[0] &&
+             (intr->intrinsic == nir_intrinsic_load_agx ||
+              intr->intrinsic == nir_intrinsic_load_constant_agx))
+            continue;
+         mov_needed = true;
+         vectorizable = false;
+         break;
       } else if (parent_instr->type == nir_instr_type_tex) {
          /* TODO: Maybe check the source index, but biases can be uniform */
          break;
@@ -514,7 +525,7 @@ rewrite_cost_impl(nir_def *def, bool g17p)
 static float
 rewrite_cost(nir_def *def, const void *data)
 {
-   return rewrite_cost_impl(def, false);
+   return rewrite_cost_impl(def, false, false);
 }
 
 static float
@@ -527,7 +538,16 @@ rewrite_cost_g17p(nir_def *def, const void *data)
        is_branch(data, nir_cf_node_prev(&block->cf_node)))
       weight /= 8.0f;
 
-   return rewrite_cost_impl(def, true) * weight;
+   return rewrite_cost_impl(def, true, false) * weight;
+}
+
+/* G18G (AGX3D) keeps the unweighted AGX3C rewrite cost until qualified. */
+static float
+rewrite_cost_agx3d(nir_def *def, const void *data)
+{
+   if (def->bit_size < 32 && def->num_components > 1)
+      return 1e30f;
+   return rewrite_cost_impl(def, true, false);
 }
 
 /* AGX3C publishes constant-program results with 32-bit uniform copies only
@@ -538,7 +558,13 @@ rewrite_cost_agx3c(nir_def *def, const void *data)
 {
    if (def->bit_size < 32 && def->num_components > 1)
       return 1e30f;
-   return rewrite_cost_impl(def, true);
+   nir_block *block = nir_def_block(def);
+   float weight = execution_weight(block, data);
+   if (data && nir_def_instr(def)->type == nir_instr_type_phi &&
+       is_branch(data, nir_cf_node_prev(&block->cf_node)))
+      weight /= 8.0f;
+
+   return rewrite_cost_impl(def, true, true) * weight;
 }
 
 static bool
@@ -1255,10 +1281,135 @@ widen_half_exports(nir_shader *nir)
    return progress;
 }
 
+/* On AGX3C, def_size_agx3() already reserves 2 halves (32 bits) for a 1-bit
+ * preamble export, and uniform_imm_compare (`if_icmp u, #0`) reads an aligned
+ * 32-bit uniform in place. Widen 1-bit scalar exports used as branch conditions
+ * to clean 32-bit 0/1 words and rewrite their reads to `word != 0` so branches
+ * stay in the uniform file without per-branch copies. */
+static bool
+widen_agx3c_branch_flag_exports(nir_shader *nir)
+{
+   nir_function_impl *main = nir_shader_get_entrypoint(nir);
+   if (!main->preamble)
+      return false;
+   nir_function_impl *pre = nir_shader_get_preamble(nir);
+
+   BITSET_DECLARE(branch_flag, 512);
+   BITSET_DECLARE(other, 512);
+   BITSET_ZERO(branch_flag);
+   BITSET_ZERO(other);
+
+   nir_foreach_block(block, main) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_preamble ||
+             nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+            continue;
+         const unsigned base = nir_intrinsic_base(intr);
+         const unsigned halves =
+            MAX2(intr->def.bit_size, 16) * intr->def.num_components / 16;
+         if (base + halves > 512)
+            return false;
+         if (intr->def.bit_size == 1 && intr->def.num_components == 1 &&
+             !(base & 1) && base + 2 <= 512) {
+            nir_foreach_use_including_if(use, &intr->def) {
+               if (nir_src_is_if(use)) {
+                  BITSET_SET(branch_flag, base);
+                  break;
+               }
+            }
+         } else {
+            BITSET_SET_RANGE(other, base, base + halves - 1);
+         }
+      }
+   }
+
+   if (BITSET_IS_EMPTY(branch_flag))
+      return false;
+
+   nir_foreach_block(block, pre) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_preamble ||
+             nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+            continue;
+         const unsigned base = nir_intrinsic_base(intr);
+         nir_def *val = intr->src[0].ssa;
+         const unsigned halves =
+            MAX2(val->bit_size, 16) * val->num_components / 16;
+         if (base + halves > 512)
+            return false;
+         if (val->bit_size != 1 || val->num_components != 1)
+            BITSET_SET_RANGE(other, base, base + halves - 1);
+      }
+   }
+
+   for (unsigned base = 0; base < 512; base += 2) {
+      if (BITSET_TEST(branch_flag, base) &&
+          (BITSET_TEST(other, base) || BITSET_TEST(other, base + 1)))
+         BITSET_CLEAR(branch_flag, base);
+   }
+   if (BITSET_IS_EMPTY(branch_flag))
+      return false;
+
+   BITSET_DECLARE(widened, 512);
+   BITSET_ZERO(widened);
+   nir_foreach_block(block, pre) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_preamble ||
+             nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+            continue;
+         const unsigned base = nir_intrinsic_base(intr);
+         if (!BITSET_TEST(branch_flag, base))
+            continue;
+         nir_def *val = intr->src[0].ssa;
+         if (val->bit_size != 1 || val->num_components != 1)
+            continue;
+         nir_builder b = nir_builder_at(nir_before_instr(instr));
+         nir_src_rewrite(&intr->src[0],
+                         nir_bcsel(&b, val, nir_imm_int(&b, 1),
+                                   nir_imm_int(&b, 0)));
+         BITSET_SET(widened, base);
+      }
+   }
+   if (BITSET_IS_EMPTY(widened))
+      return false;
+
+   nir_foreach_block(block, main) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_preamble ||
+             nir_intrinsic_preamble_class(intr) != nir_preamble_class_general)
+            continue;
+         const unsigned base = nir_intrinsic_base(intr);
+         if (!BITSET_TEST(widened, base))
+            continue;
+         nir_builder b = nir_builder_at(nir_after_instr(instr));
+         intr->def.bit_size = 32;
+         nir_def *cmp = nir_ine_imm(&b, &intr->def, 0);
+         nir_def_rewrite_uses_after(&intr->def, cmp);
+      }
+   }
+
+   nir_foreach_function_impl(impl, nir)
+      nir_progress(impl == pre || impl == main, impl,
+                   nir_metadata_control_flow);
+   return true;
+}
+
 bool
-agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
-                     bool agx3c,
-                     const nir_opt_peephole_select_options *flatten)
+agx_nir_opt_preamble_ex(nir_shader *nir, unsigned *sizes, bool g17p,
+                        bool agx3c, bool agx3d,
+                        const nir_opt_peephole_select_options *flatten)
 {
    bool progress = false;
    nir_opt_preamble_options options = preamble_options;
@@ -1266,12 +1417,16 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
     * for uniform coordinates. Keep their dependent expressions there too;
     * invariant ALU and buffer loads remain eligible for the CProg. */
    options.no_textures = agx3c;
+   const bool agx3c_non_g18g = agx3c && !agx3d;
    if (g17p) {
       options.def_size = def_size_agx3;
       /* The G17P uniform fabs cost is not an M5 witness; keep the
        * generic instruction cost there. */
       options.instr_cost_cb = agx3c ? instr_cost_agx3c : instr_cost_g17p;
-      options.rewrite_cost_cb = agx3c ? rewrite_cost_agx3c : rewrite_cost_g17p;
+      options.rewrite_cost_cb = agx3c_non_g18g
+                                   ? rewrite_cost_agx3c
+                                   : (agx3c ? rewrite_cost_agx3d
+                                            : rewrite_cost_g17p);
    }
    /* The AGX3B encoding: the uniform file the preamble fills is the
     * encoding's. */
@@ -1285,6 +1440,10 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
    } else if (agx3c) {
       nir_divergence_analysis(nir);
       options.avoid_instr_cb = agx3c_avoid_zero_hi_pack;
+      if (agx3c_non_g18g) {
+         branches = surviving_branches(nir, &options, sizes, flatten);
+         options.cb_data = branches;
+      }
    }
    bool speculative = false;
    struct set *promoted_speculative = NULL;
@@ -1321,6 +1480,8 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
 
    if (progress && g17p)
       NIR_PASS(_, nir, agx_nir_export_select_flags_as_halves, false);
+   if (progress && agx3c_non_g18g)
+      NIR_PASS(_, nir, widen_agx3c_branch_flag_exports);
    if (progress && g17p && !agx3c)
       NIR_PASS(_, nir, widen_half_exports);
 
@@ -1338,6 +1499,14 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
 
    _mesa_set_destroy(branches, NULL);
    return progress;
+}
+
+bool
+agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g17p,
+                     bool agx3c,
+                     const nir_opt_peephole_select_options *flatten)
+{
+   return agx_nir_opt_preamble_ex(nir, sizes, g17p, agx3c, false, flatten);
 }
 
 /* General preamble exports are read through load_preamble, or implicitly as
@@ -1762,7 +1931,7 @@ if_depth(const nir_instr *instr)
  * otherwise UINT_MAX.
  */
 static unsigned
-sample_handle_depth(const nir_def *def, bool load_bases)
+sample_handle_depth(const nir_def *def, bool load_bases, bool store_bases)
 {
    unsigned depth = UINT_MAX;
    if (def->bit_size != 64 || def->num_components != 1)
@@ -1775,6 +1944,13 @@ sample_handle_depth(const nir_def *def, bool load_bases)
          if (load_bases && use == &intr->src[0] &&
              (intr->intrinsic == nir_intrinsic_load_constant_agx ||
               intr->intrinsic == nir_intrinsic_load_agx))
+            depth = MIN2(depth, if_depth(parent));
+         if (store_bases &&
+             ((use == &intr->src[1] &&
+               intr->intrinsic == nir_intrinsic_store_agx) ||
+              (use == &intr->src[0] &&
+               (intr->intrinsic == nir_intrinsic_global_atomic_agx ||
+                intr->intrinsic == nir_intrinsic_global_atomic_swap_agx))))
             depth = MIN2(depth, if_depth(parent));
          continue;
       }
@@ -1806,7 +1982,7 @@ sample_handle_depth(const nir_def *def, bool load_bases)
  */
 static unsigned
 flag_use_weight(const nir_def *def, bool branches, bool selects,
-                bool through_compare)
+                bool reg_cmp_flags, bool through_compare)
 {
    unsigned weight = 0;
    nir_foreach_use_including_if(use, def) {
@@ -1823,6 +1999,12 @@ flag_use_weight(const nir_def *def, bool branches, bool selects,
       if (parent->type != nir_instr_type_alu)
          continue;
       nir_alu_instr *alu = nir_instr_as_alu(parent);
+      if (reg_cmp_flags && alu->op == nir_op_mov && through_compare &&
+          alu->def.num_components == 1 && alu->def.bit_size <= 32) {
+         weight +=
+            flag_use_weight(&alu->def, branches, selects, reg_cmp_flags, true);
+         continue;
+      }
       if (alu->op == nir_op_bcsel) {
          if (selects && use == &alu->src[0].src)
             weight += in_loop(parent->block) ? 8 : 1;
@@ -1833,8 +2015,18 @@ flag_use_weight(const nir_def *def, bool branches, bool selects,
          continue;
 
       const unsigned other = use == &alu->src[0].src ? 1 : 0;
-      if (!nir_src_is_const(alu->src[other].src))
+      if (!nir_src_is_const(alu->src[other].src)) {
+         /* AGX3C native reg/uniform CF compare (`if_icmp r32, u32`) reads
+          * aligned 32-bit low uniforms without a copy. */
+         if (reg_cmp_flags && branches && def->bit_size == 32 &&
+             alu->src[other].src.ssa->bit_size == 32 &&
+             (alu->op == nir_op_ieq || alu->op == nir_op_ine ||
+              alu->op == nir_op_ilt || alu->op == nir_op_ige ||
+              alu->op == nir_op_ult || alu->op == nir_op_uge))
+            weight += flag_use_weight(&alu->def, branches, false,
+                                      reg_cmp_flags, false);
          continue;
+      }
       const nir_alu_type type = nir_alu_type_get_base_type(
          nir_op_infos[alu->op].input_types[other]);
       const uint64_t bits = nir_src_comp_as_uint(
@@ -1844,7 +2036,8 @@ flag_use_weight(const nir_def *def, bool branches, bool selects,
                                 : (type == nir_type_int ||
                                    type == nir_type_uint) && bits <= 255;
       if (small)
-         weight += flag_use_weight(&alu->def, branches, selects, false);
+         weight +=
+            flag_use_weight(&alu->def, branches, selects, reg_cmp_flags, false);
    }
    return weight;
 }
@@ -1886,7 +2079,8 @@ bool
 agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
                                    unsigned exports_end,
                                    unsigned *allocated_inout, bool load_bases,
-                                   bool branch_flags, bool select_flags)
+                                   bool store_bases, bool branch_flags,
+                                   bool select_flags, bool reg_cmp_flags)
 {
    const unsigned allocated = *allocated_inout;
    if (!nir_shader_get_entrypoint(nir)->preamble || allocated > 512 ||
@@ -1948,11 +2142,12 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
                    nir_preamble_class_general) {
                base = nir_intrinsic_base(intr);
                size = MAX2(intr->def.bit_size, 16) * intr->def.num_components / 16;
-               depth = sample_handle_depth(&intr->def, load_bases);
-               if (intr->def.num_components == 1 && intr->def.bit_size <= 32 &&
+               depth = sample_handle_depth(&intr->def, load_bases, store_bases);
+               if ((reg_cmp_flags || intr->def.num_components == 1) &&
+                   intr->def.bit_size <= 32 &&
                    (branch_flags || select_flags))
                   flag = flag_use_weight(&intr->def, branch_flags,
-                                         select_flags, true);
+                                         select_flags, reg_cmp_flags, true);
             } else if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
                        intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
                base = nir_intrinsic_desc_set(intr);

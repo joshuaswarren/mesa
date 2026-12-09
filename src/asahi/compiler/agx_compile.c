@@ -15086,8 +15086,8 @@ pre_preamble:
       if (sizes[2] == 0)
          sizes[2]++;
 
-      NIR_PASS(pre_fuse_dirty, nir, agx_nir_opt_preamble, sizes,
-               byte_indices || m5, m5, &peephole_select_options);
+      NIR_PASS(pre_fuse_dirty, nir, agx_nir_opt_preamble_ex, sizes,
+               byte_indices || m5, m5, g18_scans, &peephole_select_options);
 
       *preamble_size = sizes[0];
 
@@ -15747,10 +15747,165 @@ static int64_t agx3_ordered_load_address(const agx_instr *I);
  * keeps their consumers attached to the correct result and no serialization
  * is introduced. */
 static bool
+agx3_order_barrier_instr(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_IMAGE_LOAD:
+      return I->coherent;
+   case AGX_OPCODE_LOCAL_LOAD:
+   case AGX_OPCODE_SPLIT:
+      return false;
+   case AGX_OPCODE_GET_SR:
+      return I->sr == AGX_SR_INPUT_SAMPLE_MASK ||
+             I->sr == AGX_SR_COVERAGE_MASK;
+   case AGX_OPCODE_UNIFORM_STORE:
+   case AGX_OPCODE_BEGIN_CF:
+   case AGX_OPCODE_EXPORT:
+   case AGX_OPCODE_STOP:
+   case AGX_OPCODE_TRAP:
+      return true;
+   default:
+      return agx_opcodes_info[I->op].schedule_class != AGX_SCHEDULE_CLASS_NONE;
+   }
+}
+
+/* On AGX3C (non-G18G), scoreboard assignment (agx3_fill_slot_load_order)
+ * inserts a hard wait whenever a same-(base, idx) non-coherent device load
+ * issues at a lower byte offset than an earlier in-flight load. Move any
+ * strictly lower disjoint load ahead of its earliest higher same-(base, idx)
+ * peer within a bounded window (24 non-SPLIT instructions) with no intervening
+ * memory/ordering barrier. Because both loads share the exact same SSA base
+ * and index, the moved load's operands already dominate the target position. */
+static bool
+agx3c_order_device_loads(agx_context *ctx)
+{
+   struct tracked_load {
+      agx_instr *I;
+      unsigned pos;
+      uint32_t ssa_vals[4];
+      uint8_t nr_vals;
+   };
+
+   bool progress = false;
+   agx_foreach_block(ctx, block) {
+      struct tracked_load live[32];
+      unsigned n_live = 0;
+      unsigned pos = 0;
+
+      agx_foreach_instr_in_block_safe(block, I) {
+         if (agx3_order_barrier_instr(I)) {
+            n_live = 0;
+            pos++;
+            continue;
+         }
+         if (I->op == AGX_OPCODE_SPLIT) {
+            if (I->nr_srcs == 1 && I->src[0].type == AGX_INDEX_NORMAL) {
+               const uint32_t sv = I->src[0].value;
+               for (unsigned i = 0; i < n_live; ++i) {
+                  if (live[i].nr_vals == 1 && live[i].ssa_vals[0] == sv) {
+                     uint8_t k = 0;
+                     agx_foreach_ssa_dest(I, d) {
+                        if (k < ARRAY_SIZE(live[i].ssa_vals))
+                           live[i].ssa_vals[k++] = I->dest[d].value;
+                     }
+                     live[i].nr_vals = k;
+                  }
+               }
+            }
+            continue;
+         }
+
+         /* Retire any tracked load whose result is consumed by I: the hardware
+          * scoreboard waits on that load at I, so hoisting a later load ahead
+          * of it would only lengthen live ranges without avoiding a wait. */
+         if (n_live) {
+            agx_foreach_ssa_src(I, s) {
+               const uint32_t sv = I->src[s].value;
+               unsigned dst_idx = 0;
+               for (unsigned i = 0; i < n_live; ++i) {
+                  bool consumed = false;
+                  for (unsigned k = 0; k < live[i].nr_vals; ++k) {
+                     if (live[i].ssa_vals[k] == sv) {
+                        consumed = true;
+                        break;
+                     }
+                  }
+                  if (!consumed)
+                     live[dst_idx++] = live[i];
+               }
+               n_live = dst_idx;
+               if (!n_live)
+                  break;
+            }
+         }
+
+         const unsigned cur_pos = pos++;
+         if (I->op != AGX_OPCODE_DEVICE_LOAD || I->coherent ||
+             I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+             I->nr_srcs != 2)
+            continue;
+
+         int64_t lo, hi;
+         unsigned sh;
+         if (!agx3_device_load_byte_range(I, &lo, &hi, &sh))
+            continue;
+
+         int target = -1;
+         for (unsigned i = 0; i < n_live; ++i) {
+            if (cur_pos - live[i].pos > 24u)
+               continue;
+            if (agx3_device_load_strictly_below(I, live[i].I)) {
+               target = (int)i;
+               break;
+            }
+         }
+
+         struct tracked_load entry = {
+            .I = I,
+            .pos = target >= 0 ? live[target].pos : cur_pos,
+            .ssa_vals = { I->dest[0].value },
+            .nr_vals = 1,
+         };
+
+         if (target >= 0) {
+            list_del(&I->link);
+            list_addtail(&I->link, &live[target].I->link);
+            if (n_live < ARRAY_SIZE(live)) {
+               memmove(&live[target + 1], &live[target],
+                       (n_live - target) * sizeof(live[0]));
+               live[target] = entry;
+               n_live++;
+            } else {
+               live[target] = entry;
+            }
+            progress = true;
+         } else {
+            if (n_live == ARRAY_SIZE(live)) {
+               memmove(&live[0], &live[1], (n_live - 1) * sizeof(live[0]));
+               n_live--;
+            }
+            live[n_live++] = entry;
+         }
+      }
+   }
+
+   return progress;
+}
+
+bool
 agx3_order_fragment_device_loads(agx_context *ctx)
 {
    if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return false;
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+       (ctx->stage == MESA_SHADER_VERTEX ||
+        ctx->stage == MESA_SHADER_FRAGMENT ||
+        ctx->stage == MESA_SHADER_COMPUTE))
+      return agx3c_order_device_loads(ctx);
    if (ctx->stage != MESA_SHADER_FRAGMENT &&
        !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
          (ctx->stage == MESA_SHADER_VERTEX ||
@@ -16224,7 +16379,12 @@ agx3_order_fragment_device_loads_after_ra(agx_context *ctx)
 {
    if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return;
-   if (ctx->stage != MESA_SHADER_FRAGMENT &&
+   const bool agx3c_gen = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                          !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+                          (ctx->stage == MESA_SHADER_VERTEX ||
+                           ctx->stage == MESA_SHADER_FRAGMENT ||
+                           ctx->stage == MESA_SHADER_COMPUTE);
+   if (!agx3c_gen && ctx->stage != MESA_SHADER_FRAGMENT &&
        !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
          (ctx->stage == MESA_SHADER_VERTEX ||
           ctx->stage == MESA_SHADER_COMPUTE)))
@@ -16239,18 +16399,33 @@ agx3_order_fragment_device_loads_after_ra(agx_context *ctx)
                break;
 
             agx_instr *next = list_entry(I->link.next, agx_instr, link);
-            if (!agx3_ordered_load_candidate(I) ||
-                !agx3_ordered_load_candidate(next) ||
-                !agx_is_equiv(I->src[0], next->src[0]) ||
-                agx3_ordered_load_address(I) <=
-                   agx3_ordered_load_address(next) ||
-                !agx3_loads_independent(I, next))
+            bool swap = false;
+            if (agx3c_gen) {
+               swap = I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent &&
+                      next->op == AGX_OPCODE_DEVICE_LOAD && !next->coherent &&
+                      I->nr_dests == 1 && I->nr_srcs == 2 &&
+                      next->nr_dests == 1 && next->nr_srcs == 2 &&
+                      agx3_device_load_strictly_below(next, I) &&
+                      agx3_loads_independent(I, next);
+            } else {
+               swap = agx3_ordered_load_candidate(I) &&
+                      agx3_ordered_load_candidate(next) &&
+                      agx_is_equiv(I->src[0], next->src[0]) &&
+                      agx3_ordered_load_address(I) >
+                         agx3_ordered_load_address(next) &&
+                      agx3_loads_independent(I, next);
+            }
+            if (!swap)
                continue;
 
-            /* The later load is now the last use of a shared base */
-            const bool kill = next->src[0].kill;
-            next->src[0].kill = I->src[0].kill;
-            I->src[0].kill = kill;
+            /* The later load is now the last use of any shared source */
+            for (unsigned s = 0; s < 2; ++s) {
+               if (agx_is_equiv(I->src[s], next->src[s])) {
+                  const bool kill = next->src[s].kill;
+                  next->src[s].kill = I->src[s].kill;
+                  I->src[s].kill = kill;
+               }
+            }
 
             list_del(&next->link);
             list_addtail(&next->link, &I->link);
@@ -23968,24 +24143,25 @@ agx_compile_shader_nir_internal(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_opt_dce);
       /* The launch's copies, if any, sit above every export. On AGX3B, device
        * loads, stores, and atomics all read four-half-aligned bases across
-       * u0..u508, so keep the low uniform file uncrowded for texture/sampler
-       * handles and branch/select flags. */
+       * u0..u508. On AGX3C, device loads read u0..u508 directly while device
+       * stores and atomics require u0..u252, so place store/atomic bases low
+       * without crowding the low file with load bases. */
       unsigned push_count = info->push_count;
-      const bool place_load_bases_low =
+      const bool place_store_bases_low =
          key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d;
       /* Branch flags compare in place from the low file on both AGX3
-       * encodings (M5 in compute programs only, agx_lower_uniform_sources);
-       * select flags on the AGX3B encoding. */
+       * encodings (AGX3C !emit_agx3d across all stages); select flags on
+       * AGX3B. */
       const bool place_branch_flags_low =
          is_agx3b ||
          (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          nir->info.stage == MESA_SHADER_COMPUTE);
+          (!key->dev.emit_agx3d || nir->info.stage == MESA_SHADER_COMPUTE));
       NIR_PASS(post_opt_progress, nir, agx_nir_place_preamble_handles_low,
                key->reserved_preamble,
                info->agx3_uniform_dma_count ? info->agx3_uniform_dma[0].dest
                                             : push_count,
-               &push_count, place_load_bases_low, place_branch_flags_low,
-               is_agx3b);
+               &push_count, false, place_store_bases_low,
+               place_branch_flags_low, is_agx3b, place_store_bases_low);
       info->push_count = push_count;
       if ((is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           !key->dev.emit_agx3d) {

@@ -96,7 +96,7 @@ TEST(PreambleHandlePlacement, LoadBasesMoveBelowTheHandleLimit)
       unsigned allocated = sizes[0];
       EXPECT_EQ(agx_nir_place_preamble_handles_low(b.shader, 8, allocated,
                                                    &allocated, load_bases,
-                                                   false, false),
+                                                   false, false, false, false),
                 load_bases);
       nir_validate_shader(b.shader, "after load base placement");
 
