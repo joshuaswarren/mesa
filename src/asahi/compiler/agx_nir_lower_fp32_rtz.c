@@ -26,8 +26,9 @@
  *   r = ffma(x, y, z) using three disjoint scaling regimes (scale down by
  *   2^-32 when |x*y| >= 2^60, scale up by 2^80 when max(|x*y|, |z|) < 2^-20,
  *   unscaled otherwise), a direct sign shortcut when |x*y| << ulp(z) so r == z
- *   and error == x*y, and a 4-TwoSum exact sign chain over (p_s, z_eff, -r_s,
- *   e_p) where at least one of (t2, u2) is zero by Sterbenz's lemma.
+ *   and error == x*y (zero when the ALU flushed a denormal x or y), and a
+ *   4-TwoSum exact sign chain over (p_s, z_eff, -r_s, e_p) where at least one
+ *   of (t2, u2) is zero by Sterbenz's lemma.
  * - u2f32 / i2f32 (32-bit int): convert via hardware RTNE and step back 1 ULP
  *   when the round-trip f2u32(r) exceeds the input (or r == 2^32); signed
  *   converts |i| as uint32 (handling INT32_MIN) and restores the sign bit.
@@ -60,9 +61,9 @@ is_inf_f32(nir_builder *b, nir_def *x)
 }
 
 static nir_def *
-is_nonzero_f32_bits(nir_builder *b, nir_def *x, bool ftz32)
+is_nonzero_f32_bits(nir_builder *b, nir_def *x, bool denorm_is_zero)
 {
-   uint32_t mask = ftz32 ? 0x7f800000u : 0x7fffffffu;
+   uint32_t mask = denorm_is_zero ? 0x7f800000u : 0x7fffffffu;
    return nir_ine_imm(b, nir_iand_imm(b, x, mask), 0);
 }
 
@@ -145,9 +146,14 @@ lower_fp32_rtz_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       return false;
 
    const uint32_t saved_ctrl = b->fp_math_ctrl;
-   const bool ftz32 =
-      nir_is_denorm_flush_to_zero(b->shader->info.float_controls_execution_mode,
-                                  32);
+   /* The fp32 ALU flushes denormal operands to zero, with or without
+    * DenormFlushToZero(32). Under DenormPreserve(32),
+    * agx_nir_lower_denorm_preserve() has already run and took operations
+    * with a denormal operand down its exact integer path, so the native
+    * operations lowered here have normal or zero operands there. */
+   const bool operand_flush =
+      !nir_is_denorm_preserve(b->shader->info.float_controls_execution_mode,
+                              32);
    b->cursor = nir_before_instr(&alu->instr);
    b->fp_math_ctrl = nir_fp_no_fast_math;
 
@@ -309,9 +315,11 @@ lower_fp32_rtz_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
       nir_def *err_chain = nir_bcsel(b, nir_iand(b, tiny_z, err_zero), z, err_sum);
 
       nir_def *r_nz = nir_ine_imm(b, nir_iand_imm(b, r, 0x7fffffffu), 0);
+      /* r is the native ffma, which flushed a denormal x or y to zero: then
+       * x * y contributed nothing to r and nothing to step back. */
       nir_def *xy_nz =
-         nir_iand(b, is_nonzero_f32_bits(b, x, ftz32),
-                  is_nonzero_f32_bits(b, y, ftz32));
+         nir_iand(b, is_nonzero_f32_bits(b, x, operand_flush),
+                  is_nonzero_f32_bits(b, y, operand_flush));
       nir_def *tiny_opp = nir_iand(
          b, nir_iand(b, r_nz, xy_nz),
          nir_ine_imm(b,
