@@ -244,3 +244,62 @@ TEST(AGX3SharedFence, FenceIsTheBarrierWithoutRendezvous)
       EXPECT_EQ(memcmp(bar.bytes, r.bytes, 6), 0) << r.encoding;
    }
 }
+
+/* nir_fence_mem_to_tex_agx may sit inside divergent control flow (e.g. bounds
+ * checks or subgroup-divergent image atomics). On both AGX3B and AGX3C it must
+ * emit the non-rendezvous (f29=0) DEVICE_FENCE + TEXTURE_FENCE_WAIT pair,
+ * never the workgroup-rendezvous DEVICE or TEXTURE barriers. */
+TEST(AGX3SharedFence, FenceMemToTexIsNoRendezvous)
+{
+   for (const auto &t : targets) {
+      SCOPED_TRACE(::testing::Message() << "chip=" << t.chip);
+
+      const auto dev_fence =
+         scope_fields(t.encoding, AGX3_BARRIER_SCOPE_DEVICE_FENCE);
+      ASSERT_FALSE(dev_fence.empty());
+      EXPECT_EQ(dev_fence.count(29), 0u);
+      for (unsigned w = 0; w < 2; ++w) {
+         const auto tex_fence =
+            scope_fields(t.encoding, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT, w);
+         ASSERT_FALSE(tex_fence.empty());
+         EXPECT_EQ(tex_fence.count(29), 0u);
+      }
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fence_mem_to_tex");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 512;
+
+      nir_def *i = nir_load_local_invocation_index(&b);
+      nir_if *nif = nir_push_if(&b, nir_ult_imm(&b, i, 32));
+      nir_store_shared(&b, i, nir_ishl_imm(&b, i, 2), .align_mul = 4);
+      nir_fence_mem_to_tex_agx(&b);
+      nir_store_shared(&b, nir_imm_int(&b, 1),
+                       nir_iadd_imm(&b, nir_ishl_imm(&b, i, 2), 256),
+                       .align_mul = 4);
+      nir_pop_if(&b, nif);
+
+      agx_preprocess_nir_native(b.shader, t.chip);
+      agx_shader_key key = {};
+      key.dev.chip = t.chip;
+      key.dev.encoding = t.encoding;
+      key.reserved_preamble = 8;
+      key.no_preamble = true;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+
+      EXPECT_EQ(occurrences(part, t.encoding, AGX3_BARRIER_SCOPE_DEVICE), 0);
+      EXPECT_EQ(occurrences(part, t.encoding, AGX3_BARRIER_SCOPE_TEXTURE), 0);
+      EXPECT_EQ(occurrences(part, t.encoding, AGX3_BARRIER_SCOPE_DEVICE_FENCE),
+                1);
+      EXPECT_EQ(
+         occurrences(part, t.encoding, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT),
+         1);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
