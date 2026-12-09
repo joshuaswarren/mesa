@@ -511,6 +511,35 @@ check_m5_layered_storage_compression(struct hk_physical_device *pdev)
    assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
    hk_DestroyImage(device, image, NULL);
 
+   /* M5 R32_SFLOAT storage image compression must turn off whenever any
+    * sparseImageFloat32Atomic* feature is enabled (hk_float_image_atomics()). */
+   VkImageCreateInfo r32f = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R32_SFLOAT,
+      .extent = { 128, 128, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   assert(hk_CreateImage(device, &r32f, NULL, &image) == VK_SUCCESS);
+   assert(hk_image_from_handle(image)->planes[0].layout.compressed == expect_m5);
+   hk_DestroyImage(device, image, NULL);
+
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      dev->vk.enabled_features.sparseImageFloat32Atomics = (mode == 0);
+      dev->vk.enabled_features.sparseImageFloat32AtomicAdd = (mode == 1);
+      dev->vk.enabled_features.sparseImageFloat32AtomicMinMax = (mode == 2);
+      assert(hk_CreateImage(device, &r32f, NULL, &image) == VK_SUCCESS);
+      assert(!hk_image_from_handle(image)->planes[0].layout.compressed);
+      hk_DestroyImage(device, image, NULL);
+   }
+   dev->vk.enabled_features.sparseImageFloat32Atomics = false;
+   dev->vk.enabled_features.sparseImageFloat32AtomicAdd = false;
+   dev->vk.enabled_features.sparseImageFloat32AtomicMinMax = false;
+
    vk_object_base_finish(&dev->vk.base);
    vk_object_base_finish(&instance.vk.base);
    pdev->vk.instance = NULL;
