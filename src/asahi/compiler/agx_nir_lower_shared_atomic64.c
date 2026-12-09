@@ -30,6 +30,13 @@
  * inside the acquired branch of the same iteration, so lanes in the same
  * subgroup targeting the same lock slot simply retry on the next iteration
  * after the winner unlocks and breaks out.
+ *
+ * Task payload memory is workgroup-private like threadgroup memory, so its
+ * 64-bit integer atomics and ACCESS_ATOMIC 64-bit loads/stores take the same
+ * locks. The protected accesses stay task payload loads and stores. Run this
+ * before a backend moves the payload to device memory (M5 native task
+ * shaders): payload atomics then become device atomics, which have no 64-bit
+ * form on AGX3 either.
  */
 
 #define AGX_SHARED_ATOMIC64_MAX_LOCKS      64u
@@ -57,17 +64,35 @@ is_int_atomic_op(nir_atomic_op op)
 }
 
 static bool
+is_task_payload_access(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_task_payload_atomic:
+   case nir_intrinsic_task_payload_atomic_swap:
+   case nir_intrinsic_load_task_payload:
+   case nir_intrinsic_store_task_payload:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
 is_shared_atomic64(const nir_intrinsic_instr *intr)
 {
    switch (intr->intrinsic) {
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_shared_atomic_swap:
+   case nir_intrinsic_task_payload_atomic:
+   case nir_intrinsic_task_payload_atomic_swap:
       return intr->def.bit_size == 64 &&
              is_int_atomic_op(nir_intrinsic_atomic_op(intr));
    case nir_intrinsic_load_shared:
+   case nir_intrinsic_load_task_payload:
       return intr->def.bit_size == 64 &&
              (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
    case nir_intrinsic_store_shared:
+   case nir_intrinsic_store_task_payload:
       return nir_src_bit_size(intr->src[0]) == 64 &&
              (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
    default:
@@ -109,13 +134,47 @@ choose_lock_count(const nir_shader *shader, uint32_t lock_base)
    return locks;
 }
 
+/* Orders the protected accesses, task payload ones included, against the
+ * lock. */
 static void
-emit_shared_fence(nir_builder *b, nir_memory_semantics semantics)
+emit_shared_fence(nir_builder *b, nir_memory_semantics semantics,
+                  bool payload)
 {
    nir_barrier(b, .execution_scope = SCOPE_NONE,
                .memory_scope = SCOPE_WORKGROUP,
                .memory_semantics = semantics,
-               .memory_modes = nir_var_mem_shared);
+               .memory_modes = nir_var_mem_shared |
+                               (payload ? nir_var_mem_task_payload : 0));
+}
+
+/* One 32-bit word of the protected 64-bit value. */
+static nir_def *
+load_word(nir_builder *b, bool payload, nir_def *addr)
+{
+   const enum gl_access_qualifier access = ACCESS_COHERENT | ACCESS_VOLATILE;
+   return payload ? nir_load_task_payload(b, 1, 32, addr, .base = 0,
+                                          .align_mul = 4, .access = access)
+                  : nir_load_shared(b, 1, 32, addr, .base = 0, .align_mul = 4,
+                                    .access = access);
+}
+
+static void
+store_value(nir_builder *b, bool payload, nir_def *value, nir_def *addr,
+            nir_def *addr_hi)
+{
+   const enum gl_access_qualifier access = ACCESS_COHERENT | ACCESS_VOLATILE;
+   nir_def *words[2] = {nir_unpack_64_2x32_split_x(b, value),
+                        nir_unpack_64_2x32_split_y(b, value)};
+   nir_def *addrs[2] = {addr, addr_hi};
+   for (unsigned i = 0; i < 2; ++i) {
+      if (payload)
+         nir_store_task_payload(b, words[i], addrs[i], .base = 0,
+                                .write_mask = 1, .align_mul = 4,
+                                .access = access);
+      else
+         nir_store_shared(b, words[i], addrs[i], .base = 0, .write_mask = 1,
+                          .align_mul = 4, .access = access);
+   }
 }
 
 static void
@@ -220,6 +279,14 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
 {
    b->cursor = nir_before_instr(&intr->instr);
 
+   const bool payload = is_task_payload_access(intr);
+   const bool store = intr->intrinsic == nir_intrinsic_store_shared ||
+                      intr->intrinsic == nir_intrinsic_store_task_payload;
+   const bool swap = intr->intrinsic == nir_intrinsic_shared_atomic_swap ||
+                     intr->intrinsic == nir_intrinsic_task_payload_atomic_swap;
+   const bool rmw = intr->intrinsic == nir_intrinsic_shared_atomic ||
+                    intr->intrinsic == nir_intrinsic_task_payload_atomic;
+
    nir_def *addr = nir_get_io_offset_src(intr)->ssa;
    if (addr->bit_size != 32)
       addr = nir_u2u32(b, addr);
@@ -256,42 +323,27 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
 
       nir_if *acquired = nir_push_if(b, nir_ieq_imm(b, prev, 0));
       {
-         emit_shared_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE);
+         emit_shared_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE,
+                           payload);
 
          nir_def *addr_hi = nir_iadd_imm(b, addr, 4);
 
-         if (intr->intrinsic == nir_intrinsic_store_shared) {
-            nir_def *val = intr->src[0].ssa;
-            nir_store_shared(b, nir_unpack_64_2x32_split_x(b, val), addr,
-                             .base = 0, .write_mask = 1, .align_mul = 4,
-                             .access = ACCESS_COHERENT | ACCESS_VOLATILE);
-            nir_store_shared(b, nir_unpack_64_2x32_split_y(b, val), addr_hi,
-                             .base = 0, .write_mask = 1, .align_mul = 4,
-                             .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+         if (store) {
+            store_value(b, payload, intr->src[0].ssa, addr, addr_hi);
          } else {
-            nir_def *lo = nir_load_shared(
-               b, 1, 32, addr, .base = 0, .align_mul = 4,
-               .access = ACCESS_COHERENT | ACCESS_VOLATILE);
-            nir_def *hi = nir_load_shared(
-               b, 1, 32, addr_hi, .base = 0, .align_mul = 4,
-               .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+            nir_def *lo = load_word(b, payload, addr);
+            nir_def *hi = load_word(b, payload, addr_hi);
             old_val = nir_pack_64_2x32_split(b, lo, hi);
 
-            if (intr->intrinsic == nir_intrinsic_shared_atomic_swap) {
+            if (swap) {
                nir_def *cmp = intr->src[1].ssa;
                nir_def *rep = intr->src[2].ssa;
                nir_if *match = nir_push_if(b, nir_ieq(b, old_val, cmp));
                {
-                  nir_store_shared(b, nir_unpack_64_2x32_split_x(b, rep), addr,
-                                   .base = 0, .write_mask = 1, .align_mul = 4,
-                                   .access = ACCESS_COHERENT | ACCESS_VOLATILE);
-                  nir_store_shared(b, nir_unpack_64_2x32_split_y(b, rep),
-                                   addr_hi, .base = 0, .write_mask = 1,
-                                   .align_mul = 4,
-                                   .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+                  store_value(b, payload, rep, addr, addr_hi);
                }
                nir_pop_if(b, match);
-            } else if (intr->intrinsic == nir_intrinsic_shared_atomic) {
+            } else if (rmw) {
                const nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
                nir_def *rhs = intr->src[1].ssa;
                nir_def *next =
@@ -299,16 +351,12 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
                      ? rhs
                      : nir_build_alu2(b, nir_atomic_op_to_alu(aop), old_val,
                                       rhs);
-               nir_store_shared(b, nir_unpack_64_2x32_split_x(b, next), addr,
-                                .base = 0, .write_mask = 1, .align_mul = 4,
-                                .access = ACCESS_COHERENT | ACCESS_VOLATILE);
-               nir_store_shared(b, nir_unpack_64_2x32_split_y(b, next), addr_hi,
-                                .base = 0, .write_mask = 1, .align_mul = 4,
-                                .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+               store_value(b, payload, next, addr, addr_hi);
             }
          }
 
-         emit_shared_fence(b, NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE);
+         emit_shared_fence(b, NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE,
+                           payload);
 
          if (use_overflow_locks) {
             nir_global_atomic(b, 32, lock_addr, nir_imm_int(b, 0),
@@ -326,7 +374,7 @@ lower_shared_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
    }
    nir_pop_loop(b, loop);
 
-   if (intr->intrinsic == nir_intrinsic_store_shared) {
+   if (store) {
       nir_instr_remove(&intr->instr);
    } else {
       nir_def_replace(&intr->def, old_val);

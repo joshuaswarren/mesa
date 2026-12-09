@@ -17974,6 +17974,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       hk_m5_task_predicate(nir);
       const bool grid_record =
          hk_m5_task_record(dev->dev.params.features) && !m5_no_grid_record;
+      /* agx_nir_lower_m5_task() moves the payload to device memory, where
+       * payload atomics become device atomics, and AGX3 has no 64-bit ones.
+       * The payload is private to the workgroup like shared memory, so lower
+       * its 64-bit atomics to the shared memory locks first, together with
+       * the shader's 64-bit shared atomics. */
+      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
+               hk_root_descriptor_offset(shared_atomic64_locks));
       if (!agx_chip_g17_m5(dev->dev.chip) ||
           !agx_nir_lower_m5_task(nir,
               hk_m5_task_payload_limit(dev->dev.params.features),
@@ -17986,8 +17993,6 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       const uint32_t payload_size_B =
          (grid_record ? AGX_M5_TASK_RECORD_PAYLOAD_BYTES : 0u) +
          nir->info.task_payload_size;
-      NIR_PASS(_, nir, agx_nir_lower_shared_atomic64_ex,
-               hk_root_descriptor_offset(shared_atomic64_locks));
       if (agx_chip_g17_m5(dev->dev.chip))
          agx_preprocess_nir_m5_chip(nir, dev->dev.chip);
       else
@@ -17996,16 +18001,21 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                              info->robustness, NULL, features, &obj->variants[0],
                              sw_stage, true, NULL, info->set_layout_count,
                              static_set_mask);
-      if (result == VK_SUCCESS) {
-         obj->variants[0].info.writes_external_memory = api_writes_external_memory;
-         /* hk_draw_mesh_native publishes the API grid and draw index to the
-          * object stage's draw root only when it reads them. */
-         obj->variants[0].info.mesh.reads_draw_id = mesh_reads_draw_id;
-         obj->variants[0].info.mesh.reads_num_workgroups =
-            mesh_reads_num_workgroups;
-         obj->variants[0].info.mesh.m5_no_grid_record = m5_no_grid_record;
-         obj->variants[0].info.mesh.payload_size_B = payload_size_B;
+      /* A refused task shader fails the shader creation, as every other
+       * stage does. Kept, it would leave the object without a linked program
+       * and fail only the draw (hk_draw_mesh_native). */
+      if (result != VK_SUCCESS) {
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+         return result;
       }
+      obj->variants[0].info.writes_external_memory = api_writes_external_memory;
+      /* hk_draw_mesh_native publishes the API grid and draw index to the
+       * object stage's draw root only when it reads them. */
+      obj->variants[0].info.mesh.reads_draw_id = mesh_reads_draw_id;
+      obj->variants[0].info.mesh.reads_num_workgroups =
+         mesh_reads_num_workgroups;
+      obj->variants[0].info.mesh.m5_no_grid_record = m5_no_grid_record;
+      obj->variants[0].info.mesh.payload_size_B = payload_size_B;
    } else if (sw_stage == MESA_SHADER_GEOMETRY) {
       struct hk_shader *main_variant = hk_main_gs_variant(obj);
       struct hk_shader *count_variant = hk_count_gs_variant(obj);
