@@ -198,6 +198,9 @@ bool agx_tilebuffer_pack_first_if_fits(struct agx_tilebuffer_layout *tib,
 void agx_tilebuffer_set_samples(struct agx_tilebuffer_layout *tib,
                                 unsigned nr_samples);
 
+void agx_tilebuffer_reset_samples(struct agx_tilebuffer_layout *tib,
+                                  unsigned nr_samples);
+
 bool agx_nir_lower_tilebuffer(struct nir_shader *shader,
                               struct agx_tilebuffer_layout *tib,
                               uint8_t *colormasks, unsigned *bindless_base,
