@@ -99,6 +99,28 @@ if with_tools.contains('drm-shim') and with_asahi_vk and with_tests
     suite : ['asahi'],
   )
 
+  # A Wayland surface is supported exactly when it has a format to list: the
+  # compositor setups of KWin compositing in software, on the M3 Pro identity
+  # where vkcube crashed on one.
+  if with_platform_wayland
+    test(
+      'hk-g15s-wsi-wayland-formats',
+      prog_python,
+      args : [
+        files('../gallium/drivers/asahi/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_wsi_wayland_formats,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=g15s',
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_asahi],
+      suite : ['asahi'],
+    )
+  endif
+
   # HAL200 bind-tail elision / incremental 28B FS PPP update vs non-FS PPP
   # state changes (scissor, viewport, cull mode, depth op, color blend).
   test(
