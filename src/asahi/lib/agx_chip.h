@@ -1573,15 +1573,17 @@ agx_chip_exact_fma32(enum agx_chip chip)
 }
 
 /* Whether agx_nir_lower_denorm_preserve() guarantees FP32 DenormPreserve
- * across every advertised shader stage and encoding: native AGX3 (AGX3B) and
- * M5 (AGX3C), where agx_compile_shader_nir() runs the exact integer lowering
- * unconditionally. AGX2 and bring-up G18G stay off. */
+ * across every advertised shader stage and encoding: native AGX3 (AGX3B),
+ * M5 (AGX3C), G13G (AGX2), and G18G (AGX3D), where agx_compile_shader_nir()
+ * runs the exact integer lowering unconditionally. Other AGX2 parts stay off
+ * until qualified on their hardware. */
 static inline bool
 agx_chip_has_fp32_denorm_preserve(enum agx_chip chip)
 {
    const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
-   return (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
-          agx_chip_native_or_m5(chip);
+   return ((enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+           agx_chip_native_or_m5(chip)) ||
+          chip == AGX_CHIP_G13G || chip == AGX_CHIP_G18G;
 }
 
 /* Whether the sampler state word carries the LOD bias.  The HAL200 and Gen5
