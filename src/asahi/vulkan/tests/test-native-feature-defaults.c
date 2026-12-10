@@ -481,18 +481,18 @@ main(void)
    assert(hk_cmat_robust_ssbo(true, &rs_null_only));
 
    /* VK_EXT_primitive_topology_list_restart::primitiveTopologyPatchListRestart
-    * is enabled on native AGX3 (G15/G16/G17P) and stays off on AGX2 and
-    * HAL300 chips until qualified on their hardware. */
+    * is enabled on native AGX3 (G15/G16/G17P), G13G, G17G, and G18G; other
+    * AGX2 and M5 parts stay off until qualified on their hardware. */
    static const enum agx_chip patch_restart_on[] = {
-      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
-      AGX_CHIP_G17P,
+      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(patch_restart_on); ++i)
       assert(agx_chip_has_patch_list_restart(patch_restart_on[i]));
 
    static const enum agx_chip patch_restart_off[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P, AGX_CHIP_G17G,
-      AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
+      AGX_CHIP_G14X, AGX_CHIP_G15P, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G17D,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(patch_restart_off); ++i)
       assert(!agx_chip_has_patch_list_restart(patch_restart_off[i]));

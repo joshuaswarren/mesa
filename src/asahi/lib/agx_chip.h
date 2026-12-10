@@ -1287,12 +1287,14 @@ agx_chip_has_cooperative_matrix_robust_buffer_access(enum agx_chip chip)
 
 /* Whether Borealis exposes VK_EXT_primitive_topology_list_restart's
  * primitiveTopologyPatchListRestart via libagx_unroll_restart_patches before
- * software tessellation. Qualified on native AGX3 (G15/G16/G17P); AGX2 and
- * HAL300 chips (M5, G18G) stay off until qualified on their hardware. */
+ * software tessellation. Qualified on native AGX3 (G15/G16/G17P), G13G, G17G,
+ * and G18G; other AGX2 and M5 parts stay off until qualified on their
+ * hardware. */
 static inline bool
 agx_chip_has_patch_list_restart(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip);
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G13G ||
+          chip == AGX_CHIP_G17G || chip == AGX_CHIP_G18G;
 }
 
 /* Whether hardware ASTC HDR decode is qualified on this chip: AGX2, native
