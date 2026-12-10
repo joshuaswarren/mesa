@@ -403,8 +403,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       /* Multi-plane 2-plane 4:4:4 formats (8/10/12/16-bit) and 2D array YCbCr
        * views reuse the existing multi-plane descriptor, is_array lowering,
        * and 10/12-bit plane UNORM range restoration paths gated by
-       * agx_chip_has_packed_ycbcr() (native AGX3 and M5); AGX2 and G18G stay
-       * off until qualified on their hardware. */
+       * agx_chip_has_packed_ycbcr() (native AGX3, M5, and G18G); AGX2 stays
+       * off until qualified on its hardware. */
       .EXT_ycbcr_2plane_444_formats = agx_chip_has_packed_ycbcr(dev->chip),
       .EXT_ycbcr_image_arrays = agx_chip_has_packed_ycbcr(dev->chip),
       .EXT_zero_initialize_device_memory = true,
