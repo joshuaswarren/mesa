@@ -17,6 +17,8 @@
  *     separately guarded in the twin, as in a fresh guarded compile.
  *  7. Texel-buffer fetches defer their residency check to the twin.
  *  8. Image-view minLod and sparse-buffer deferral compose in either order.
+ *  9. A storage buffer the shader only writes defers nothing, so its binary
+ *     is the same with and without sparseResidencyBuffer.
  */
 
 #include <stdio.h>
@@ -230,6 +232,42 @@ build_desc_ssbo_store_atomic_compute_shader(void)
                     .atomic_op = nir_atomic_op_iadd);
 
    return b.shader;
+}
+
+/* The shader-object CTS compute shader: each invocation writes its index to a
+ * descriptor-set SSBO it never reads back, so no store takes a residency
+ * guard. */
+static nir_shader *
+build_desc_ssbo_store_only_compute_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5 sparse store-only ssbo");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 16;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 5, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_storage_buffer,
+      .resource_type = nir_resource_type_read_write_storage_buffer);
+   nir_def *addr = nir_load_vulkan_descriptor(
+      &b, 5, 32, idx, .desc_type = nir_descriptor_type_storage_buffer);
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_deref_instr *base = nir_build_deref_cast_with_alignment(
+      &b, addr, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+   nir_store_deref(&b, nir_build_deref_ptr_as_array(&b, base, tid), tid, 1);
+
+   return b.shader;
+}
+
+static void
+serialize_shader(struct hk_device *dev, struct hk_api_shader *shader,
+                 struct blob *blob)
+{
+   blob_init(blob);
+   CHECK(shader->vk.ops->serialize(&dev->vk, &shader->vk, blob));
+   CHECK(!blob->out_of_memory);
 }
 
 /* Two stores to one std430 struct { uint a, b, c; } (stride 12) in a
@@ -807,6 +845,30 @@ check_chip(enum agx_chip chip)
    CHECK(!b_both->sparse_bda_source && !b_both->min_lod_source);
    CHECK(instrs(b_both) == instrs(both_fresh));
    CHECK(instrs(both_fresh) > instrs(lazy_a));
+
+   /* 11. Stores to a storage buffer the shader never reads back take no
+    * residency guard, so the shader defers nothing and keeps no twin source:
+    * its binary is the same with and without sparseResidencyBuffer, as
+    * dEQP-VK.shader_object.binary.device_features.* requires. */
+   p_atomic_set(&pdev->sparse_bda_residency, 0);
+   struct hk_api_shader *write_only = compile_compute_with_layouts(
+      dev, build_desc_ssbo_store_only_compute_shader(), 1, layouts);
+   CHECK(write_only->sparse_bda_source == NULL);
+   CHECK(!write_only->sparse_bda_guarded);
+   dev->vk.enabled_features.sparseResidencyBuffer = false;
+   struct hk_api_shader *write_only_plain = compile_compute_with_layouts(
+      dev, build_desc_ssbo_store_only_compute_shader(), 1, layouts);
+   dev->vk.enabled_features.sparseResidencyBuffer = true;
+   struct blob write_only_blob, write_only_plain_blob;
+   serialize_shader(dev, write_only, &write_only_blob);
+   serialize_shader(dev, write_only_plain, &write_only_plain_blob);
+   CHECK(write_only_blob.size == write_only_plain_blob.size);
+   CHECK(memcmp(write_only_blob.data, write_only_plain_blob.data,
+                write_only_blob.size) == 0);
+   blob_finish(&write_only_plain_blob);
+   blob_finish(&write_only_blob);
+   hk_api_shader_destroy(&dev->vk, &write_only_plain->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &write_only->vk, &dev->vk.alloc);
 
    /* Guarded -> unguarded: what deferral saves until a sparse buffer
     * exists. */

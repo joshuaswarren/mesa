@@ -468,8 +468,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                slot_waited[slot] = true;
       }
       /* Write-after-read through memory: a texture read still in flight may
-       * observe a later image write to the same texel, so the write waits
-       * for those reads even when it does not consume their results. */
+       * observe a later write to the same texel, so the write waits for
+       * those reads even when it does not consume their results. */
       if (I->after_texture_reads) {
          u_foreach_bit(b, texture_read_slots & pending) {
             if (!slot_waited[b + 1]) {

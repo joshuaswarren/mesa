@@ -1398,6 +1398,13 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
     * the stream is the first member's, which the packet only reads. */
    memcpy(cs, first, sizeof(*cs));
    cs->render_resources = resources;
+   /* hk_render_pack_add() gives the render each member's vertex-end and
+    * fragment-end stamps, the first member's included. Copied here too, the
+    * first member's stamps would already hold their slots when it is added,
+    * and the packet would carry them a second time as overflow stamps that
+    * hk_render_pack_runs() never counted. */
+   cs->timestamp.vtx_end = (struct agx_timestamp_req){0};
+   cs->timestamp.end = (struct agx_timestamp_req){0};
    if (elided_diff) {
       if (first->render_pack_elided) {
          cs->cr.bg.main = first->render_pack_full_bg_main;

@@ -90,3 +90,34 @@ hk_g17p_inline_blend_own_layout(const struct agx_shader_part *api,
 
    return !api->info.has_preamble || hk_g17p_cprog_mismatch(api, part);
 }
+
+/* Whether an inline-blend program that keeps the API shader's layout reads
+ * only uniforms the API shader's compile records as read
+ * (agx3_main_uses_root_uniform, agx3_preamble_uses_root_uniform,
+ * agx3_uniform_halfs). The program may read any uniform of the API shader's
+ * window (hk_g17p_mono_layout_mismatch()): without the API main's
+ * uniform-DMA span, it loads those values through the root descriptor
+ * itself. Otherwise the draw must not leave out root ranges because the API
+ * shader does not read them (hk_g17p_graphics_uniform_ranges()). */
+static inline bool
+hk_g17p_inline_blend_reads_recorded(const struct agx_shader_info *api,
+                                    const struct agx_shader_info *part)
+{
+   if (!api->agx3_root_uniform_usage_valid ||
+       !part->agx3_root_uniform_usage_valid ||
+       (part->agx3_main_uses_root_uniform &&
+        !api->agx3_main_uses_root_uniform) ||
+       (part->agx3_preamble_uses_root_uniform &&
+        !api->agx3_preamble_uses_root_uniform))
+      return false;
+
+   if (!api->agx3_uniform_halfs_valid)
+      return true;
+   if (!part->agx3_uniform_halfs_valid)
+      return false;
+   for (unsigned i = 0; i < AGX3_CPROG_INPUT_WORDS; ++i) {
+      if (part->agx3_uniform_halfs[i] & ~api->agx3_uniform_halfs[i])
+         return false;
+   }
+   return true;
+}

@@ -11817,12 +11817,20 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
          else if (!own_layout)
             mono_linked = hk_fast_link_part(dev, true, shader, mono, NULL,
                                             NULL, 0, NULL);
+         /* The API shader's info describes the uniforms read only when the
+          * program runs with its layout and reads no others. */
+         const bool unrecorded_reads =
+            !m5_blend && !own_layout &&
+            !hk_g17p_inline_blend_reads_recorded(&shader->b.info,
+                                                 &mono->info);
          free(mono->binary);
          ralloc_free(mono);
-         if (mono_linked)
+         if (mono_linked) {
             mono_linked->g17p_layout = layout;
-         else
+            mono_linked->g17p_unrecorded_reads = unrecorded_reads;
+         } else {
             hk_g17p_layout_shader_destroy(dev, layout);
+         }
          if (mono_linked) {
             mono_linked->g17p_blend_constant_base =
                key->epilog.blend_constant_base;
