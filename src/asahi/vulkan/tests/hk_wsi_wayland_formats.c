@@ -47,7 +47,13 @@
 #include <vulkan/vulkan.h>
 
 #include "drm-uapi/drm_fourcc.h"
+/* The stable and unstable linux-dmabuf XML define the same zwp_linux_dmabuf_v1
+ * interfaces; only the generated header's name follows the XML file. */
+#if __has_include("linux-dmabuf-v1-server-protocol.h")
+#include "linux-dmabuf-v1-server-protocol.h"
+#else
 #include "linux-dmabuf-unstable-v1-server-protocol.h"
+#endif
 
 #define CHECK(call)                                                            \
    do {                                                                        \

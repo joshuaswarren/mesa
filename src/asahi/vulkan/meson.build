@@ -1798,10 +1798,13 @@ if with_tests
 
   # Serves Wayland itself, so it needs the linux-dmabuf server code.
   if with_platform_wayland
+    # The loader names the protocol 'linux-dmabuf-v1' once it uses the stable XML.
+    _hk_dmabuf_xml = wp_protos.get('linux-dmabuf-v1',
+                                   wp_protos.get('linux-dmabuf-unstable-v1', ''))
     hk_wsi_wayland_formats = executable(
       'hk-wsi-wayland-formats',
       files('tests/hk_wsi_wayland_formats.c'),
-      mod_wl.scan_xml(wp_protos['linux-dmabuf-unstable-v1'],
+      mod_wl.scan_xml(_hk_dmabuf_xml,
                       client : false, server : true,
                       include_core_only : false),
       include_directories : [inc_include],
