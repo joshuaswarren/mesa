@@ -190,22 +190,19 @@ main(void)
 
    /* Vulkan 1.0 variableMultisampleRate splits attachmentless render control
     * streams when rasterizationSamples changes mid-pass. Exposed on native
-    * AGX3 (G15/G16/G17P); AGX2 and HAL300 chips (M5, G18G) stay off until
-    * hardware-verified on their boards. */
+    * AGX3 (G15/G16/G17P), G13G, G17G, and G18G; other AGX2 and M5 parts stay
+    * off until hardware-verified on their boards. */
    static const enum agx_chip native_vmr_chips[] = {
-      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(native_vmr_chips); ++i)
       assert(agx_chip_has_variable_multisample_rate(native_vmr_chips[i]));
-   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G13G));
    assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G14X));
    assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G15P));
-   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17G));
    assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17S));
    assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17C));
    assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G17D));
-   assert(!agx_chip_has_variable_multisample_rate(AGX_CHIP_G18G));
 
    /* Hardware ASTC HDR decode is enabled across AGX2, native AGX3, M5,
     * and AGX3D (G18G). */
