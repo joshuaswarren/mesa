@@ -1264,13 +1264,14 @@ agx_chip_has_storage_image_multisample(enum agx_chip chip)
 /* Whether Borealis exposes Vulkan 1.0 variableMultisampleRate. Attachmentless
  * render passes bind the rasterization sample count per render control stream
  * and split the control stream in hk_flush_gfx_state() whenever a subsequent
- * draw switches rasterizationSamples. Exposed on native AGX3 (G15/G16/G17P);
- * AGX2 and HAL300 chips (M5, G18G) stay gated off until hardware-verified on
- * their boards. */
+ * draw switches rasterizationSamples. Exposed on native AGX3 (G15/G16/G17P),
+ * G13G, G17G, and G18G; other AGX2 and M5 parts stay gated off until
+ * hardware-verified on their boards. */
 static inline bool
 agx_chip_has_variable_multisample_rate(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip);
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G13G ||
+          chip == AGX_CHIP_G17G || chip == AGX_CHIP_G18G;
 }
 
 /* Whether Borealis exposes VK_KHR_cooperative_matrix
