@@ -81,6 +81,22 @@ hk_drm_rebase_prior(struct drm_asahi_cmd_header *h, void *payload,
          barriers[sq] = 0;
       }
    }
+   /* A CDM index that overflowed the submit-wide barrier field may still
+    * fit in this ioctl's local field. Exact priors only cover older ioctls. */
+   if (exact) {
+      if (initial[1] > UINT64_MAX - cdm_before)
+         return false;
+      const uint64_t slice_cdm_base = initial[1] + cdm_before;
+      if (prior[1] > slice_cdm_base) {
+         const uint64_t local = prior[1] - slice_cdm_base;
+         if (local >= DRM_ASAHI_BARRIER_NONE)
+            return false;
+         barriers[1] = barriers[1] == DRM_ASAHI_BARRIER_NONE
+                          ? local
+                          : MAX2(barriers[1], local);
+         prior[1] = slice_cdm_base;
+      }
+   }
    h->vdm_barrier = barriers[0];
    h->cdm_barrier = barriers[1];
    if (exact && h->cmd_type == DRM_ASAHI_CMD_RENDER &&

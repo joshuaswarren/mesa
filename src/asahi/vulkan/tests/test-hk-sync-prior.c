@@ -4396,6 +4396,23 @@ main(void)
    T("legacy split", hk_drm_rebase_prior(&h, &co, 0, 1, base, false));
    T("legacy split old zero", h.cdm_barrier == 0);
 
+   /* CDM 65536 is last in the slice after 65472 CDMs. An absolute
+    * dependency on another CDM in that slice must become local. */
+   const uint64_t zero_base[2] = {0, 0};
+   const unsigned slice_base = 65472;
+   const uint64_t in_slice_priors[] = {65535, 65500};
+   h.size = sizeof(co);
+   h.vdm_barrier = DRM_ASAHI_BARRIER_NONE;
+   for (unsigned i = 0; i < ARRAY_SIZE(in_slice_priors); ++i) {
+      h.cdm_barrier = i == 0 ? DRM_ASAHI_BARRIER_NONE : slice_base + 10;
+      co.prior_cdm = in_slice_priors[i];
+      T("in-slice absolute CDM dependency rebases",
+        hk_drm_rebase_prior(&h, &co, 0, slice_base, zero_base, true));
+      T("in-slice absolute CDM dependency folds into local barrier",
+        h.cdm_barrier == in_slice_priors[i] - slice_base &&
+        co.prior_cdm == slice_base);
+   }
+
    /* Sparse maintenance contributes exactly one hardware ordinal before app
     * streams. */
    q = new_queue(true);
@@ -4823,6 +4840,21 @@ main(void)
       T("floor: in-submission wait kept",
         r2->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
         r2->sync.resolved.prior[HK_SYNC_VDM] >= floor_vdm);
+
+      /* A render that samples images in its vertex half takes a vertex
+       * prefix from the image bloom alone; the floor still applies to it. */
+      struct hk_cmd_buffer *vi = new_cmd();
+      struct hk_cs *v = add(vi, false);
+      hk_sync_vertex_images_bloom(vi, v, 1);
+      q->sync.wait_floor[HK_SYNC_VDM] = floor_vdm;
+      q->sync.wait_floor[HK_SYNC_CDM] = floor_cdm;
+      T("floor: vertex-image consumer resolves", submit(q, vi));
+      memset(q->sync.wait_floor, 0, sizeof(q->sync.wait_floor));
+      T("floor: vertex-image render waits through the producer in both halves",
+        v->sync.resolved.prior[HK_SYNC_VDM] >= floor_vdm &&
+        v->sync.resolved.prior[HK_SYNC_CDM] >= floor_cdm &&
+        v->sync.resolved.prior_ta[HK_SYNC_VDM] >= floor_vdm &&
+        v->sync.resolved.prior_ta[HK_SYNC_CDM] >= floor_cdm);
 
       /* Deferred host flush on a barrier-only submission also respects
        * wait_floor when no stream ran on either subqueue. */
