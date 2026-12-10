@@ -212,9 +212,9 @@ test_gen9_interchange(void)
    }
 }
 
-/* AGX_CAP_VARYING_OUTPUT_128 is enabled on G15G, G15S, G16G, G17P, and M5 (128
- * components, 125 user UVS words, 139 total UVS words). Other chips keep the
- * 116-component / 128-word cap until verified on their hardware. */
+/* AGX_CAP_VARYING_OUTPUT_128 is enabled on G15G, G15S, G16G, G17P, M5, and
+ * G18G (128 components, 125 user UVS words, 139 total UVS words). Other chips
+ * keep the 116-component / 128-word cap until verified on their hardware. */
 static void
 test_varying_output_128(void)
 {
@@ -224,7 +224,7 @@ test_varying_output_128(void)
          c == AGX_CHIP_G15G || c == AGX_CHIP_G15S || c == AGX_CHIP_G16G ||
          c == AGX_CHIP_G17P ||
          c == AGX_CHIP_G17G || c == AGX_CHIP_G17S || c == AGX_CHIP_G17C ||
-         c == AGX_CHIP_G17D;
+         c == AGX_CHIP_G17D || c == AGX_CHIP_G18G;
       CHECK_CHIP(agx_chip_has_cap(c, AGX_CAP_VARYING_OUTPUT_128) == expected, c);
       CHECK_CHIP(agx_chip_max_vgt_output_components(c) == (expected ? 128 : 116),
                  c);

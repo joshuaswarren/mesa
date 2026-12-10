@@ -137,7 +137,9 @@ enum agx_chip_cap {
    X(G17S, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
    X(G17C, AGX_CAPS_M5 | AGX_CAP_PBE_QUEUED_BUFFER_COPY, __VA_ARGS__)          \
    X(G17D, AGX_CAPS_M5, __VA_ARGS__)                                           \
-   X(G18G, AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG,       \
+   X(G18G,                                                                     \
+     AGX_CAP_ZLS_FULL_RENDER_BOUNDS | AGX_CAP_NATIVE_MIXED_EPILOG |            \
+        AGX_CAP_VARYING_OUTPUT_128,                                            \
      __VA_ARGS__)
 
 /* Like agx_chip_has_record(), a test of the table expands to comparisons, so
