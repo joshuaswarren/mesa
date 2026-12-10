@@ -281,6 +281,29 @@ find_format(struct u_vector *formats, VkFormat format)
    return NULL;
 }
 
+/* vkGetPhysicalDeviceSurfaceFormatsKHR() lists a format only when the
+ * compositor offers it both with and without alpha.
+ */
+static bool
+wsi_wl_format_is_surface_format(const struct wsi_wl_format *format)
+{
+   return (format->flags & WSI_WL_FMT_ALPHA) &&
+          (format->flags & WSI_WL_FMT_OPAQUE);
+}
+
+static bool
+wsi_wl_display_has_surface_format(struct wsi_wl_display *display)
+{
+   struct wsi_wl_format *f;
+
+   u_vector_foreach(f, &display->formats) {
+      if (wsi_wl_format_is_surface_format(f))
+         return true;
+   }
+
+   return false;
+}
+
 static VkTimeDomainKHR
 clock_id_to_vk_time_domain(clockid_t id)
 {
@@ -1790,22 +1813,63 @@ wsi_GetPhysicalDeviceWaylandPresentationSupportKHR(VkPhysicalDevice physicalDevi
    if (!(effective_queues & BITFIELD64_BIT(queueFamilyIndex)))
       return false;
 
+   /* Same answer as wsi_wl_surface_get_support(). */
    struct wsi_wl_display display;
-   VkResult ret = wsi_wl_display_init(wsi, &display, wl_display, false,
+   VkResult ret = wsi_wl_display_init(wsi, &display, wl_display, true,
                                       wsi_device->sw, "mesa presentation support query");
-   if (ret == VK_SUCCESS)
-      wsi_wl_display_finish(&display);
+   if (ret != VK_SUCCESS)
+      return false;
 
-   return ret == VK_SUCCESS;
+   bool supported = wsi_wl_display_has_surface_format(&display);
+   wsi_wl_display_finish(&display);
+
+   return supported;
 }
 
 static VkResult
-wsi_wl_surface_get_support(VkIcdSurfaceBase *surface,
+wsi_wl_surface_get_support(VkIcdSurfaceBase *icd_surface,
                            struct wsi_device *wsi_device,
                            uint32_t queueFamilyIndex,
                            VkBool32* pSupported)
 {
-   *pSupported = true;
+   VkIcdSurfaceWayland *surface = (VkIcdSurfaceWayland *)icd_surface;
+   struct wsi_wl_surface *wsi_wl_surface =
+      wl_container_of((VkIcdSurfaceWayland *)icd_surface, wsi_wl_surface, base);
+   struct wsi_wayland *wsi =
+      (struct wsi_wayland *)wsi_device->wsi[VK_ICD_WSI_PLATFORM_WAYLAND];
+
+   /* A swapchain needs a format that vkGetPhysicalDeviceSurfaceFormatsKHR()
+    * lists, and the spec promises applications at least one. A hardware
+    * device presents through zwp_linux_dmabuf_v1 only, so a compositor with
+    * no linux-dmabuf global, or whose dma-buf formats give no format this
+    * device renders to both with and without alpha, leaves that list empty.
+    * KWin compositing in software after its EGL setup failed is one. Report
+    * such a surface as unsupported: this is where applications look before
+    * they create a swapchain, and one handed an empty format list reads past
+    * its end anyway (vkcube creates its swapchain with the garbage there).
+    */
+   if (wsi_wl_surface->display) {
+      *pSupported = wsi_wl_display_has_surface_format(wsi_wl_surface->display);
+      return VK_SUCCESS;
+   }
+
+   struct wsi_wl_display display;
+   VkResult result = wsi_wl_display_init(wsi, &display, surface->display, true,
+                                         wsi_device->sw, "mesa surface support query");
+   if (result == VK_ERROR_OUT_OF_HOST_MEMORY)
+      return result;
+
+   /* With no zwp_linux_dmabuf_v1 or wl_shm global to present through, the
+    * display fails to initialize with VK_ERROR_SURFACE_LOST_KHR. The surface
+    * is not lost, it just cannot be presented to.
+    */
+   if (result != VK_SUCCESS) {
+      *pSupported = false;
+      return VK_SUCCESS;
+   }
+
+   *pSupported = wsi_wl_display_has_surface_format(&display);
+   wsi_wl_display_finish(&display);
 
    return VK_SUCCESS;
 }
@@ -2230,13 +2294,8 @@ wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
    u_vector_foreach(cs, &display.colorspaces) {
       struct wsi_wl_format *disp_fmt;
       u_vector_foreach(disp_fmt, &display.formats) {
-         /* Skip formats for which we can't support both alpha & opaque
-          * formats.
-          */
-         if (!(disp_fmt->flags & WSI_WL_FMT_ALPHA) ||
-            !(disp_fmt->flags & WSI_WL_FMT_OPAQUE)) {
+         if (!wsi_wl_format_is_surface_format(disp_fmt))
             continue;
-         }
 
          vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
             out_fmt->format = disp_fmt->vk_format;
@@ -2275,13 +2334,8 @@ wsi_wl_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
    u_vector_foreach(cs, &display.colorspaces) {
       struct wsi_wl_format *disp_fmt;
       u_vector_foreach(disp_fmt, &display.formats) {
-         /* Skip formats for which we can't support both alpha & opaque
-          * formats.
-          */
-         if (!(disp_fmt->flags & WSI_WL_FMT_ALPHA) ||
-            !(disp_fmt->flags & WSI_WL_FMT_OPAQUE)) {
+         if (!wsi_wl_format_is_surface_format(disp_fmt))
             continue;
-         }
 
          vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
             out_fmt->surfaceFormat.format = disp_fmt->vk_format;

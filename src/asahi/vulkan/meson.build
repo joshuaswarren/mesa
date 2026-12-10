@@ -1796,6 +1796,22 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  # Serves Wayland itself, so it needs the linux-dmabuf server code.
+  if with_platform_wayland
+    hk_wsi_wayland_formats = executable(
+      'hk-wsi-wayland-formats',
+      files('tests/hk_wsi_wayland_formats.c'),
+      mod_wl.scan_xml(wp_protos['linux-dmabuf-unstable-v1'],
+                      client : false, server : true,
+                      include_core_only : false),
+      include_directories : [inc_include],
+      dependencies : [cc.find_library('vulkan'), dep_wayland_client,
+                      dep_wayland_server, dep_thread],
+      c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    )
+  endif
+
   g17p_vulkan_indirect_multi = executable(
     'g17p-vulkan-indirect-multi',
     files('tests/g17p_vulkan_indirect_multi.c'),
