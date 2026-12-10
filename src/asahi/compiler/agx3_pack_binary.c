@@ -2460,6 +2460,8 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
                                                      : staging_base + 8;
    uint16_t staging_coord = staging_base;
    uint16_t bank_retire = 0;
+   /* Slots this fetch waits for whose reads still held the staging it takes. */
+   uint16_t bank_waited = 0;
    const bool reuse = group && group->reuse;
    if (reuse) {
       if (!m5 || !stage_coordinates || !banks || !plain_bank)
@@ -2474,6 +2476,10 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
          return false;
       wait_mask = 0;
    } else if (stage_coordinates && banks) {
+      /* The caller takes the slots this fetch waits for as retired before
+       * it issues, so the release below also frees the staging their reads
+       * hold. Keep what they held to tell which of them this fetch reuses. */
+      const struct agx3_staging_banks held = *banks;
       agx3_staging_release(banks, outstanding);
 
       /* Non-banked reads with PACK_SMPIR operands occupy halves 0..bank_span. */
@@ -2505,6 +2511,9 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
       }
       if (placed) {
          bank_retire = 0;
+         bank_waited =
+            agx3_staging_conflicts(&held, banked_read ? staging_coord : 0,
+                                   bank_span) & wait_mask;
       } else {
          staging_coord = fallback_coord;
          agx3_staging_forget(banks, bank_retire);
@@ -2592,6 +2601,24 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
 
       const unsigned plain_coords =
          (ms_2d || ms_array || array) ? 2 : coord_count;
+      /* The bank may still be held by a read on a slot this fetch waits for
+       * (agx3_staging_release() above freed it), so the first write to it
+       * must wait for that slot. Unless a level staged above took the whole
+       * wait, that write is the first x COPY below, which waits for the
+       * lowest slot alone. When the holder is another slot, the COPY wrote
+       * over the coordinates of a read still in flight, and that read
+       * fetched at this fetch's coordinates. On M5, a fragment shader read a
+       * one-texel buffer view at the pixel x of the input-attachment fetch
+       * after it and got zero outside the first column
+       * (dEQP-VK.binding_model.descriptorset_random.*.frag.ialimit*).
+       * Retire the whole wait on the coordinates first, as for a bank
+       * retired above. */
+      if (bank_waited & staging_wait &
+          (uint16_t)~(staging_wait & (uint16_t)(~staging_wait + 1u))) {
+         if (!agx3_retire_wait_on(emission, enc, I->src[0], staging_wait))
+            return false;
+         staging_wait = 0;
+      }
       /* The staging COPY carries one wait bit. A fetch whose operands come
        * from several scoreboard slots repeats the first coordinate copy, one
        * outstanding bit each; every repeat writes the same register from the
