@@ -1382,23 +1382,21 @@ agx_chip_usc_base_page_fill_returns_for(enum agx_chip chip,
  * level-zero extent there (AGX_GEN10_IMAGE_EXTENT_OFFSET), so a constant
  * level-zero textureSize() is one load.
  *
- * True for the M5 Gen10 descriptor (G17G, G17S, G17C, G17D): the genxml
- * layout has no field there, Gallium's G17G buffer textures keep their
- * element count in it (AGX_GEN10_BUFFER_TEXTURE_SIZE_OFFSET), and G17C views
- * carry the extent.
+ * True for Gen10 descriptors (M5 G17G, G17S, G17C, G17D and M6 G18G): the
+ * genxml layout has no field there, Gallium's G17G buffer textures keep their
+ * element count in it (AGX_GEN10_BUFFER_TEXTURE_SIZE_OFFSET), and Borealis
+ * views carry the extent.
  * AGX2 descriptors are 24 bytes and have no such word. G15G (M3), G15S
  * (M3 Pro), G16G (M4) and G17P (A18 Pro) are measured to ignore bytes 28-31 of
- * their 32-byte Gen9 texture descriptor; other G15/G16 parts and G18G stay off
- * until measured on hardware.
+ * their 32-byte Gen9 texture descriptor; other G15/G16 parts stay off until
+ * measured on hardware.
  */
 static inline bool
 agx_chip_texture_descriptor_spare_word(enum agx_chip chip)
 {
    return chip == AGX_CHIP_G15G || chip == AGX_CHIP_G15S ||
           chip == AGX_CHIP_G16G || chip == AGX_CHIP_G17P ||
-          (agx_chip_descriptor_generation(chip) ==
-              AGX_DESCRIPTOR_GENERATION_10 &&
-           chip != AGX_CHIP_G18G);
+          agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
 }
 
 /* Robust image accesses on native chips need explicit Vulkan view bounds:
