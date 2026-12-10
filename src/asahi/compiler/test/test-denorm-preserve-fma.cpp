@@ -396,21 +396,21 @@ TEST(DenormPreserveMinMax, DirectMinMaxClampAndSat)
 
 TEST(DenormPreserveLowering, CapabilityStagesAndEncodings)
 {
-   EXPECT_FALSE(agx_chip_has_fp32_denorm_preserve(AGX_CHIP_G13G));
    EXPECT_FALSE(agx_chip_has_fp32_denorm_preserve(AGX_CHIP_G14G));
-   EXPECT_FALSE(agx_chip_has_fp32_denorm_preserve(AGX_CHIP_G18G));
 
    const struct {
       enum agx_chip chip;
       enum agx_isa_encoding enc;
       bool m5;
    } targets[] = {
+      {AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2, false},
       {AGX_CHIP_G15G, AGX_ISA_ENCODING_AGX3B, false},
       {AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B, false},
       {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false},
       {AGX_CHIP_G17G, AGX_ISA_ENCODING_AGX3C, true},
       {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, true},
       {AGX_CHIP_G17C, AGX_ISA_ENCODING_AGX3C, true},
+      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3D, false},
    };
    for (const auto &t : targets) {
       EXPECT_TRUE(agx_chip_has_fp32_denorm_preserve(t.chip));
