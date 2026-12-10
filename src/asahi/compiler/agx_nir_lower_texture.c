@@ -2908,6 +2908,7 @@ lower_multisampled_store(nir_builder *b, nir_intrinsic_instr *intr,
    /* G18G: native eMRT tables carry software geometry outside the hardware
     * PBE. This path is selected by the epilog's explicit private-table ABI. */
    if (generation == 9 ||
+       generation == (10 | AGX_NIR_TEXTURE_IMAGE_SIDEBAND) ||
        generation == (10 | AGX_NIR_TEXTURE_GENERATION_G18G)) {
       const enum agx_descriptor_generation desc_gen =
          generation == 9 ? AGX_DESCRIPTOR_GENERATION_9
