@@ -2333,6 +2333,19 @@ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 }
 
 
+/* A program's secondary storage is its register-staging footprint, the same
+ * quantity the vertex path reports through hk_m5_vertex_secondary_storage().
+ * The kernel folds these numbers into the compute plan it publishes for the
+ * submission; reporting zero for every program understates real demand, so
+ * fall back to the register count (a 16-bit GPR per register) when the
+ * compiler did not account a staging extent. */
+static uint32_t
+hk_m5_compute_secondary_bytes(uint32_t compiler_d, bool compiler_d_valid,
+                              uint32_t nr_gprs)
+{
+   return compiler_d_valid ? compiler_d : nr_gprs * 2;
+}
+
 static void
 hk_m5_compute_resources(struct hk_cs *cs, uint32_t scratch_B,
                         uint32_t secondary_B, uint32_t shared_B, uint32_t threads)
@@ -2521,7 +2534,10 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    }
    cs->app_dispatch_end = NULL;
    cs->overlap_precomp_end = overlap ? cs->current : NULL;
-   hk_m5_compute_resources(cs, desc.scratch_size, 0, desc.threadgroup_memory_size_B,
+   hk_m5_compute_resources(cs, desc.scratch_size,
+                           hk_m5_compute_secondary_bytes(
+                              desc.compiler_d, desc.compiler_d_valid,
+                              desc.nr_gprs), desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
    if (unlikely(dev->frame_anatomy))
       hk_frame_anatomy_note_precomp(cs, idx, grid);
@@ -2692,7 +2708,10 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
    cs->strong_flush_end = cs->current;
    cs->memory_flush_end = cs->current;
    cs->weak_barrier_end = NULL;
-   hk_m5_compute_resources(cs, desc.scratch_size, 0,
+   hk_m5_compute_resources(cs, desc.scratch_size,
+                           hk_m5_compute_secondary_bytes(
+                              desc.compiler_d, desc.compiler_d_valid,
+                              desc.nr_gprs),
                            desc.threadgroup_memory_size_B, 1);
    cs->stats.cmds++;
    return true;
@@ -2900,7 +2919,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           capture.length != AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE)
          goto refused;
       cmd->m5_rt_captured = true;
-      hk_m5_compute_resources(cs, desc.scratch_size, 0,
+      hk_m5_compute_resources(cs, desc.scratch_size,
+                           hk_m5_compute_secondary_bytes(
+                              desc.compiler_d, desc.compiler_d_valid,
+                              desc.nr_gprs),
                               desc.threadgroup_memory_size_B,
                               local[0] * local[1] * local[2]);
       cs->m5_native_rq |= s->b.info.uses_ray_traversal;
@@ -2946,7 +2968,10 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->weak_barrier_end = cs->current;
    cs->app_dispatch_end = app_dispatch ? cs->current : NULL;
    cs->overlap_precomp_end = NULL;
-   hk_m5_compute_resources(cs, desc.scratch_size, 0,
+   hk_m5_compute_resources(cs, desc.scratch_size,
+                           hk_m5_compute_secondary_bytes(
+                              desc.compiler_d, desc.compiler_d_valid,
+                              desc.nr_gprs),
                            desc.threadgroup_memory_size_B,
                            local[0] * local[1] * local[2]);
    cs->m5_native_rq |= s->b.info.uses_ray_traversal;
@@ -4629,7 +4654,10 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
          ioto_used = program.length;
       }
       cs->m5_matrix_ops |= s->b.info.uses_matrix16;
-      hk_m5_compute_resources(cs, desc.scratch_size, 0,
+      hk_m5_compute_resources(cs, desc.scratch_size,
+                           hk_m5_compute_secondary_bytes(
+                              desc.compiler_d, desc.compiler_d_valid,
+                              desc.nr_gprs),
                               desc.threadgroup_memory_size_B,
                               (uint32_t)local.x * local.y * local.z);
    } else {
