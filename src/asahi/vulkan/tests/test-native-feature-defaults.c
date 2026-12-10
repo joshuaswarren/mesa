@@ -388,17 +388,17 @@ main(void)
    }
 
    /* vulkanMemoryModelAvailabilityVisibilityChains is qualified on native
-    * AGX3 (G15/G16/G17P) and stays off on AGX2 and HAL300 chips until
-    * qualified on their hardware. */
+    * AGX3 (G15/G16/G17P) and G17G (M5); AGX2 and other HAL300 chips stay
+    * off until qualified on their hardware. */
    static const enum agx_chip vmm_chains_on[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
-      AGX_CHIP_G17P,
+      AGX_CHIP_G17P, AGX_CHIP_G17G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(vmm_chains_on); ++i)
       assert(agx_chip_has_vmm_avail_vis_chains(vmm_chains_on[i]));
 
    static const enum agx_chip vmm_chains_off[] = {
-      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P, AGX_CHIP_G17G,
+      AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15P,
       AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D, AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(vmm_chains_off); ++i)

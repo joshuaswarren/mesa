@@ -1317,13 +1317,13 @@ agx_chip_has_astc_hdr(enum agx_chip chip)
  * AGX3_BARRIER_SCOPE_TEXTURE_FENCE[_WAIT] fences (plus
  * AGX3_BARRIER_SCOPE_THREADGROUP_FENCE for shared memory) so availability and
  * visibility operations compose transitively across invocations and scopes.
- * Qualified on native AGX3 (G15/G16/G17P); AGX2 and HAL300 chips (M5, G18G)
- * stay off until qualified on their hardware.
+ * Qualified on native AGX3 (G15/G16/G17P) and G17G (M5); AGX2 and other
+ * HAL300 chips (G17S/C/D, G18G) stay off until qualified on their hardware.
  */
 static inline bool
 agx_chip_has_vmm_avail_vis_chains(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip);
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G;
 }
 
 /*
