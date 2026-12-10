@@ -391,23 +391,18 @@ TEST_F(HoistLoads, Agx3SameBaseOverlappingOrDynamicKeepsOrder)
    });
 }
 
-TEST_F(HoistLoads, Agx3OtherBaseLoadCrosses)
+TEST_F(HoistLoads, Agx3OtherBaseLoadKeepsOrder)
 {
-   CASE(
-      {
-         b->shader->key = &m5_key;
-         agx_index a = load_base(b, 0, 4);
-         agx_index v = load_base(b, 8, 0);
-         agx_unit_test(b, a);
-         agx_unit_test(b, v);
-      },
-      {
-         b->shader->key = &m5_key;
-         agx_index v = load_base(b, 8, 0);
-         agx_index a = load_base(b, 0, 4);
-         agx_unit_test(b, a);
-         agx_unit_test(b, v);
-      });
+   /* Non-same-base loads in compute/fragment preserve issue order instead of
+    * reversing when hoisted, keeping the earliest-consumed load issued first. */
+   NEGCASE({
+      b->shader->key = &m5_key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_index a = load_base(b, 0, 4);
+      agx_index v = load_base(b, 8, 0);
+      agx_unit_test(b, a);
+      agx_unit_test(b, v);
+   });
 }
 
 TEST_F(HoistLoads, Agx2SameBaseLoadCrosses)
@@ -478,22 +473,31 @@ TEST_F(HoistLoads, Agx3HoistsAcrossSameBaseSplitAndCollectConsumers)
 
 TEST_F(HoistLoads, Agx3OtherBaseConsumerCrossed)
 {
+   /* A later load from another base crosses intervening consumers of an
+    * earlier load and stops behind that earlier load, preserving earliest-use
+    * order across multi-load batches. */
    CASE(
       {
          b->shader->key = &m5_key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
          agx_index a = load_base(b, 8, 64);
          agx_index y = agx_fadd(b, a, a);
          agx_index v = load_base(b, 0, 0);
-         agx_unit_test(b, v);
-         agx_unit_test(b, y);
+         agx_index z = agx_fadd(b, v, y);
+         agx_index w = load_base(b, 16, 0);
+         agx_unit_test(b, w);
+         agx_unit_test(b, z);
       },
       {
          b->shader->key = &m5_key;
-         agx_index v = load_base(b, 0, 0);
+         b->shader->stage = MESA_SHADER_COMPUTE;
          agx_index a = load_base(b, 8, 64);
+         agx_index v = load_base(b, 0, 0);
+         agx_index w = load_base(b, 16, 0);
          agx_index y = agx_fadd(b, a, a);
-         agx_unit_test(b, v);
-         agx_unit_test(b, y);
+         agx_index z = agx_fadd(b, v, y);
+         agx_unit_test(b, w);
+         agx_unit_test(b, z);
       });
 }
 

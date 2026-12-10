@@ -1011,6 +1011,12 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
       if (I->op == AGX_OPCODE_FCMPSEL && I->fcmpsel_minifloat_select && s >= 2)
          continue;
 
+      /* AGX3B FCMPSEL requires at least one register comparand. */
+      if (I->op == AGX_OPCODE_FCMPSEL && s < 2 && ctx->key &&
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->src[s ^ 1].type == AGX_INDEX_IMMEDIATE)
+         continue;
+
       if (float_src) {
          bool fp16 = (def->dest[0].size == AGX_SIZE_16);
          assert(fp16 || (def->dest[0].size == AGX_SIZE_32));
@@ -1890,6 +1896,44 @@ agx_same_select_value(agx_index a, agx_index b)
           a.channels_m1 == b.channels_m1;
 }
 
+static agx_instr *
+agx_optimizer_fold_trivial_cmpsel(agx_context *ctx, agx_instr *I)
+{
+   if ((I->op != AGX_OPCODE_ICMPSEL && I->op != AGX_OPCODE_FCMPSEL) ||
+       I->nr_dests != 1 || I->nr_srcs != 4 || I->saturate ||
+       !agx_same_select_value(I->src[2], I->src[3]))
+      return NULL;
+
+   const agx_index chosen = I->src[2];
+   if (chosen.neg)
+      return NULL;
+
+   agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+   agx_instr *folded = NULL;
+   if (chosen.type == AGX_INDEX_IMMEDIATE) {
+      uint64_t val = chosen.value;
+      if (I->op == AGX_OPCODE_FCMPSEL && I->fcmpsel_minifloat_select) {
+         if (chosen.abs)
+            return NULL;
+         float f = agx_minifloat_decode(val);
+         val = I->dest[0].size == AGX_SIZE_16 ? _mesa_float_to_half(f) : fui(f);
+      }
+      folded = agx_mov_imm_to(&b, I->dest[0], val);
+   } else if ((chosen.type == AGX_INDEX_NORMAL ||
+               chosen.type == AGX_INDEX_REGISTER ||
+               chosen.type == AGX_INDEX_UNIFORM) &&
+              !chosen.abs && !chosen.memory &&
+              chosen.size == I->dest[0].size &&
+              agx_channels(chosen) == agx_channels(I->dest[0])) {
+      folded = agx_mov_to(&b, I->dest[0], chosen);
+   } else {
+      return NULL;
+   }
+
+   agx_remove_instruction(I);
+   return folded;
+}
+
 struct agx_select_domain {
    agx_instr **defs;
    agx_index variable;
@@ -2143,6 +2187,15 @@ agx_optimizer_cmpsel(agx_context *ctx, agx_instr **defs, agx_instr *I)
    agx_instr *def = defs[I->src[0].value];
    if (!def)
       return;
+   if (def->op == AGX_OPCODE_MOV_IMM && !I->invert_cond &&
+       agx_select_plain(I->src[0]) && I->src[0].size == def->dest[0].size) {
+      const unsigned bits = agx_size_align_16(def->dest[0].size) * 16;
+      const bool eq = (def->imm & BITFIELD64_MASK(bits)) == 0;
+      const agx_index chosen = I->src[eq ? 2 : 3];
+      I->src[0] = I->src[1] = agx_zero();
+      I->src[2] = I->src[3] = chosen;
+      return;
+   }
    if (def->op == AGX_OPCODE_ICMPSEL && !def->saturate && !def->invert_cond &&
        agx_select_plain(I->src[0]) && I->src[0].size == def->dest[0].size &&
        agx_select_plain(def->src[2]) && agx_select_plain(def->src[3])) {
@@ -2581,15 +2634,21 @@ agx_optimizer_forward(agx_context *ctx)
          agx_instr *folded = agx_optimizer_fold_icmp(ctx, I);
          if (folded)
             defs[folded->dest[0].value] = folded;
-      } else if (I->op == AGX_OPCODE_ICMPSEL) {
-         /* Fusing a compare of two inlined immediates yields a select the
-          * fold below can resolve. */
-         agx_optimizer_cmpsel(ctx, defs, I);
-         agx_optimizer_minifloat_select(ctx, defs, I);
-         agx_g17p_tie_zero_minmax(ctx, I);
-         agx_optimizer_select_guard(ctx, defs, I);
-         agx_instr *folded = agx_optimizer_fold_icmpsel(ctx, I);
-         if (folded)
+      } else if (I->op == AGX_OPCODE_ICMPSEL || I->op == AGX_OPCODE_FCMPSEL) {
+         if (I->op == AGX_OPCODE_ICMPSEL) {
+            /* Fusing a compare of two inlined immediates yields a select the
+             * fold below can resolve. */
+            agx_optimizer_cmpsel(ctx, defs, I);
+            agx_optimizer_minifloat_select(ctx, defs, I);
+            agx_g17p_tie_zero_minmax(ctx, I);
+            agx_optimizer_select_guard(ctx, defs, I);
+         }
+         agx_instr *folded = I->op == AGX_OPCODE_ICMPSEL
+                                ? agx_optimizer_fold_icmpsel(ctx, I)
+                                : NULL;
+         if (!folded)
+            folded = agx_optimizer_fold_trivial_cmpsel(ctx, I);
+         if (folded && folded->dest[0].type == AGX_INDEX_NORMAL)
             defs[folded->dest[0].value] = folded;
       } else if (I->op == AGX_OPCODE_BALLOT ||
                  I->op == AGX_OPCODE_QUAD_BALLOT) {
