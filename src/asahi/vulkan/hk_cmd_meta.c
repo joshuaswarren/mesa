@@ -4925,7 +4925,8 @@ hk_g17p_buffer_pbe_supported(const struct hk_device *dev,
 {
    const struct hk_physical_device *pdev =
       (const struct hk_physical_device *)dev->vk.physical;
-   if (!agx_chip_native_or_m5(dev->dev.chip) || buffer->va ||
+   if ((!agx_chip_native_or_m5(dev->dev.chip) && dev->dev.chip != AGX_CHIP_G18G) ||
+       buffer->va ||
        size < min_size || ((address | offset | size) & 15) ||
        !address || size > UINT64_MAX - address ||
        size / 16 > pdev->vk.properties.maxTexelBufferElements)
