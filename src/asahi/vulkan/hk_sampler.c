@@ -496,7 +496,7 @@ hk_CreateSampler(VkDevice device,
        * hk_border_swizzle_word()), and the mapping given here must match
        * the view's, so swizzling here as well would apply it twice. */
       if (swiz_info &&
-          agx_chip_descriptor_generation(pdev->dev.chip) != 9) {
+          !agx_chip_has_border_color_swizzle_from_image(pdev->dev.chip)) {
          const bool is_int = vk_border_color_is_int(info->borderColor);
          bc = vk_swizzle_color_value(bc, swiz_info->components, is_int);
       }

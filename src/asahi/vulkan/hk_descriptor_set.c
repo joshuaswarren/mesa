@@ -397,6 +397,7 @@ hk_sampler_index_encode(bool native_sampler_indices, uint16_t heap_index)
 static inline bool
 write_sampled_image_view_desc_agx3_single(
    unsigned generation, bool native_sampler_indices,
+   bool border_swizzle_from_image,
    struct hk_sampler *const *immutable_samplers, uint32_t immutable_count,
    const VkDescriptorImageInfo *info, uint32_t elem,
    VkDescriptorType descriptor_type,
@@ -489,7 +490,7 @@ write_sampled_image_view_desc_agx3_single(
    };
    if (sampler)
       write_g17p_sampler_bias(&desc.sw, sampler, 0);
-   else if (gen9)
+   else if (gen9 || border_swizzle_from_image)
       desc.sw.border[0] = hk_border_swizzle_word(view);
 
    memcpy(dst, &desc, sizeof(desc));
@@ -542,7 +543,7 @@ write_sampled_image_view_desc_general(
 
             desc[plane].sw.min_lod_fp16 = view->sampled_min_lod_fp16;
             desc[plane].sw.min_lod_uint16 = view->sampled_min_lod_uint16;
-            if (generation == 9 &&
+            if ((generation == 9 || layout->border_swizzle_from_image) &&
                 descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
                desc[plane].sw.border[0] = hk_border_swizzle_word(view);
             const enum pipe_format logical = hk_format_to_pipe_format(view->vk.format);
@@ -657,7 +658,7 @@ write_sampled_image_view_desc_general(
             memcpy(desc[0].sw.border, sampler->custom_border.uint32,
                    sizeof(sampler->custom_border));
 
-            if (generation == 9 &&
+            if ((generation == 9 || layout->border_swizzle_from_image) &&
                 descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
                 info && info->imageView != VK_NULL_HANDLE) {
                VK_FROM_HANDLE(hk_image_view, view, info->imageView);
@@ -767,6 +768,7 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
       if (!agx3_fast ||
           !write_sampled_image_view_desc_agx3_single(
              generation, layout->native_sampler_indices,
+             layout->border_swizzle_from_image,
              binding_layout->immutable_samplers, binding_layout->array_size,
              info, elem, descriptor_type,
              has_null_tex ? &null_tex : NULL, dst, available, &written)) {
@@ -2523,6 +2525,8 @@ hk_get_sampled_descriptor_fallback(struct hk_device *dev,
    struct hk_descriptor_set_layout layout = {
       .descriptor_generation = generation,
       .native_sampler_indices = agx_chip_agx3_path(dev->dev.chip),
+      .border_swizzle_from_image =
+         agx_chip_has_border_color_swizzle_from_image(dev->dev.chip),
    };
    struct hk_descriptor_set_binding_layout binding = {
       .type = type,
@@ -2618,7 +2622,9 @@ hk_GetDescriptorEXT(VkDevice _device,
             null_tex_ptr = &null_tex;
 
          if (likely(write_sampled_image_view_desc_agx3_single(
-                generation, agx_chip_agx3_path(dev->dev.chip), NULL, 0, info, 0,
+                generation, agx_chip_agx3_path(dev->dev.chip),
+                agx_chip_has_border_color_swizzle_from_image(dev->dev.chip),
+                NULL, 0, info, 0,
                 type, null_tex_ptr, pDescriptor, MIN2(dataSize, UINT32_MAX),
                 &written))) {
             hk_get_descriptor_zero_tail(pDescriptor, written, dataSize);
