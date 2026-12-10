@@ -323,7 +323,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_external_memory_dma_buf = true,
       .EXT_external_memory_host = agx_has_host_import(dev),
       .EXT_fragment_shader_interlock =
-         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip),
+         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip) ||
+         dev->chip == AGX_CHIP_G18G,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
