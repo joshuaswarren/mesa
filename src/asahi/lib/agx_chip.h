@@ -1190,11 +1190,12 @@ agx_chip_elide_app_dispatch_barrier(enum agx_chip chip)
 /* Whether the Borealis graphics path supplies the depth/stencil feedback-loop
  * shader twin (hk_fbl_twin()) and draw-time dynamic transition
  * (hk_select_fbl_fs()) required for VK_EXT_attachment_feedback_loop_dynamic_state.
- * Shared across native AGX3 (G15/G16/G17P) and M5 (G17G/G17S/G17C). */
+ * Shared across native AGX3 (G15/G16/G17P), M5 (G17G/G17S/G17C), and
+ * AGX3D (G18G). */
 static inline bool
 agx_chip_has_feedback_loop_dynamic_state(enum agx_chip chip)
 {
-   return agx_chip_native_or_m5(chip);
+   return agx_chip_native_or_m5(chip) || chip == AGX_CHIP_G18G;
 }
 
 /* Whether VK_EXT_depth_clip_control (and
