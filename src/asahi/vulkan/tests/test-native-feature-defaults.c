@@ -170,19 +170,19 @@ main(void)
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G17D));
    assert(!agx_chip_has_border_color_swizzle_from_image(AGX_CHIP_G18G));
 
-   /* Multisampled storage images use the Gen9 linear buffer PBE and
-    * tile-geometry sideband on native AGX3 (G15/G16/G17P), keeping AGX2 and
-    * HAL300 chips (M5, G18G) off until qualified on their hardware. */
+   /* Multisampled storage images use the Gen9/Gen10 linear buffer PBE and
+    * tile-geometry sideband on native AGX3 (G15/G16/G17P) and G17G; AGX2 and
+    * other HAL300 chips (G17S/C/D, G18G) stay off until qualified on their
+    * hardware. */
    static const enum agx_chip native_ms_storage_chips[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C,
-      AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(native_ms_storage_chips); ++i)
       assert(agx_chip_has_storage_image_multisample(native_ms_storage_chips[i]));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G13G));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G14X));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G15P));
-   assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17G));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17S));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17C));
    assert(!agx_chip_has_storage_image_multisample(AGX_CHIP_G17D));
