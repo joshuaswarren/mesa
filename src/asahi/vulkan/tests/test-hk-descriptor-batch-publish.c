@@ -968,7 +968,7 @@ ref_8e288e5db_write_sampled_one(const struct hk_descriptor_set_layout *layout,
          }
          desc[plane].sw.min_lod_fp16 = view->sampled_min_lod_fp16;
          desc[plane].sw.min_lod_uint16 = view->sampled_min_lod_uint16;
-         if (generation == 9 &&
+         if ((generation == 9 || layout->border_swizzle_from_image) &&
              (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
               (descriptor_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
                view->plane_count == 1 && !view->g17p_uscaled_normalized)))

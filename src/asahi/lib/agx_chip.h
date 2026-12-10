@@ -1235,17 +1235,18 @@ agx_chip_has_separate_ds_attachment_access(enum agx_chip chip)
 }
 
 /* Whether Borealis exposes VK_EXT_border_color_swizzle's
- * borderColorSwizzleFromImage. Descriptor generation 9 (native AGX3:
- * G15/G16/G17P) ignores VkSamplerBorderColorComponentMappingCreateInfoEXT and
- * derives border-color swizzling directly from the VkImageView (hardware
+ * borderColorSwizzleFromImage. Native AGX3 (Gen9: G15/G16/G17P), G17G (M5),
+ * and G18G (M6) ignore VkSamplerBorderColorComponentMappingCreateInfoEXT and
+ * derive border-color swizzling directly from the VkImageView (hardware
  * texture descriptor swizzle for built-in borders, hk_border_swizzle_word()
  * at descriptor-write time for combined image samplers and in NIR for
- * separate sampled images). AGX2 and HAL300 chips (M5, G18G) still swizzle
- * custom borders at sampler creation and keep this false. */
+ * separate sampled images). AGX2 and other HAL300 chips (G17S/C/D) still
+ * swizzle custom borders at sampler creation and keep this false. */
 static inline bool
 agx_chip_has_border_color_swizzle_from_image(enum agx_chip chip)
 {
-   return agx_chip_native_agx3(chip);
+   return agx_chip_native_agx3(chip) || chip == AGX_CHIP_G17G ||
+          chip == AGX_CHIP_G18G;
 }
 
 /* Whether Borealis exposes shaderStorageImageMultisample and multisampled

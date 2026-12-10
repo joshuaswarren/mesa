@@ -61,6 +61,7 @@ struct hk_descriptor_set_layout {
     * software descriptor bias; descriptor generation alone does not select
     * this ABI because Gen9 covers several distinct chips. */
    bool native_sampler_indices;
+   bool border_swizzle_from_image;
 
    /* Precomputed at layout creation: true if the layout or any binding permits
     * UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */

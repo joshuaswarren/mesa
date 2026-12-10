@@ -435,6 +435,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->descriptor_generation =
       agx_chip_descriptor_generation(pdev->dev.chip);
    layout->native_sampler_indices = agx_chip_agx3_path(pdev->dev.chip);
+   layout->border_swizzle_from_image =
+      agx_chip_has_border_color_swizzle_from_image(pdev->dev.chip);
    const VkDescriptorBindingFlags late_binding_flags =
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
@@ -971,6 +973,8 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
    layout->vk.destroy = hk_descriptor_set_layout_destroy;
    layout->descriptor_generation = descriptor_generation;
    layout->native_sampler_indices = native_sampler_indices;
+   layout->border_swizzle_from_image =
+      agx_chip_has_border_color_swizzle_from_image(chip);
    const VkDescriptorBindingFlags late_binding_flags =
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;

@@ -47,6 +47,7 @@ struct lower_descriptors_ctx {
    nir_address_format ssbo_addr_format;
    uint64_t sparse_ro_offset;
    unsigned descriptor_generation;
+   bool border_swizzle_from_image;
    bool scaled_sampling;
    /* Whether the hardware sampler word applies the API LOD bias. */
    bool sampler_has_lod_bias;
@@ -1886,7 +1887,8 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
       }
       /* See hk_border_swizzle_word(). A combined image sampler applied the
        * mapping when it was written. */
-      if (ctx->descriptor_generation == 9 && texture != sampler) {
+      if ((ctx->descriptor_generation == 9 || ctx->border_swizzle_from_image) &&
+          texture != sampler) {
          nir_def *word = load_resource_deref_desc(
             b, 1, 32, nir_src_as_deref(nir_src_for_ssa(texture)),
             plane_offset_B + native.texture + 32 +
@@ -2552,6 +2554,8 @@ hk_nir_lower_descriptors_ex(nir_shader *nir,
          assert(!ctx.descriptor_generation ||
                 ctx.descriptor_generation == generation);
          ctx.descriptor_generation = generation;
+         ctx.border_swizzle_from_image |=
+            ctx.set_layouts[s]->border_swizzle_from_image;
       }
    }
 

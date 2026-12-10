@@ -69,7 +69,8 @@ hk_compute_border_swizzle_word(const VkComponentMapping *swizzle)
    uint32_t word = BITFIELD_BIT(31);
 
    for (unsigned c = 0; c < 4; ++c) {
-      const unsigned code = s[c] == VK_COMPONENT_SWIZZLE_ZERO ? 4
+      const unsigned code = s[c] == VK_COMPONENT_SWIZZLE_IDENTITY ? c
+                            : s[c] == VK_COMPONENT_SWIZZLE_ZERO ? 4
                             : s[c] == VK_COMPONENT_SWIZZLE_ONE ? 5
                             : s[c] - VK_COMPONENT_SWIZZLE_R;
       word |= code << (3 * c);
