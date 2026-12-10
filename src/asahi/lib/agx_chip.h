@@ -1301,7 +1301,8 @@ agx_chip_has_patch_list_restart(enum agx_chip chip)
 static inline bool
 agx_chip_has_astc_hdr(enum agx_chip chip)
 {
-   return !agx_chip_hal300_path(chip) || agx_chip_g17_m5(chip);
+   return !agx_chip_hal300_path(chip) || agx_chip_g17_m5(chip) ||
+          chip == AGX_CHIP_G18G;
 }
 
 /*
