@@ -2323,11 +2323,16 @@ stamp_carrier_launch_cs(struct hk_cmd_buffer *cmd, struct hk_cs **slot)
        cs->stats.cmds || cs->stats.flushes || cs->imm_writes.size)
       return;
 
-   /* On native AGX3 (G17P), a strong CDM barrier (flags=0x5) followed by
-    * stream terminate (emitted at command buffer end) is a valid executable
-    * timestamp carrier (matching queue->ts_carrier_bo), avoiding a 64-thread
-    * meta-fill shader dispatch and scratch pool allocation per stamp. */
-   if (agx_chip_native_agx3(dev->dev.chip) && cs->current && cs->end &&
+   /* Where the chip completes a compute command that holds nothing but a
+    * strong CDM barrier (flags=0x5) and the stream terminate (emitted at
+    * command buffer end), that is the carrier (matching
+    * queue->ts_carrier_bo), avoiding a 64-thread meta-fill shader dispatch and
+    * scratch pool allocation per stamp. Elsewhere the carrier keeps the
+    * launch: on G15S the barrier-only command never completes
+    * (AGX_RECORD_CDM_BARRIER_ONLY_COMMAND). */
+   if (agx_chip_has_record(dev->dev.chip,
+                           AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) &&
+       cs->current && cs->end &&
        (size_t)(cs->end - cs->current) >= AGX3_CDM_BARRIER_SIZE) {
       const struct agx3_cdm_barrier_info barrier = {
          .chip = dev->dev.chip,
