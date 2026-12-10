@@ -14623,7 +14623,13 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              * a ray-tracing miss shader's first imageLoad returned a wrong
              * texel in 14 of 40 runs when the next instructions redefined
              * half of its heap index, and in 0 of 40 with the register
-             * treated as read late. */
+             * treated as read late. Its bindless base (source 2) cannot
+             * race this way: agx3_emit_texture_fetch() takes only an
+             * immediate 0 or a 64-bit uniform there and refuses a register.
+             * Only a preamble writes uniforms, before the main shader runs,
+             * and a preamble's own fetches take their heap base from the
+             * driver's uniforms below key->reserved_preamble, which it
+             * never writes. */
             const bool m5_fetch =
                enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
                (I->op == AGX_OPCODE_TEXTURE_LOAD ||

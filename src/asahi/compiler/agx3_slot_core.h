@@ -148,8 +148,11 @@ struct agx3_slot_instr {
     * texture_read generation before the write. */
    bool after_texture_reads;
    /* Selected sources read through completion, independently of ordinary
-    * issue-time GPR inputs. Native SMP uses this for its staging group while
-    * its descriptor operands retain the existing issue-time contract. */
+    * issue-time GPR inputs, so a later write of one waits for this
+    * instruction. Native SMP uses this for its staging group, and AGX3C for
+    * register texture and sampler descriptors of SMP and, without
+    * emit_agx3d, the register texture descriptor of TEX
+    * (agx3_pack_binary.c). */
    uint32_t late_src_mask;
    uint8_t preferred_slot; /* 0=round-robin, otherwise required slot */
    /* 0 = any slot. Otherwise the round-robin choice is limited to slots
