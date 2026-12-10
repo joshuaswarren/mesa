@@ -887,8 +887,10 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
           * AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET) and the per-layer sample stride
           * right after it for formatless layered stores. Multisampled images
           * do not use M5 store windows, so these words never alias. */
-         if ((generation == 9 || generation == 10) && msaa && !eot &&
-             store_window_out) {
+         if ((generation == 9 ||
+              (generation == 10 &&
+               agx_chip_has_storage_image_multisample(dev->dev.chip))) &&
+             msaa && !eot && store_window_out) {
             const unsigned blocksize_B = util_format_get_blocksize(p_format);
             store_window_out[0] = align(u_minify(layout->width_px, level),
                                         layout->tilesize_el[level].width_el);
