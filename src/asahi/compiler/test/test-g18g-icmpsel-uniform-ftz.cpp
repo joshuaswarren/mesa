@@ -237,3 +237,48 @@ TEST(G18GFtz, SubgroupFloatScanLowersUnderFtz32)
       }
    }
 }
+
+TEST(G18GFtz, FlushesFloatCompareInputs)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "g18-ftz-cmp-inputs");
+   nir_def *offset = nir_imm_int(&b, 0);
+   nir_def *raw_pos = nir_load_ubo(&b, 1, 32, offset, offset);
+   nir_intrinsic_set_range(nir_def_as_intrinsic(raw_pos), 4);
+   nir_intrinsic_set_align(nir_def_as_intrinsic(raw_pos), 4, 0);
+
+   nir_def *raw_neg = nir_load_ubo(&b, 1, 32, offset, nir_imm_int(&b, 4));
+   nir_intrinsic_set_range(nir_def_as_intrinsic(raw_neg), 4);
+   nir_intrinsic_set_align(nir_def_as_intrinsic(raw_neg), 4, 0);
+
+   nir_def *raw_norm = nir_load_ubo(&b, 1, 32, offset, nir_imm_int(&b, 8));
+   nir_intrinsic_set_range(nir_def_as_intrinsic(raw_norm), 4);
+   nir_intrinsic_set_align(nir_def_as_intrinsic(raw_norm), 4, 0);
+
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+   nir_def *results = nir_vec4(
+      &b,
+      nir_b2i32(&b, nir_feq(&b, raw_pos, zero)),
+      nir_b2i32(&b, nir_feq(&b, raw_neg, zero)),
+      nir_b2i32(&b, nir_feq(&b, raw_pos, raw_neg)),
+      nir_b2i32(&b, nir_feq(&b, raw_norm, zero)));
+   nir_intrinsic_instr *store = agx_test_store_output(
+      &b, results, offset, nir_type_uint32, FRAG_RESULT_DATA0);
+
+   EXPECT_TRUE(agx_nir_lower_g18_ftz(b.shader));
+   nir_validate_shader(b.shader, "g18-ftz-cmp-inputs");
+
+   nir_def_rewrite_uses(raw_pos, nir_imm_int(&b, 0x00000001u));
+   nir_def_rewrite_uses(raw_neg, nir_imm_int(&b, 0x80000001u));
+   nir_def_rewrite_uses(raw_norm, nir_imm_int(&b, 0x3f800000u));
+   nir_opt_constant_folding(b.shader);
+
+   ASSERT_TRUE(nir_src_is_const(store->src[0]));
+   const nir_const_value *out = nir_src_as_const_value(store->src[0]);
+   EXPECT_EQ(out[0].u32, 1u);
+   EXPECT_EQ(out[1].u32, 1u);
+   EXPECT_EQ(out[2].u32, 1u);
+   EXPECT_EQ(out[3].u32, 0u);
+   ralloc_free(b.shader);
+}
