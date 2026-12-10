@@ -464,7 +464,8 @@ hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
       VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
    /* Hardware-verified on chips with AGX_CAP_CDM_PURE_SSBO_WEAK (G17P, G16G
-    * including AGX_QUIRK_NATIVE_PREAMBLE, and 2-cluster G15S): same-VA compute
+    * including AGX_QUIRK_NATIVE_PREAMBLE, 2-cluster G15S, and G17G): same-VA
+    * compute
     * SSBO writes/atomics are coherent with subsequent SSBO reads/atomics and
     * UBO reads (both main-program and native CProg preamble loads via
     * agx_dev_native_compute_preamble()) under the weak 0x60000160 CDM ordering

@@ -619,6 +619,7 @@ test_agx3_war_and_layout_barrier_flushes(void)
       {AGX_CHIP_G15S, 15},
       {AGX_CHIP_G16G, 16},
       {AGX_CHIP_G17P, 17},
+      {AGX_CHIP_G17G, 17},
       {AGX_CHIP_G17S, 17},
    };
 
